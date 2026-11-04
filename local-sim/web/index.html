@@ -185,7 +185,35 @@ footer.about b { color: var(--ink); font-weight: 600; }
 .t-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .t-runs { padding: 0 12px 12px; }
 .t-chart { padding: 6px 12px 8px; }
-.t-chart svg { width: 100%; height: auto; display: block; }
+.t-chart svg { width: 100%; height: auto; display: block; touch-action: pan-y; }
+.t-chart .xh { stroke: var(--ink); stroke-width: 1; opacity: .45; }
+.t-progress { border: 2px solid var(--accent); }
+.t-progress .panel-head h2 { color: var(--accent); }
+.t-score { display: grid; grid-template-columns: minmax(230px, 1.3fr) repeat(auto-fit, minmax(150px, 1fr)); gap: 0; border-bottom: 1px solid var(--line); }
+.t-score > div { padding: 12px 14px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.t-score > div:last-child { border-right: 0; }
+.t-score small { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.t-score b { font-family: var(--font-mono); font-size: 22px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.t-score .big b { font-size: 44px; line-height: 1.05; color: var(--accent); }
+.t-score .big b span { font-size: 22px; color: var(--muted); }
+.t-score .note { font-size: 12px; }
+.t-score .up { color: var(--good); } .t-score .down { color: var(--bad); }
+.t-gauge { position: relative; height: 8px; background: var(--grid); border-radius: 99px; margin: 6px 0 2px; }
+.t-gauge i { position: absolute; inset: 0 auto 0 0; background: var(--accent); border-radius: 99px; }
+.t-gauge u { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--ink); }
+.t-verdict { padding: 9px 14px; font-size: 13px; line-height: 1.5; border-bottom: 1px solid var(--line); background: var(--bg); }
+.t-verdict.good { color: var(--good); } .t-verdict.bad { color: var(--bad); }
+.t-verdict span { color: var(--ink); }
+.t-legend { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 0 12px 8px; font-size: 12px; color: var(--muted); }
+.t-legend b { font-family: var(--font-mono); font-weight: 500; color: var(--ink); }
+.t-legend i { display: inline-block; width: 14px; height: 0; border-top: 2px solid; margin-right: 5px; vertical-align: middle; }
+.t-tip { position: fixed; z-index: 50; pointer-events: none; max-width: 340px; padding: 8px 10px; font-size: 12px; line-height: 1.45; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
+.t-tip .h { font-family: var(--font-mono); color: var(--muted); margin-bottom: 3px; }
+.t-tip .r { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+.t-tip .r i { width: 10px; height: 3px; border-radius: 2px; }
+.t-tip .r b { font-family: var(--font-mono); font-weight: 500; }
+.t-tip .x { color: var(--muted); }
+.t-tip .m { color: var(--muted); border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
 .gpu { padding: 10px 12px; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
 .gpu:last-child { border-bottom: 0; }
 .gpu .g-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -224,6 +252,9 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
 .t-table td a { color: inherit; font-size: 12px; }
 .t-howto .worse { color: var(--bad); font-weight: 600; } .t-howto .better { color: var(--good); font-weight: 600; }
 .t-table tr[aria-selected="true"] td { background: var(--bg); }
+.t-table tr.current td { font-weight: 600; }
+.t-table td.solved b { font-size: 14px; font-weight: 600; color: var(--accent); }
+.t-table .sub { color: var(--muted); font-size: 11px; }
 .t-table button { font-size: 12px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 5px; background: transparent; }
 .t-sample { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 10px; padding: 10px 12px; align-items: start; }
 @media (max-width: 720px) { .t-sample { grid-template-columns: minmax(0, 1fr); } }
@@ -302,12 +333,12 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
 
 <section id="training" hidden aria-label="Training">
   <div class="t-status" id="t-status"></div>
+  <section class="panel t-progress"><div class="panel-head"><h2>Real progress</h2><span class="note">follow this one: puzzles the network never trained on</span><span class="note" id="t-results-note"></span></div><div id="t-score"></div><div class="t-chart" id="t-score-chart"></div><div id="t-results"></div></section>
   <div class="t-pipeline" id="t-pipeline"></div>
   <div class="t-settings panel" id="t-settings"></div>
   <div class="t-grid">
     <div class="t-col">
-      <section class="panel"><div class="panel-head"><h2>Learning curves</h2><div class="t-chips" id="t-series"></div></div><div class="t-chart" id="t-curves"></div><div class="t-chips t-runs" id="t-runs"></div></section>
-      <section class="panel"><div class="panel-head"><h2>Results</h2><span class="note" id="t-results-note"></span></div><div id="t-results"></div></section>
+      <section class="panel"><div class="panel-head"><h2>Learning curves</h2><span class="note">how training is going, not how good the solver is</span><div class="t-chips" id="t-series"></div></div><div class="t-chart" id="t-curves"></div><div class="t-legend" id="t-legend"></div><div class="t-chips t-runs" id="t-runs"></div></section>
       <section class="panel"><div class="panel-head"><h2>Tests</h2><span class="note">run any checkpoint on any puzzles: press Test on a checkpoint</span></div><div id="t-testform"></div><div id="t-tests"></div></section>
       <section class="panel"><div class="panel-head"><h2>Live look inside</h2><span class="note" id="t-sample-note"></span></div><div class="t-sample"><canvas id="t-cv"></canvas><div id="t-top"></div></div></section>
     </div>

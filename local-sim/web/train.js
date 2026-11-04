@@ -1,5 +1,6 @@
 // Training tab: pipeline with editable stages, trainer status and controls, GPUs, throughput,
-// learning curves, checkpoints and evaluations, a replayed sample attempt and the change log.
+// learning curves, the real-progress panel (held-out evaluations, projection), a replayed sample attempt and
+// the change log.
 // Polls GET /api/train/state; every action goes through POST /api/train/control.
 (function () {
 'use strict';
@@ -7,7 +8,7 @@ const $ = (id) => document.getElementById(id);
 const OL = () => window.OL;
 const esc = (s) => OL().esc(s);
 const css = (v) => OL().css(v);
-const T = { st: null, visible: false, timer: null, group: null, edits: {}, formKey: '', selCkpt: null, series: null, showRuns: {}, gpuHist: {}, play: null, playKey: null, raf: 0, last: 0 };
+const T = { st: null, visible: false, timer: null, group: null, edits: {}, formKey: '', selCkpt: null, series: null, showRuns: {}, gpuHist: {}, charts: {}, hover: null, range: 0, showDetail: false, play: null, playKey: null, raf: 0, last: 0 };
 const RUN_COLORS = ['--c-planner-3', '--c-evolution-2', '--c-nrpa-1', '--c-hybrid-1', '--c-planner-2', '--c-evolution-1'];
 const STAGE = {
   imitation: { label: 'Imitation', sub: 'warm start: learn from leaderboard, solver and hindsight solutions' },
@@ -46,7 +47,7 @@ const last = (run, key) => { const s = run.metrics[key]; return s && s.length ? 
 function render() {
   const run = activeRun(); if (!run) return;
   if (!T.group) T.group = run.stage;
-  renderStatus(run); renderPipeline(run); renderSettings(run); renderCurves(run); renderResults(run);
+  renderStatus(run); renderPipeline(run); renderSettings(run); renderCurves(run); renderProgress(run); renderResults(run); redrawHover();
   renderHardware(); renderThroughput(run); renderData(run); renderLog(run); renderSample(run); renderTests(run);
 }
 
@@ -74,7 +75,7 @@ function renderPipeline(run) {
     const prog = i < cur ? 1 : i === cur ? run.stage_progress || 0 : 0;
     const kv = s === 'imitation'
       ? `<span>accuracy <b>${pct(last(run, 'accuracy'), 1)}</b></span><span>held-out <b>${pct(last(run, 'heldout_accuracy'), 1)}</b></span><span>target <b>${pct(run.settings.imitation.target_accuracy)}</b></span>`
-      : `<span>solve rate <b>${pct(last(run, 'solve_rate'))}</b></span><span>vs classical <b>${signedPct(last(run, 'gap_vs_classical'))}</b></span><span>look-aheads <b>${run.settings.selfplay.lookaheads}</b></span>`;
+      : `<span>held-out solved <b>${pct(last(run, 'eval_solve_rate'))}</b></span><span>vs classical <b>${signedPct(last(run, 'gap_vs_classical'))}</b></span><span>look-aheads <b>${last(run, 'lookaheads') ?? run.settings.selfplay.lookaheads}</b></span>`;
     const btns = [`<button class="chip ghost" data-act="group" data-g="${s}" aria-pressed="${T.group === s}">Settings</button>`];
     if (i === cur && i + 1 < stages.length) btns.push(`<button class="chip" data-act="advance">Advance to ${STAGE[stages[i + 1]].label.toLowerCase()}</button>`);
     if (i === cur) btns.push(`<button class="chip ghost" data-act="restart_stage">Restart stage</button>`);
@@ -145,43 +146,114 @@ function niceTicks(a, b, n) {
   const out = []; for (let v = Math.ceil(a / step) * step; v <= b + 1e-9; v += step) out.push(+v.toFixed(8));
   return out;
 }
-function lineChart(series, markers, yFmt) {
-  const W = 640, H = 230, L = 50, R = 12, Tp = 12, B = 26;
+// series: { color, dash, name, pts: [[x, y, { t, info }], ...], area, dots }; opts: { id, refs: [{ y, label, color }], band: [[x, lo, hi], ...], tickFmt }
+function lineChart(series, markers, yFmt, opts) {
+  const o = opts || {}, W = 640, H = o.height || 230, L = 50, R = 12, Tp = 12, B = 26;
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
   for (const s of series) for (const [x, y] of s.pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  for (const r of o.refs || []) { y0 = Math.min(y0, r.y); y1 = Math.max(y1, r.y); }
+  for (const [x, lo, hi] of o.band || []) { x1 = Math.max(x1, x); y0 = Math.min(y0, lo); y1 = Math.max(y1, hi); }
   if (!(x1 > x0)) { x1 = x0 + 1; }
   if (!(y1 > y0)) { y1 = y0 + 1; }
-  const pad = (y1 - y0) * 0.08; y0 -= pad; y1 += pad;
+  const pad = (y1 - y0) * 0.08; y0 = o.floor != null ? Math.max(o.floor, y0 - pad) : y0 - pad; y1 += pad;
   const X = (x) => L + (x - x0) / (x1 - x0) * (W - L - R), Y = (y) => Tp + (1 - (y - y0) / (y1 - y0)) * (H - Tp - B);
   const grid = css('--grid'), muted = css('--muted');
-  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="learning curve">`;
-  for (const v of niceTicks(y0, y1, 4)) s += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="${grid}"/><text x="${L - 6}" y="${Y(v) + 3.5}" text-anchor="end" font-size="10" fill="${muted}" font-family="IBM Plex Mono, monospace">${yFmt(v)}</text>`;
+  const tickFmt = o.tickFmt || yFmt;
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(o.label || 'learning curve')}" data-chart="${esc(o.id || '')}">`;
+  for (const v of niceTicks(y0, y1, 4)) s += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="${grid}"/><text x="${L - 6}" y="${Y(v) + 3.5}" text-anchor="end" font-size="10" fill="${muted}" font-family="IBM Plex Mono, monospace">${tickFmt(v)}</text>`;
   for (const v of niceTicks(x0, x1, 5)) s += `<text x="${X(v)}" y="${H - 7}" text-anchor="middle" font-size="10" fill="${muted}" font-family="IBM Plex Mono, monospace">${fmtN(v)}</text>`;
-  for (const m of markers) if (m.x >= x0 && m.x <= x1) s += `<line x1="${X(m.x)}" x2="${X(m.x)}" y1="${Tp}" y2="${H - B}" stroke="${muted}" stroke-dasharray="2 3" stroke-width="1"><title>${esc(m.label)}</title></line><circle cx="${X(m.x)}" cy="${Tp + 3}" r="3" fill="${css('--brass')}"><title>${esc(m.label)}</title></circle>`;
+  if (o.band && o.band.length > 1) {
+    const up = o.band.map(([x, , hi], i) => `${i ? 'L' : 'M'}${X(x).toFixed(1)},${Y(hi).toFixed(1)}`).join('');
+    const dn = o.band.slice().reverse().map(([x, lo]) => `L${X(x).toFixed(1)},${Y(lo).toFixed(1)}`).join('');
+    s += `<path d="${up}${dn}Z" fill="${o.bandColor || muted}" fill-opacity="0.13"/>`;
+  }
+  for (const r of o.refs || []) s += `<line x1="${L}" x2="${W - R}" y1="${Y(r.y)}" y2="${Y(r.y)}" stroke="${r.color}" stroke-width="1.5" stroke-dasharray="7 4"/><text x="${W - R}" y="${Y(r.y) - 5}" text-anchor="end" font-size="10.5" fill="${r.color}" font-family="IBM Plex Sans, sans-serif">${esc(r.label)}</text>`;
+  for (const m of markers) if (m.x >= x0 && m.x <= x1) s += `<line x1="${X(m.x)}" x2="${X(m.x)}" y1="${Tp}" y2="${H - B}" stroke="${muted}" stroke-dasharray="2 3" stroke-width="1"/><circle cx="${X(m.x)}" cy="${Tp + 3}" r="3" fill="${css('--brass')}"/>`;
   for (const se of series) {
     if (!se.pts.length) continue;
     const d = se.pts.map(([x, y], i) => `${i ? 'L' : 'M'}${X(x).toFixed(1)},${Y(y).toFixed(1)}`).join('');
-    s += `<path d="${d}" fill="none" stroke="${se.color}" stroke-width="${se.dash ? 1.5 : 2}" ${se.dash ? 'stroke-dasharray="5 4"' : ''}/>`;
+    if (se.area) { const base = Y(Math.max(y0, 0)); s += `<path d="${d}L${X(se.pts[se.pts.length - 1][0]).toFixed(1)},${base}L${X(se.pts[0][0]).toFixed(1)},${base}Z" fill="${se.color}" fill-opacity="0.09"/>`; }
+    s += `<path d="${d}" fill="none" stroke="${se.color}" stroke-width="${se.width || (se.dash ? 1.5 : 2)}" ${se.dash ? 'stroke-dasharray="5 4"' : ''}/>`;
+    if (se.dots) for (const [x, y] of se.pts) s += `<circle cx="${X(x).toFixed(1)}" cy="${Y(y).toFixed(1)}" r="3" fill="${se.color}"/>`;
+    const e = se.pts[se.pts.length - 1];
+    if (!se.hideEnd) s += `<circle cx="${X(e[0]).toFixed(1)}" cy="${Y(e[1]).toFixed(1)}" r="4" fill="${css('--panel')}" stroke="${se.color}" stroke-width="2"/>`;
   }
+  s += `<line class="xh" y1="${Tp}" y2="${H - B}" x1="0" x2="0" visibility="hidden"/><g class="xd"></g>`;
+  if (o.id) T.charts[o.id] = { series, markers, X, Y, W, L, R, Tp, B, x0, x1, yFmt, band: o.band, refs: o.refs };
   return s + `<text x="${W - R}" y="${H - 7}" text-anchor="end" font-size="10" fill="${muted}" font-family="IBM Plex Sans, sans-serif" dy="-12">step</text></svg>`;
 }
+// ---------------------------------------------------------------- chart hover: crosshair, dots, tooltip
+function tipEl() { let t = $('t-tip'); if (!t) { t = document.createElement('div'); t.id = 't-tip'; t.className = 't-tip'; t.hidden = true; document.body.appendChild(t); } return t; }
+function hideHover() { T.hover = null; tipEl().hidden = true; for (const g of document.querySelectorAll('#training svg[data-chart] .xh')) g.setAttribute('visibility', 'hidden'); for (const g of document.querySelectorAll('#training svg[data-chart] .xd')) g.innerHTML = ''; }
+function redrawHover() {
+  const h = T.hover; if (!h) return;
+  const svg = document.querySelector(`#training svg[data-chart="${h.id}"]`), c = T.charts[h.id];
+  if (!svg || !c) { hideHover(); return; }
+  const rect = svg.getBoundingClientRect();
+  const vx = (h.cx - rect.left) / rect.width * c.W;
+  const wx = c.x0 + (vx - c.L) / (c.W - c.L - c.R) * (c.x1 - c.x0);
+  // snap to the point nearest the pointer; each series then answers at that step
+  let best = null;
+  for (const se of c.series) for (const p of se.pts) if (!best || Math.abs(p[0] - wx) < Math.abs(best[0] - wx)) best = p;
+  if (!best) return;
+  const near = (se) => { let n = null, idx = 0; se.pts.forEach((p, i) => { if (!n || Math.abs(p[0] - best[0]) < Math.abs(n[0] - best[0])) { n = p; idx = i; } }); return [n, idx]; };
+  const reach = (c.x1 - c.x0) * 0.04;
+  const rows = [], dots = [], extra = [];
+  let t = best[2] && best[2].t;
+  for (const se of c.series) {
+    if (!se.pts.length) continue;
+    const [n, i] = near(se);
+    if (Math.abs(n[0] - best[0]) > reach) continue;
+    const delta = i > 0 && !se.noDelta ? n[1] - se.pts[i - 1][1] : null;
+    rows.push(`<div class="r"><i style="background:${se.color}"></i><span>${esc(se.name || '')}</span><b>${c.yFmt(n[1])}</b></div>`);
+    if (delta != null && se.showDelta) rows.push(`<div class="r"><i></i><span class="x">change since previous</span><span class="x">${delta > 0 ? '+' : ''}${c.yFmt(delta)}</span></div>`);
+    dots.push(`<circle cx="${c.X(n[0]).toFixed(1)}" cy="${c.Y(n[1]).toFixed(1)}" r="4.5" fill="${se.color}" stroke="${css('--panel')}" stroke-width="1.5"/>`);
+    if (n[2] && n[2].t) t = t || n[2].t;
+    if (n[2] && n[2].info) extra.push(...n[2].info);
+  }
+  for (const r of c.refs || []) rows.push(`<div class="r"><i style="background:${r.color}"></i><span>${esc(r.label)}</span><b>${c.yFmt(r.y)}</b></div>`);
+  const b = (c.band || []).find((x) => x[0] === best[0]);
+  if (b) extra.push(`likely range ${c.yFmt(b[1])} to ${c.yFmt(b[2])}`);
+  const marks = c.markers.filter((m) => Math.abs(c.X(m.x) - c.X(best[0])) < 7).slice(0, 3).map((m) => `<div class="m">${esc(m.label)}</div>`).join('');
+  const line = svg.querySelector('.xh');
+  line.setAttribute('x1', c.X(best[0])); line.setAttribute('x2', c.X(best[0])); line.setAttribute('visibility', 'visible');
+  svg.querySelector('.xd').innerHTML = dots.join('');
+  const tip = tipEl();
+  tip.innerHTML = `<div class="h">step ${Math.round(best[0]).toLocaleString()}${t ? ' · ' + clock(t) + ' · ' + ago(t) : ''}</div>${rows.join('')}${extra.map((x) => `<div class="x">${esc(x)}</div>`).join('')}${marks}`;
+  tip.hidden = false;
+  const tr = tip.getBoundingClientRect();
+  let left = h.cx + 14, top = h.cy + 14;
+  if (left + tr.width > window.innerWidth - 8) left = h.cx - tr.width - 14;
+  if (top + tr.height > window.innerHeight - 8) top = h.cy - tr.height - 14;
+  tip.style.left = Math.max(8, left) + 'px'; tip.style.top = Math.max(8, top) + 'px';
+}
+document.addEventListener('pointermove', (e) => {
+  const svg = e.target.closest && e.target.closest('#training svg[data-chart]');
+  if (!svg) { if (T.hover) hideHover(); return; }
+  const prev = T.hover && T.hover.id;
+  if (prev && prev !== svg.dataset.chart) hideHover();
+  T.hover = { id: svg.dataset.chart, cx: e.clientX, cy: e.clientY };
+  redrawHover();
+});
+document.addEventListener('pointerleave', hideHover);
+
 function chainOf(run) { const out = [run.id]; let r = run; while (r && r.parent) { out.push(r.parent[0]); r = T.st.runs.find((x) => x.id === r.parent[0]); } return out; }
 function renderCurves(run) {
   const fams = new Set();
   for (const r of T.st.runs) for (const k of Object.keys(r.metrics)) if (!k.startsWith('tp.')) fams.add(k.replace(/^heldout_/, ''));
   const list = [...fams].sort();
-  if (!T.series || !fams.has(T.series)) T.series = list.includes('accuracy') ? 'accuracy' : list[0];
+  if (!T.series || !fams.has(T.series)) T.series = list.includes('selfplay_solved') ? 'selfplay_solved' : list.includes('accuracy') ? 'accuracy' : list[0];
   setHTML($('t-series'), list.map((f) => `<button class="chip ${f === T.series ? '' : 'ghost'}" data-act="series" data-s="${esc(f)}">${esc(f.replace(/_/g, ' '))}</button>`).join(''));
   const chain = chainOf(run);
   for (const r of T.st.runs) if (T.showRuns[r.id] === undefined) T.showRuns[r.id] = chain.includes(r.id);
-  setHTML($('t-runs'), T.st.runs.map((r) => `<button class="chip" data-act="run-toggle" data-r="${esc(r.id)}" aria-pressed="${!!T.showRuns[r.id]}"><i class="dot" style="background:${runColor(r.id)}"></i>${esc(r.name)}</button>`).join('') + '<span class="note">solid = training, dashed = held-out · markers = setting and stage changes</span>');
+  setHTML($('t-runs'), T.st.runs.map((r) => `<button class="chip" data-act="run-toggle" data-r="${esc(r.id)}" aria-pressed="${!!T.showRuns[r.id]}"><i class="dot" style="background:${runColor(r.id)}"></i>${esc(r.name)}</button>`).join('') + `<span class="note">solid = training, dashed = held-out · brass dots = setting and stage changes</span>` + [[0, 'All steps'], [20000, 'Last 20k'], [5000, 'Last 5k']].map(([n, l]) => `<button class="chip ${T.range === n ? '' : 'ghost'}" data-act="range" data-n="${n}">${l}</button>`).join(''));
   if (!T.series) { setHTML($('t-curves'), '<div class="t-empty">No learning curves yet: start the run and connect a trainer.</div>'); return; }
   const series = []; const markers = [];
   for (const r of T.st.runs) {
     if (!T.showRuns[r.id]) continue;
     const col = css(runColor(r.id).slice(4, -1));
     for (const [k, dash] of [[T.series, false], ['heldout_' + T.series, true]]) {
-      const m = r.metrics[k]; if (m && m.length) series.push({ color: col, dash, pts: m.map((p) => [p.step, p.v]) });
+      const m = r.metrics[k]; if (m && m.length) series.push({ color: col, dash, name: r.name + (dash ? ' held-out' : ''), area: !dash && series.length === 0, hideEnd: false, pts: m.map((p) => [p.step, p.v, { t: p.t }]) });
     }
   }
   for (const r of T.st.runs) {
@@ -195,8 +267,83 @@ function renderCurves(run) {
       markers.push({ x: best.step, label: `${r.name} · ${clock(l.t)} ${l.msg}` });
     }
   }
-  const isFrac = /accuracy|agreement|rate|gap|share/.test(T.series);
-  setHTML($('t-curves'), series.length ? lineChart(series, markers, (v) => isFrac ? (100 * v).toFixed(0) + '%' : (+v).toFixed(2)) : '<div class="t-empty">No data for this metric on the selected runs.</div>');
+  if (T.range) {
+    const end = Math.max(...series.flatMap((x) => x.pts.length ? [x.pts[x.pts.length - 1][0]] : [-Infinity]));
+    for (const x of series) x.pts = x.pts.filter((p) => p[0] >= end - T.range);
+  }
+  const isFrac = /accuracy|agreement|rate|gap|share|recall|solved|^acc_/.test(T.series);
+  const fmt = (v) => isFrac ? (100 * v).toFixed(Math.abs(v) < 0.1 ? 2 : 1) + '%' : Math.abs(v) >= 100 ? (+v).toFixed(0) : (+(+v).toPrecision(3)).toString();
+  const tick = (v) => isFrac ? (100 * v).toFixed(0) + '%' : (+(+v).toPrecision(3)).toString();
+  const shown = series.filter((x) => x.pts.length);
+  setHTML($('t-curves'), shown.length ? lineChart(shown, markers, fmt, { id: 'curves', tickFmt: tick, label: 'learning curve' }) : '<div class="t-empty">No data for this metric on the selected runs.</div>');
+  setHTML($('t-legend'), shown.map((x) => {
+    const v = x.pts.map((p) => p[1]);
+    return `<span><i style="border-color:${x.color};${x.dash ? 'border-top-style:dashed' : ''}"></i>${esc(x.name)}: now <b>${fmt(v[v.length - 1])}</b> · min <b>${fmt(Math.min(...v))}</b> · max <b>${fmt(Math.max(...v))}</b></span>`;
+  }).join(''));
+}
+
+// ---------------------------------------------------------------- real progress: held-out solved, against classical, with a projection
+function evalStats(c) {
+  const e = c.eval, rows = e.puzzles || [];
+  const isLb = (p) => String(p.pid || '').startsWith('lb:'), n = (f) => rows.filter(f).length;
+  return { id: c.id, step: c.step, t: c.t, stage: c.stage, solved: n((p) => p.neural != null), total: rows.length, gen: n((p) => p.neural != null && !isLb(p)), genT: n((p) => !isLb(p)),
+    lb: n((p) => p.neural != null && isLb(p)), lbT: n(isLb), classical: n((p) => p.classical != null), beat: n((p) => p.neural != null && p.classical != null && p.neural <= p.classical),
+    gap: e.median_gap_classical, record: e.median_gap_record, look: e.lookaheads, rate: e.solve_rate };
+}
+const median = (v) => { const a = v.slice().sort((x, y) => x - y), m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
+// Theil-Sen line through the recent evaluations: one lucky evaluation cannot swing it. `noise` is the
+// usual distance of an evaluation from the line; a change smaller than that is not a trend.
+function trend(ev) {
+  const pts = ev.slice(-12).map((e) => [e.step, e.solved]);
+  if (pts.length < 4) return null;
+  const sl = [];
+  for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) if (pts[j][0] > pts[i][0]) sl.push((pts[j][1] - pts[i][1]) / (pts[j][0] - pts[i][0]));
+  if (!sl.length) return null;
+  const slope = median(sl), icpt = median(pts.map(([x, y]) => y - slope * x));
+  const noise = Math.max(0.5, 1.48 * median(pts.map(([x, y]) => Math.abs(y - (icpt + slope * x)))));
+  const gain = slope * (pts[pts.length - 1][0] - pts[0][0]);
+  return { slope, icpt, noise, gain, n: pts.length, real: Math.abs(gain) > 2 * noise };
+}
+const dur = (s) => s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' days';
+function renderProgress(run) {
+  const ev = run.checkpoints.filter((c) => c.eval && c.eval.puzzles && c.eval.puzzles.length).map(evalStats);
+  if (!ev.length) { setHTML($('t-score'), '<div class="t-empty">The first evaluation arrives with the first checkpoint.</div>'); setHTML($('t-score-chart'), ''); return; }
+  const cur = ev[ev.length - 1], prev = ev[ev.length - 2], top = ev.reduce((a, b) => (b.solved >= a.solved ? b : a));
+  const d = prev ? cur.solved - prev.solved : null;
+  const tr = trend(ev), speed = (run.throughput && run.throughput.train_steps_per_s) || 0, ahead = 20000;
+  let verdict, cls = '', proj = '–', projNote = 'needs 4 evaluations';
+  if (cur.solved >= cur.classical) { verdict = `The network solves as many held-out puzzles as the classical solver.`; cls = 'good'; }
+  if (tr) {
+    const at = Math.max(0, Math.min(cur.total, tr.icpt + tr.slope * (cur.step + ahead)));
+    proj = `${at.toFixed(0)}<span class="note"> ±${tr.noise.toFixed(1)}</span>`;
+    projNote = `after ${fmtN(ahead)} more steps${speed ? ' (about ' + dur(ahead / speed) + ')' : ''}`;
+    if (!tr.real) verdict = verdict || `<b>No reliable trend.</b> <span>The last ${tr.n} evaluations moved ${tr.gain >= 0 ? '+' : ''}${tr.gain.toFixed(1)} puzzles, within the usual scatter of ±${tr.noise.toFixed(1)}. Treat the projection as flat.</span>`;
+    else if (tr.slope > 0) {
+      const need = cur.classical - cur.solved, steps = need / tr.slope;
+      verdict = verdict || `<b>Improving:</b> <span>about +${(tr.slope * 10000).toFixed(1)} puzzles per 10k steps. If that holds, it reaches the classical ${cur.classical} in about ${fmtN(steps)} steps${speed ? ' (' + dur(steps / speed) + ')' : ''}. A trend rarely stays straight.</span>`;
+      cls = cls || 'good';
+    } else { verdict = verdict || `<b>Falling:</b> <span>about ${(tr.slope * 10000).toFixed(1)} puzzles per 10k steps over the last ${tr.n} evaluations.</span>`; cls = 'bad'; }
+  } else verdict = verdict || `<span>${ev.length} evaluation${ev.length > 1 ? 's' : ''} so far; a projection needs at least 4.</span>`;
+  const delta = d == null ? 'first evaluation' : d === 0 ? 'same as the previous evaluation' : `<span class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : ''}${d}</span> since the previous evaluation`;
+  setHTML($('t-score'), `<div class="t-score">
+    <div class="big"><small>Held-out puzzles solved</small><b>${cur.solved}<span> / ${cur.total}</span></b><div class="t-gauge" title="the mark is the classical solver"><i style="width:${(100 * cur.solved / cur.total).toFixed(1)}%"></i><u style="left:${(100 * cur.classical / cur.total).toFixed(1)}%"></u></div><span class="note">${delta} · ${esc(cur.id)}</span></div>
+    <div><small>Classical solver</small><b>${cur.classical}</b><span class="note">the number to beat</span></div>
+    <div><small>Best so far</small><b>${top.solved}</b><span class="note">${esc(top.id)} · step ${fmtN(top.step)}</span></div>
+    <div><small>Equal or better Sum</small><b>${cur.beat}</b><span class="note">of ${cur.solved} solved, vs classical</span></div>
+    <div><small>Projected</small><b>${proj}</b><span class="note">${projNote}</span></div>
+  </div><div class="t-verdict ${cls}">${verdict}</div>`);
+  const info = (e) => [`${e.id} · ${e.stage}`, `generated ${e.gen}/${e.genT} · leaderboard ${e.lb}/${e.lbT}`, `median Sum vs classical ${signedPct(e.gap)}`, ...(e.look ? [`${e.look} look-aheads`] : [])];
+  const accent = css('--accent'), brass = css('--brass'), series = [
+    { color: accent, name: 'Solved', dots: true, area: true, showDelta: true, pts: ev.map((e) => [e.step, e.solved, { t: e.t, info: info(e) }]) },
+    { color: brass, name: 'Equal or better Sum', dots: true, width: 1.5, pts: ev.map((e) => [e.step, e.beat, { t: e.t }]) }];
+  let band = null;
+  if (tr) {
+    const a = cur.step, b = cur.step + ahead, f = (x) => Math.max(0, tr.icpt + tr.slope * x);
+    series.push({ color: accent, name: 'Projected', dash: true, hideEnd: true, noDelta: true, pts: [[a, f(a)], [a + (b - a) / 2, f(a + (b - a) / 2)], [b, f(b)]] });
+    band = [a, a + (b - a) / 2, b].map((x) => [x, Math.max(0, f(x) - tr.noise), Math.min(cur.total, f(x) + tr.noise)]);
+  }
+  const num = (v) => String(+(+v).toFixed(1));
+  setHTML($('t-score-chart'), lineChart(series, [], num, { id: 'score', height: 200, floor: 0, band, bandColor: accent, refs: [{ y: cur.classical, label: `Classical ${cur.classical}`, color: css('--bad') }], tickFmt: (v) => String(+(+v).toFixed(1)), label: 'held-out puzzles solved by evaluation' }));
 }
 
 // ---------------------------------------------------------------- results
@@ -207,19 +354,22 @@ function renderResults(run) {
   const sim = cks.some((c) => c.eval && c.eval.simulated);
   setHTML($('t-results-note'), sim ? 'numbers from the simulated trainer' : '');
   if (!cks.length) { setHTML($('t-results'), '<div class="t-empty">No checkpoints yet.</div>'); return; }
-  const showAll = T.allCkpts || cks.length <= 12;
-  const shown = showAll ? cks : cks.filter((c, i) => i < 12 || c.id === T.selCkpt || c.promoted);
-  const more = showAll ? (cks.length > 12 ? `<tr><td colspan="7"><button data-act="ckpts-less">Show only the newest 12</button></td></tr>` : '')
-    : `<tr><td colspan="7"><button data-act="ckpts-all">Show all ${cks.length} checkpoints</button></td></tr>`;
+  const showAll = T.allCkpts || cks.length <= 8;
+  const shown = showAll ? cks : cks.filter((c, i) => i < 8 || c.id === T.selCkpt || c.promoted);
+  const more = showAll ? (cks.length > 8 ? `<tr><td colspan="9"><button data-act="ckpts-less">Show only the newest 8</button></td></tr>` : '')
+    : `<tr><td colspan="9"><button data-act="ckpts-all">Show all ${cks.length} checkpoints</button></td></tr>`;
+  const bestSolved = Math.max(0, ...cks.filter((c) => c.eval && c.eval.puzzles).map((c) => evalStats(c).solved));
+  const newest = withEval && withEval.id;
   const rows = shown.map((c) => {
-    const e = c.eval || {};
-    return `<tr aria-selected="${c.id === T.selCkpt}"><td>${esc(c.id)}${c.promoted ? ' <span class="tag live">neural solver</span>' : ''}</td><td>${esc(c.stage)}</td><td class="num">${fmtN(c.step)}</td>
-      <td class="num">${pct(e.solve_rate)}</td><td class="num">${signedPct(e.median_gap_classical)}</td><td class="num">${signedPct(e.median_gap_record)}</td>
-      <td><button data-act="ckpt" data-id="${esc(c.id)}">Show</button> <button data-act="branch" data-id="${esc(c.id)}" title="start a new run from this checkpoint with the current settings">Branch</button> <button data-act="promote" data-id="${esc(c.id)}" ${c.promoted ? 'disabled' : ''}>Use for solver</button> <button data-act="test-open" data-id="${esc(c.id)}" title="run this checkpoint on puzzles you choose">Test</button></td></tr>`;
+    const e = c.eval || {}, st = e.puzzles ? evalStats(c) : null;
+    const open = T.showDetail && c.id === T.selCkpt;
+    return `<tr class="${c.id === newest ? 'current' : ''}" aria-selected="${open}"><td>${esc(c.id)}${c.promoted ? ' <span class="tag live">neural solver</span>' : ''}${st && st.solved === bestSolved ? ' <span class="tag live">best</span>' : ''}</td><td>${esc(c.stage)}</td><td class="num">${fmtN(c.step)}</td>
+      <td class="num solved">${st ? `<b>${st.solved}</b> <span class="sub">/ ${st.total}</span>` : '–'}</td><td class="num">${st ? `${st.gen}<span class="sub"> gen</span> ${st.lb}<span class="sub"> lb</span>` : '–'}</td><td class="num">${st ? st.beat : '–'}</td><td class="num">${signedPct(e.median_gap_classical)}</td><td class="num">${signedPct(e.median_gap_record)}</td>
+      <td><button data-act="ckpt" data-id="${esc(c.id)}" ${st ? '' : 'disabled'}>${open ? 'Hide' : 'Puzzles'}</button> <button data-act="branch" data-id="${esc(c.id)}" title="start a new run from this checkpoint with the current settings">Branch</button> <button data-act="promote" data-id="${esc(c.id)}" ${c.promoted ? 'disabled' : ''}>Use for solver</button> <button data-act="test-open" data-id="${esc(c.id)}" title="run this checkpoint on puzzles you choose">Test</button></td></tr>`;
   }).join('') + more;
   const sel = run.checkpoints.find((c) => c.id === T.selCkpt);
   let detail = '';
-  if (sel && sel.eval && sel.eval.puzzles) {
+  if (T.showDetail && sel && sel.eval && sel.eval.puzzles) {
     const pr = sel.eval.puzzles.map((p) => {
       const rel = (a, b) => (a != null && b) ? (a - b) / b : null;
       const cell = (g) => `<td class="num" style="color:${g == null ? 'inherit' : g <= 0 ? 'var(--good)' : 'var(--bad)'}">${signedPct(g)}</td>`;
@@ -230,7 +380,7 @@ function renderResults(run) {
     detail = `<div class="panel-head"><h2>${esc(sel.id)} on held-out puzzles</h2></div><p class="t-howto">${how}</p><div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th class="num">Neural Sum</th><th class="num">Best classical</th><th class="num">Record</th><th class="num">vs classical</th><th class="num">vs record</th></tr></thead><tbody>${pr}</tbody></table></div>`;
   }
   const recs = run.records.length ? run.records.map((r) => `<li>${esc(r.pid)}: Sum ${esc(r.sum)} ${r.verified_by ? '(verified by ' + esc(r.verified_by) + ')' : ''}</li>`).join('') : '<li class="note">No new records yet. Records only count after omsim confirms them.</li>';
-  setHTML($('t-results'), `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Checkpoint</th><th>Stage</th><th class="num">Step</th><th class="num">Solve rate</th><th class="num">vs classical</th><th class="num">vs record</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${detail}<div class="panel-head"><h2>New records</h2></div><ul class="t-records">${recs}</ul>`);
+  setHTML($('t-results'), `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Checkpoint</th><th>Stage</th><th class="num">Step</th><th class="num">Solved</th><th class="num">Split</th><th class="num" title="solved with a Sum equal to or better than the classical solver">Equal or better</th><th class="num">vs classical</th><th class="num">vs record</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${detail}<div class="panel-head"><h2>New records</h2></div><ul class="t-records">${recs}</ul>`);
 }
 
 // ---------------------------------------------------------------- hardware, throughput, data, log
@@ -373,7 +523,8 @@ document.addEventListener('click', (e) => {
   else if (a === 'discard') { T.edits = {}; T.formKey = ''; $('t-settings').dataset.h = ''; render(); }
   else if (a === 'series') { T.series = el.dataset.s; render(); }
   else if (a === 'run-toggle') { T.showRuns[el.dataset.r] = !T.showRuns[el.dataset.r]; render(); }
-  else if (a === 'ckpt') { T.selCkpt = el.dataset.id; render(); }
+  else if (a === 'ckpt') { T.showDetail = !(T.showDetail && T.selCkpt === el.dataset.id); T.selCkpt = el.dataset.id; render(); }
+  else if (a === 'range') { T.range = +el.dataset.n; render(); }
   else if (a === 'branch') control({ action: 'branch', run: run.id, checkpoint: el.dataset.id }).then((ok) => ok && OL().toast('New run started from ' + el.dataset.id));
   else if (a === 'promote') control({ action: 'promote', run: run.id, checkpoint: el.dataset.id });
   else if (a === 'test-open') { T.testFor = el.dataset.id; render(); $('t-testform').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
