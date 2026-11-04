@@ -1,0 +1,208 @@
+<title>Opus Lab</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: workbench — puzzle shelf | transmutation board | solver race. Stacks to one column on phones. */
+:root {
+  --bg: #eef1f0; --panel: #f8faf9; --ink: #18211f; --muted: #5d6b67; --line: #d3dbd8; --grid: #dde4e1;
+  --accent: #1f7a6d; --accent-ink: #ffffff; --brass: #a8792b;
+  --c-planner-1: #7d9a93; --c-planner-2: #1f7a6d; --c-planner-3: #c2410c; --c-evolution-1: #b0721c; --c-evolution-2: #2563c9; --c-hybrid-1: #6a55c9; --c-nrpa-1: #c0396b;
+  --good: #2f8a4a; --bad: #b8433a; --warn: #a8792b;
+  --glyph-bond: #c9a24a; --glyph-unbond: #8a8f99; --glyph-calc: #9fb7c6; --glyph-proj: #b7a0d8; --glyph-disp: #c98a7a; --glyph-conv: #cdb6e6;
+  --font-display: "Cinzel", "Trajan Pro", Georgia, serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #111615; --panel: #171e1c; --ink: #e3ebe8; --muted: #93a39e; --line: #2a3532; --grid: #222b29;
+  --accent: #3fb3a1; --accent-ink: #0b1312; --brass: #d3a252;
+  --c-planner-1: #8fb0a8; --c-planner-2: #3fb3a1; --c-planner-3: #fb8a4c; --c-evolution-1: #e09a3c; --c-evolution-2: #6aa2ff; --c-hybrid-1: #9c8af0; --c-nrpa-1: #ec7aa4;
+  --good: #5cc277; --bad: #e0786d; --warn: #d3a252;
+  --glyph-bond: #b48d36; --glyph-unbond: #5d636d; --glyph-calc: #5d7889; --glyph-proj: #7a62a3; --glyph-disp: #9a5f50; --glyph-conv: #6a5a85;
+  color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #111615; --panel: #171e1c; --ink: #e3ebe8; --muted: #93a39e; --line: #2a3532; --grid: #222b29;
+  --accent: #3fb3a1; --accent-ink: #0b1312; --brass: #d3a252;
+  --c-planner-1: #8fb0a8; --c-planner-2: #3fb3a1; --c-planner-3: #fb8a4c; --c-evolution-1: #e09a3c; --c-evolution-2: #6aa2ff; --c-hybrid-1: #9c8af0; --c-nrpa-1: #ec7aa4;
+  --good: #5cc277; --bad: #e0786d; --warn: #d3a252;
+  --glyph-bond: #b48d36; --glyph-unbond: #5d636d; --glyph-calc: #5d7889; --glyph-proj: #7a62a3; --glyph-disp: #9a5f50; --glyph-conv: #6a5a85;
+  color-scheme: dark }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 14px; line-height: 1.45;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 12px 24px; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; padding-bottom: 12px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
+.brand { display: flex; align-items: baseline; gap: 10px; margin-right: auto; }
+.brand h1 { font-family: var(--font-display); font-weight: 600; font-size: 22px; letter-spacing: 0.06em; margin: 0; }
+.brand span { color: var(--muted); font-size: 13px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.btn { border: 1px solid var(--line); background: var(--panel); padding: 6px 12px; border-radius: 6px; }
+.btn:hover { border-color: var(--accent); }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; min-width: 92px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.seg button { border: 0; background: var(--panel); padding: 6px 10px; }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+.field { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+.field input[type=number] { width: 76px; padding: 5px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+label.file { position: relative; overflow: hidden; }
+label.file input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+
+.bench { display: grid; grid-template-columns: minmax(230px, 280px) minmax(0, 1fr) minmax(260px, 330px); gap: 14px; align-items: start; }
+@media (max-width: 1100px) { .bench { grid-template-columns: minmax(220px, 260px) minmax(0, 1fr); } .race { grid-column: 1 / -1; } }
+@media (max-width: 720px) { .bench { grid-template-columns: minmax(0, 1fr); } }
+section.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+.panel h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.12em; color: var(--muted); margin: 0; font-weight: 600; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+
+/* puzzle shelf */
+.shelf ol { list-style: none; margin: 0; padding: 4px; max-height: calc(100vh - 160px); overflow-y: auto; }
+@media (max-width: 720px) { .shelf ol { max-height: 300px; } }
+.shelf li button { width: 100%; text-align: left; border: 0; background: transparent; padding: 7px 8px; border-radius: 6px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
+.shelf li button:hover { background: var(--bg); }
+.shelf li button[aria-current="true"] { background: var(--bg); box-shadow: inset 2px 0 0 var(--accent); }
+.pz-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pz-cat { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+.pz-rec { grid-column: 1 / -1; font-size: 12px; color: var(--muted); }
+.pz-rec b { color: var(--ink); font-family: var(--font-mono); font-weight: 500; }
+.setbar { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.setbar input { accent-color: var(--accent); vertical-align: -2px; }
+.good { color: var(--good); }
+.recipe a { color: var(--accent); }
+.pz-sums { grid-column: 1 / -1; display: flex; gap: 6px; font-size: 12px; }
+.pz-sums span { font-family: var(--font-mono); font-variant-numeric: tabular-nums; min-width: 38px; color: var(--muted); }
+.pz-sums span b { font-weight: 600; }
+.pz-sums .win { color: var(--ink); }
+.dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-right: 4px; vertical-align: 1px; }
+.tally { display: flex; gap: 10px; font-size: 12px; color: var(--muted); }
+
+/* board */
+.board .stage { position: relative; aspect-ratio: 16 / 11; max-width: 100%; }
+.board canvas { width: 100%; height: 100%; display: block; }
+.board .empty { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: var(--muted); padding: 24px; pointer-events: none; }
+.recipe { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.recipe .mol { display: inline-flex; align-items: center; gap: 6px; }
+.recipe .arrow { color: var(--muted); }
+.recipe svg { display: block; }
+.metrics { display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 10px 12px; border-top: 1px solid var(--line); align-items: baseline; }
+.metric { display: flex; flex-direction: column; }
+.metric small { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); }
+.metric b { font-family: var(--font-mono); font-size: 18px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.metric.sum b { color: var(--accent); }
+.player { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--line); }
+.player input[type=range] { width: 120px; accent-color: var(--accent); }
+.tapes { padding: 8px 12px 12px; border-top: 1px solid var(--line); overflow-x: auto; }
+.tape { display: flex; gap: 3px; align-items: center; margin-top: 4px; }
+.tape .lbl { width: 70px; flex: none; font-size: 12px; color: var(--muted); }
+.tape i { font-style: normal; font-family: var(--font-mono); font-size: 11px; width: 22px; height: 22px; display: inline-grid; place-items: center; border: 1px solid var(--line); border-radius: 4px; flex: none; }
+.tape i.now { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.tape i.blank { opacity: 0.35; }
+.err { color: var(--bad); }
+.note { color: var(--muted); font-size: 12.5px; }
+
+/* race */
+.race .runner { padding: 10px 12px; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; }
+.race .runner:last-of-type { border-bottom: 0; }
+.runner .name { font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.runner .best { font-family: var(--font-mono); font-size: 20px; text-align: right; font-variant-numeric: tabular-nums; }
+.runner .desc { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
+.runner .stats { grid-column: 1 / -1; font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.runner .breakdown, .runner .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.runner .breakdown { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); text-align: right; }
+.runner button.view { grid-column: 1 / -1; justify-self: start; border: 1px solid var(--line); background: transparent; border-radius: 5px; font-size: 12px; padding: 2px 8px; }
+.runner button.view[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
+.runner.off .best, .runner.off .desc, .runner.off .breakdown, .runner.off .stats { opacity: 0.45; }
+.switch { width: 30px; height: 17px; border-radius: 99px; border: 1px solid var(--line); background: var(--grid); padding: 0; position: relative; flex: none; }
+.switch span { position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: var(--muted); transition: left 0.15s; }
+.switch[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
+.switch[aria-checked="true"] span { left: 15px; background: var(--accent-ink); }
+.ctrl { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; justify-content: space-between; margin: -4px 0 12px; }
+.chips, .knobs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chip { border: 1px solid var(--line); background: var(--panel); border-radius: 99px; padding: 3px 10px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 5px; }
+.chip[aria-pressed="false"] { opacity: 0.5; text-decoration: line-through; }
+.chip[aria-pressed="true"] { border-color: var(--ink); }
+.chip.ghost { color: var(--muted); text-decoration: none; opacity: 1; border-style: dashed; }
+.chip.ghost[aria-pressed="true"] { color: var(--ink); border-style: solid; }
+.knobs .field input { width: 54px; padding: 3px 5px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.cardbtns { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; }
+.runner .cardbtns button.view { grid-column: auto; }
+.pill.new { border-color: currentColor; color: var(--accent); }
+.pill { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; border-radius: 99px; padding: 1px 7px; border: 1px solid var(--line); color: var(--muted); font-weight: 500; }
+.pill.lead { border-color: var(--good); color: var(--good); }
+.chart { padding: 6px 12px 12px; }
+.chart svg { width: 100%; height: auto; display: block; }
+.legend { display: flex; gap: 12px; font-size: 12px; color: var(--muted); padding: 0 12px 10px; flex-wrap: wrap; }
+.export { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
+.export .btn { font-size: 12.5px; padding: 4px 10px; }
+footer.about { margin-top: 16px; color: var(--muted); font-size: 12.5px; max-width: 900px; }
+footer.about b { color: var(--ink); font-weight: 600; }
+.toast { position: fixed; right: max(16px, env(safe-area-inset-right, 0px)); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); background: var(--ink); color: var(--bg); padding: 8px 14px; border-radius: 6px; font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<header class="top">
+  <div class="brand"><h1>Opus Lab</h1><span>solvers racing on hex-grid transmutation puzzles</span></div>
+  <div class="controls">
+    <button class="btn primary" id="run">Start</button>
+    <div class="seg" role="group" aria-label="What the solvers work on">
+      <button id="mode-focus" aria-pressed="true">This puzzle</button>
+      <button id="mode-sweep" aria-pressed="false">All puzzles</button>
+    </div>
+    <div class="seg" role="group" aria-label="Puzzle set">
+      <button id="set-lb" aria-pressed="true">Leaderboard</button>
+      <button id="set-gen" aria-pressed="false">Generated mix</button>
+    </div>
+    <span class="controls" id="genctl"><span class="field"><label for="seed">Mix seed</label><input id="seed" type="number" min="1" value="7"></span>
+    <button class="btn" id="regen">New mix</button></span>
+    <label class="btn file" for="import">Import .puzzle<input id="import" type="file" accept=".puzzle" multiple></label>
+  </div>
+</header>
+
+<section class="ctrl" id="panel" aria-label="Control panel"></section>
+
+<main class="bench">
+  <section class="panel shelf" aria-label="Puzzles">
+    <div class="panel-head"><h2>Puzzles</h2><div class="tally" id="tally"></div></div>
+    <div class="setbar"><span class="note" id="setnote"></span><label class="note"><input type="checkbox" id="unsup"> show puzzles that can't be simulated yet</label></div>
+    <ol id="plist"></ol>
+  </section>
+
+  <section class="panel board" aria-label="Best solution">
+    <div class="recipe" id="recipe"></div>
+    <div class="stage"><canvas id="cv"></canvas><div class="empty" id="empty">Press Start. The solvers begin on the selected puzzle and the best machine found so far is replayed here.</div></div>
+    <div class="metrics" id="metrics"></div>
+    <div class="player">
+      <button class="btn" id="play">Pause</button>
+      <span class="field"><label for="speed">Speed</label><input id="speed" type="range" min="1" max="30" value="6"></span>
+      <span class="mono note" id="cyc">cycle –</span>
+      <span class="note" id="via"></span>
+    </div>
+    <div class="tapes" id="tapes"></div>
+  </section>
+
+  <section class="panel race" aria-label="Solver race">
+    <div class="panel-head"><h2>Solver race</h2><span class="note mono" id="clock"></span></div>
+    <div id="runners"></div>
+    <div class="chart" id="chart"></div>
+    <div class="legend" id="legend"></div>
+    <div class="export">
+      <button class="btn" id="copy-json">Copy solution JSON</button>
+      <button class="btn" id="copy-sol">Copy .solution (base64)</button>
+    </div>
+  </section>
+</main>
+
+<footer class="about">
+  <p><b>What this is.</b> A simulator that follows the rules of the community simulator omsim: two half-cycles per cycle, continuous collision checks, bonder, unbonder, calcification, projection and disposal glyphs, and arm, bi-, tri- and hexa-arms, pistons and tracks. Score is <b>Sum = cost + cycles + area</b>, lower is better, as on the community leaderboard's Sum category. The puzzle mix is generated from bond, calcify, split, project, reshape, carry and mix templates. Results are saved per solver and puzzle (to your account when the page can use its database, otherwise in this browser); on the next visit they are re-checked and handed back to the solvers so the search continues from them. The simulator covers bonding, unbonding, triplex and multi-bonders, calcification, duplication, projection, purification, animismus, dispersion, unification and disposal; polymers, production puzzles and the Van Berlo / Ravari wheels are not simulated. The <b>Leaderboard</b> set holds every puzzle with a Sum record on the community leaderboard (zlbb.faendir.com), oldest record first. A record's date is the upload date of its GIF, because the leaderboard's own history was reset in October 2026; files re-hosted in August 2022 read as that date, so those records are at least that old. Cycles and area here follow omsim's rules but area is approximated, so a gap to the record is indicative, not an official score. Import your own <span class="mono">.puzzle</span> files from the game's custom folder to try real puzzles; production, polymer, triplex and vitae/mors puzzles are flagged as not supported.</p>
+  <p><b>Planner</b>: one arm at the centre, parts placed only on hexes the gripper can reach (placements drawn partly from a layout policy that learns from its best results), then weighted A* for the shortest program that makes every product once and returns the board to its start state. <b>Evolution</b>: a genetic algorithm from scratch with reach-anchored layouts, macro-built tapes and 17 mutation operators. <b>Hybrid</b>: planner solutions as seeds, then neighbourhood descent and the same GA to push Sum down. <b>Monte Carlo</b>: Nested Rollout Policy Adaptation (Rosin 2011); each playout builds a full machine decision by decision and the nested levels shift a softmax policy toward the best playout. If a whole run finds nothing it is warm-started from a planner seed, and later runs restart around the best sequence. Each solver family has versions: the newest races by default and gets its own colour, and <b>Compare</b> on its card races it against the previous version with everything else off. The control strip switches solvers on and off and sets how many worker threads each solver gets (Auto spreads your CPU cores across the running solvers); several threads of one solver run independent searches with different random seeds, or split the puzzle list when sweeping.</p>
+</footer>
+
+<script id="om-src">/*__OM_SRC__*/</script>
+<script>/*__APP__*/</script>

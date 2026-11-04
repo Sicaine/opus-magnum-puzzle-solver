@@ -1,0 +1,10 @@
+const fs = require('fs');
+const src = fs.readFileSync('src/engine.js', 'utf8') + '\n' + fs.readFileSync('src/solvers.js', 'utf8');
+const lbData = fs.existsSync('src/leaderboard.json') ? fs.readFileSync('src/leaderboard.json', 'utf8') : '[]';
+const app = 'window.OM_LEADERBOARD = ' + lbData + ';\n' + fs.readFileSync('src/app.js', 'utf8');
+let html = fs.readFileSync('src/index.html', 'utf8');
+if (/<\/script/i.test(src + app)) throw new Error('script contains </script');
+html = html.replace('/*__OM_SRC__*/', () => src).replace('/*__APP__*/', () => app);
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/opus-lab.html', html);
+console.log('built dist/opus-lab.html', (html.length / 1024).toFixed(1) + ' KB');

@@ -1,0 +1,21 @@
+const { chromium } = require('playwright');
+(async () => {
+  const b = await chromium.launch(); const p = await b.newPage({ viewport: { width: 1400, height: 1000 } });
+  const errs = []; p.on('console', m => { if (m.type() === 'error') errs.push(m.text().slice(0, 300)); }); p.on('pageerror', e => errs.push('PAGEERR ' + e.message));
+  await p.goto('file://' + require('path').resolve(__dirname, '../../dist/opus-lab.html'));
+  await p.waitForTimeout(6000);
+  const panel = () => p.evaluate(() => document.getElementById('panel').innerText.replace(/\n+/g, ' | '));
+  console.log('cores', await p.evaluate(() => navigator.hardwareConcurrency), '| panel:', await panel());
+  console.log(await p.evaluate(() => [...document.querySelectorAll('.runner')].map(r => r.innerText.replace(/\n+/g, ' / ')).join('\n')));
+  await p.click('#all-off'); await p.waitForTimeout(500); console.log('all off:', await panel());
+  await p.click('#all-on'); await p.waitForTimeout(500);
+  await p.click('#set-gen'); await p.waitForTimeout(300);
+  await p.click('#plist li:nth-child(23) button');
+  await p.click('button.cmp[data-fam="evolution"]'); await p.waitForTimeout(12000);
+  console.log('compare:', await panel());
+  console.log(await p.evaluate(() => [...document.querySelectorAll('.runner')].map(r => r.innerText.replace(/\n+/g, ' / ')).join('\n')));
+  await p.screenshot({ path: (process.argv[2] || require('os').tmpdir()) + '/shot6.png' });
+  await p.click('#cmp-exit'); await p.waitForTimeout(800); console.log('exit:', await panel());
+  console.log('errors', errs);
+  await b.close();
+})();

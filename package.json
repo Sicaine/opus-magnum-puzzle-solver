@@ -1,0 +1,14 @@
+{
+  "name": "opus-lab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Opus Magnum puzzle simulator with racing solvers (planner, evolution, hybrid, NRPA)",
+  "scripts": {
+    "build": "node build.js",
+    "test": "node test/sim.test.js && node test/glyphs.test.js",
+    "test:browser": "node build.js && node test/browser/smoke.js && node test/browser/human-clicks.js && node test/browser/save-restore.js"
+  },
+  "devDependencies": {
+    "playwright": "^1.48.0"
+  }
+}
