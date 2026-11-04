@@ -57,7 +57,7 @@ every random point collides in the first few cycles, so the fitness signal is ve
 | Solver | Versions | Idea |
 |---|---|---|
 | **Planner** | v1 uniform hub layouts, v2 learned layouts, **v3** + track | One arm at the centre, parts only on reachable hexes, weighted A\* for the shortest cyclic program. v2 samples layouts from a softmax policy that is pulled toward its best layouts (NRPA-style update). v3 lets the arm ride a straight track of 2–4 hexes (fixed direction, a free 6× symmetry cut) and adds track moves to A\*. |
-| **Evolution** | v1, **v2** | v1: steady-state GA from scratch, reach-anchored layouts, macro tapes, 17 mutations. v2: 4 islands with migration and adaptive mutation, station-aware route tapes (turn counts computed from where parts sit), tracks, reaction-progress fitness, memetic neighbourhood descent. |
+| **Evolution** | v1, v2, **v3** | v1: steady-state GA from scratch, reach-anchored layouts, macro tapes, 17 mutations. v2: 4 islands with migration and adaptive mutation, station-aware route tapes (turn counts computed from where parts sit), tracks, reaction-progress fitness, memetic neighbourhood descent. v3 (Rust only): MAP-Elites over working machines seeded by Planner and Width, with an arm-splitting operator; see the section below. |
 | **Hybrid** | v1 | Planner seeds, then neighbourhood descent and the GA to push Sum down. |
 | **Monte Carlo** | v1 | Nested Rollout Policy Adaptation (Rosin 2011): a playout builds a whole machine decision by decision (colliding moves rejected); level 3, N = 24. Warm-starts from a planner seed when playouts find nothing; later runs restart around the best sequence. |
 
@@ -107,3 +107,48 @@ The classical solvers stop at about half the held-out puzzles, and the same A\* 
 - Timing noise is real: the search uses wall-clock deadlines, so reruns with one seed differ by 10–20 % on single puzzles.
 - All 24 solutions exported in a spot check (18 one-arm, 6 two-arm with overlapping loops) match real omsim on cost, cycles and area.
 - Unsolved at 30 s: a mix of large products and recipes with many glyph types. My guess, not tested, is that spines give the five-cell unification and dispersion glyphs poor access.
+
+## Evolving working machines, reviewed 2026-11
+
+**What the gap is.** Comparing `width@1` with the leaderboard's best Sum records on the first 13 puzzles: our cost is lower (40-70 against 50-110), but cycles are about 2-6 times the records'. The records are pipelines: several arms with short tapes (Face Powder: two `arm1`, period 6). A one-arm machine cannot reach that by point mutation, because every step on the way costs an arm first. So I evolved the architecture, not instructions.
+
+| Approach | What I read | Fit here |
+|---|---|---|
+| **MAP-Elites** | [Chatzilygeroudis et al., survey](https://ar5iv.labs.arxiv.org/html/2012.04322); [Urquhart & Hart 2018](https://arxiv.org/pdf/1805.11555) (scheduling: an EA wins at very small budgets, MAP-Elites at larger ones) | **Taken.** Keeps "stepping stones": a machine with one more arm survives while it is still worse on Sum. |
+| **Emitters and bandits** | [Cully, ME-MAP-Elites, GECCO 2021](https://ar5iv.labs.arxiv.org/html/2007.05352) | **Taken.** A bandit picks the operator, rewarded by archive improvements. Discounted counts here, not their 50-generation window. |
+| **Gene duplication** | [Koza, IJCAI 1995](https://ijcai.org/proceedings/1995/96) | **Taken**, as the main operator: duplicate an arm, then let the copy take over part of the work. |
+| **Neutral drift** | [Turner & Miller 2015](https://gpbib.cs.ucl.ac.uk/gp-html/Turner_2015_GPEMa.html) | **Taken.** `tighten` accepts equal Sum, so timing can drift out of a local optimum. |
+| **Plan improvement by LNS** | [Siddiqui & Haslum, JAIR 2015](https://jair.org/index.php/jair/article/view/10966) (needs an initial plan from other methods; combining techniques worked best) | Supports seeding from other solvers. |
+| Seeding | [Ahmad & Helmuth 2018](https://www.cs.hamilton.edu/~thelmuth/Pubs/2018-GECCO-workshop-semantic-initialization.pdf): no significant gain from seeding with lexicase selection | A warning, not a blocker: here the seeds are complete solutions, which unseeded evolution mostly never finds (v2: 2 of 40). |
+| Multi-objective QD | [MOME, Pierrot et al.](https://arxiv.org/abs/2202.03057v2): a Pareto front per cell | Not built. Sum is one number, though it is a natural next step. |
+| Lexicase selection | [Helmuth & Spector](https://ar5iv.labs.arxiv.org/html/2106.06085): typically needs 8-10 training cases | Rejected. One puzzle gives one case, so there is nothing to filter on. |
+| Stochastic superoptimisation | [STOKE](https://arxiv.org/abs/1211.0557) (abstract only this time) | Same shape as `tighten`: start from a working program and search cheaper ones. |
+| Opus Magnum and factory games | [biggieblog: Optimizing Cost](https://biggieblog.com/?p=1272), [2023 tournament recap](https://biggieblog.com/?p=869), [Approaching a Limit](https://biggieblog.com/?p=1806); [Patterson et al., Factorio](https://arxiv.org/abs/2310.01505) (constraint model) | No evolutionary work on Opus Magnum found. Sum rewards balance: the recap's winning Sum was cheaper but slower than its rival. |
+
+Not reviewed in depth, for lack of time: PushGP, grammatical evolution, novelty search, surrogate models, Cartesian GP beyond neutral drift.
+
+**Evolution v3 (`evolution@3`, `om-core/src/solvers/evo3.rs`).**
+- *Seeds*: embedded `planner@3` and `width@1` run alone until a machine exists, then get 25 % of the time. Each seed starts one of 6 lineages.
+- *Archive*: one elite per (arms, track, period / 4, lineage). The lineage makes each seed an island, so different layouts do not compete early.
+- *Split*: hand a contiguous run of an arm's transfers to a copy turned rigidly about the one hex where it meets the machine. Most rigid copies do not fit a packed hub, so a single transfer can also be *reseated*: any seat around the hand-over, any swing, with the part it owns re-posed so the molecule arrives the same way round. A transfer between two shared parts uses their other common neighbour. The busiest arm is favoured, since it sets the period.
+- *Tighten*: remove a blank slot from every arm at the same cycle, drifting timing when stuck. *Rehome*: start an arm at its first grab, removing the walk out and back across the tape wrap. *Reroute*: shortest moves between grips.
+- *Result on the top machines*: Waterproof Sealant 4 arms, period 6, 37-38 cycles (record 48 at higher Sum); Health Tonic 3 arms, 49 cycles (record 49).
+
+**Result** (6 threads, seed fixed, same puzzles; "shared" is the fair column):
+
+| Set | evolution@2 | planner@3 | hybrid@1 | width@1 | **evolution@3** |
+|---|---|---|---|---|---|
+| Generated, 5 s: solved of 24 | 14 | 21 | 23 | 24 | **24** |
+| median Sum of all solved | 84.5 | 116 | 122 | 132 | 118.5 |
+| median on the 21 solved by planner, hybrid, width, v3 | not all solved | 116 | 117 | 118 | **113** |
+| Leaderboard first 40, 5 s: solved | 2 | 8 | 8 | **18** | 17 |
+| median Sum of all solved | 111 | 183 | 194 | 297 | 257 |
+| median on the 8 solved by planner, hybrid, width, v3 | not all solved | 183 | 194 | 198.5 | **166** |
+| Leaderboard first 40, 30 s: solved | not run | not run | not run | **23** | 21 |
+
+- Head to head at 5 s, v3 wins-losses: generated 12-7 against planner, 10-10 against hybrid, 16-4 against width; leaderboard 6-2, 5-3, 11-4. Against evolution@2 on the puzzles both solve it is 4-7 (generated) and 0-2 (leaderboard): v2 still wins the easy puzzles it reaches.
+- At 30 s on the 19 leaderboard puzzles both solve, v3's median is 253 against width's 271, but only 10-9 in wins. That width run is an earlier one from the same setup, not rerun alongside.
+- Coverage is width's, slightly less: the seeds get less time.
+- Large machines barely gain. On long tapes a split removes little of the period and each simulation is slow; v3 is still 2-3 times the records there.
+
+**Not measured.** v3's solutions were **not** checked against real omsim, only our simulator; do that before trusting any of them as a record. A `merge` operator (inverse of split, to remove spare arms) was written and removed unbenchmarked; machines still overspend on arms. Multi-gripper arms are not split or created, although `arm1 + arm6` is the commonest record shape. Benchmarks ran on the build just before debug code and `merge` were removed.

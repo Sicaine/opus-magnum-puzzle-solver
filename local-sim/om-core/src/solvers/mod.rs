@@ -1,11 +1,12 @@
 //! Solvers (port of `src/solvers.js`): Planner v1-v3, Evolution v1-v2, Hybrid, Monte Carlo (NRPA),
-//! plus the Rust-only Width solver (not in the browser version).
+//! plus the Rust-only Width solver and Evolution v3 (not in the browser version).
 //! Every solver is a resumable state machine: `iterate(ms)` does a slice of work, so a scheduler can
 //! time-share any number of (solver, puzzle) jobs over a pool of threads.
 
 pub mod layout;
 pub mod planner;
 pub mod evo;
+pub mod evo3;
 pub mod nrpa;
 pub mod hybrid;
 pub mod width;
@@ -86,13 +87,14 @@ macro_rules! slice_loop {
     }};
 }
 
-/// Solver registry: keys like the web page ("planner@3", "evolution@2", "hybrid@1", "nrpa@1", "width@1").
+/// Solver registry: keys like the web page ("planner@3", "evolution@3", "hybrid@1", "nrpa@1", "width@1").
 pub const RUNNERS: &[(&str, &str)] = &[
     ("planner@1", "Planner v1: uniform random hub layouts + A* over cyclic programs"),
     ("planner@2", "Planner v2: learned hub layouts + A*"),
     ("planner@3", "Planner v3: v2 + tracks (up to three rings of stations), deeper search"),
     ("evolution@1", "Evolution v1: genetic algorithm from scratch"),
     ("evolution@2", "Evolution v2: islands, route tapes, tracks, reaction-progress fitness, memetic polish"),
+    ("evolution@3", "Evolution v3: quality-diversity archive of working machines, arm-splitting duplication, period tightening"),
     ("hybrid@1", "Hybrid: planner seeds -> neighbourhood descent + GA polish"),
     ("nrpa@1", "Monte Carlo: nested rollout policy adaptation, planner warm start"),
     ("width@1", "Width: best-first width search over recipe landmarks, spine layouts, multi-arm pipelining"),
@@ -103,7 +105,8 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "planner@2" => Box::new(planner::Planner::new(p, seed, planner::Version::V2)),
         "planner@3" | "planner" => Box::new(planner::Planner::new(p, seed, planner::Version::V3)),
         "evolution@1" => Box::new(evo::Evo::new(p, seed, evo::EvoOpts::v1())),
-        "evolution@2" | "evolution" => Box::new(evo::Evo::new(p, seed, evo::EvoOpts::v2())),
+        "evolution@2" => Box::new(evo::Evo::new(p, seed, evo::EvoOpts::v2())),
+        "evolution@3" | "evolution" => Box::new(evo3::Evo3::new(p, seed)),
         "hybrid@1" | "hybrid" => Box::new(hybrid::Hybrid::new(p, seed)),
         "nrpa@1" | "nrpa" => Box::new(nrpa::Nrpa::new(p, seed)),
         "width@1" | "width" => Box::new(width::Width::new(p, seed)),

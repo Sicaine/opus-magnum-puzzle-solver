@@ -9,6 +9,7 @@ running locally on the GPU machine.
 |---|---|---|
 | Browser simulator + 4 classical solvers (Planner v1–3, Evolution v1–2, Hybrid, NRPA) | `src/`, `build.js` → `dist/opus-lab.html` | done |
 | Width solver (`width@1`): best-first width search, Rust only | `local-sim/om-core/src/solvers/width.rs` | done, in the race; 18 of the first 40 leaderboard puzzles at 5 s (A\*: 8), see RESEARCH.md |
+| Evolution v3 (`evolution@3`): MAP-Elites over working machines with arm-splitting, Rust only | `local-sim/om-core/src/solvers/evo3.rs` | done, in the race; lowest shared median Sum at 5 s (113 generated, 166 leaderboard); not yet checked against omsim, see RESEARCH.md |
 | Rust port: simulator, solvers, server with Race and Training tabs | `local-sim/om-core`, `local-sim/om-server`, `local-sim/web` | done |
 | Simulator fidelity vs omsim | `opus-lab verify --repo <om-leaderboard>` | 99.0 % of 9 020 simulable leaderboard records exact |
 | RL: environment, Gumbel AlphaZero search, replay, hindsight data | `local-sim/om-core/src/rl` | done, tested |

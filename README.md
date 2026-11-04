@@ -9,7 +9,7 @@ A browser page where several solvers race on Opus Magnum–style puzzles and try
   dispersion, unification and disposal. Not simulated: polymers, production puzzles, Van Berlo / Ravari wheels.
   Area is an approximation of omsim's.
 - **Solvers** (`src/solvers.js`), versioned: Planner v1–v3, Evolution v1–v2, Hybrid, Monte Carlo (NRPA).
-  The Rust version in `local-sim/` adds Width (`width@1`), which is not in the browser page.
+  The Rust version in `local-sim/` adds Width (`width@1`) and Evolution v3 (`evolution@3`), which are not in the browser page.
   See [RESEARCH.md](RESEARCH.md) for the research and design notes.
 - **Puzzles**: the 224 puzzles with a Sum record on the community leaderboard (zlbb.faendir.com), oldest record
   first (136 can be simulated), or a generated mix. `.puzzle` files can be imported; solutions export as

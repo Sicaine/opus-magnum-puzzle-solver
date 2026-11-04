@@ -95,6 +95,8 @@ Measured in the 4-vCPU development container:
 | simulated cycles/s, 4 threads | – | 2.5 M |
 | generated mix solved, 5 s/puzzle: Planner v3 / Evolution v2 / Monte Carlo / Hybrid | 17 / 12 / 9 / 20 | 21 / 14 / 16 / 21 |
 
+**Evolution v3** (`evolution@3`, Rust only, see `../RESEARCH.md`) starts from Planner and Width machines and splits arms into pipelines. At 5 s/puzzle, 6 threads: generated 24 / 24, shared median Sum 113; first 40 leaderboard puzzles 17, shared median 166. Its solutions have not been checked against omsim yet.
+
 **Width** (`width@1`, Rust only, see `../RESEARCH.md`), measured on the 24-core GPU box with 6 threads, 5 s/puzzle:
 
 | | Planner v3 | Hybrid | Width |

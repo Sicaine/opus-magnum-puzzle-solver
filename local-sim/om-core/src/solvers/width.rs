@@ -392,7 +392,7 @@ fn repair(p: &Puzzle, rng: &mut Rng, src: &Solution) -> Option<Solution> {
 // ---------------------------------------------------------------- the solver
 pub struct Width {
     pub base: Base,
-    pool: Vec<(Solution, Score)>,
+    pub pool: Vec<(Solution, Score)>,
     pol: Policy,
     budget: u64,
     fails: u32,

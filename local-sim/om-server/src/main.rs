@@ -1,7 +1,7 @@
 //! opus-lab: local Opus Lab server.
 //!
 //!   opus-lab serve   [--port 8080] [--host 127.0.0.1] [--threads N] [--data opus-lab-results.json] [--race-config opus-lab-race.json]
-//!   opus-lab bench   [--solver planner@3] [--ms 5000] [--set gen|lb] [--seed 7] [--limit N] [--threads N]
+//!   opus-lab bench   [--solver planner@3] [--ms 5000] [--set gen|lb] [--seed 7] [--limit N] [--threads N] [--stats] [--export DIR]
 //!   opus-lab simbench
 //!
 //! `serve` runs every enabled solver over a worker pool sized to the cores this process may use and
@@ -262,6 +262,8 @@ fn bench(args: &[String]) {
     let seed: u32 = arg(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(7);
     let limit: usize = arg(args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let threads: usize = arg(args, "--threads").and_then(|s| s.parse().ok()).unwrap_or_else(detected_cores);
+    let stats = args.iter().any(|a| a == "--stats");
+    let export = arg(args, "--export");
     let puzzles: Vec<Puzzle> = if set == "lb" { leaderboard().0.into_iter().filter(|p| om_core::analyze_cached(p).supported).take(limit).collect() } else { om_core::gen::generate_puzzles(seed, 24).into_iter().take(limit).collect() };
     if make_solver(&solver, &puzzles[0], 1).is_none() { eprintln!("unknown solver {solver}"); std::process::exit(2); }
     println!("bench: {solver}, {} puzzles, {ms} ms each, {threads} threads ({} cores detected)", puzzles.len(), detected_cores());
@@ -277,10 +279,15 @@ fn bench(args: &[String]) {
                 let mut sv = make_solver(&solver, p, 12345).unwrap();
                 let st = Instant::now();
                 while (st.elapsed().as_secs_f64() * 1000.0) < ms { sv.iterate(50.0); }
-                let line = match &sv.base().best {
+                let mut line = match &sv.base().best {
                     Some(b) => format!("{:<28} sum {:>4} (g{} c{} a{} i{})  evals {}", p.name, b.score.sum, b.score.cost, b.score.cycles, b.score.area, b.score.instr, sv.base().evals),
                     None => format!("{:<28} unsolved  evals {}", p.name, sv.base().evals),
                 };
+                if stats { line += &format!("  {}", sv.progress()); }
+                if let (Some(dir), Some(b)) = (&export, &sv.base().best) {
+                    let bytes = om_core::files::write_solution(p, &b.sol, "export", Some(&b.score));
+                    let _ = std::fs::write(format!("{dir}/{}.solution", p.file_id.as_deref().unwrap_or(&p.id)), bytes);
+                }
                 results.lock().unwrap().push((i, line));
             });
         }
