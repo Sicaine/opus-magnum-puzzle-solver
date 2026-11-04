@@ -29,7 +29,7 @@ both cells of a two-cell glyph, and most sampled layouts cannot reach both cells
 - It is one-step accuracy on expert states, and imitation breaks the i.i.d. assumption [Ross].
 - No-ops do not inflate it much: 40 % of targets are no-ops, accuracy on the others is 0.78. Pivots are weak (0.40,
   but n≈38) [M, checkpoint 10, 1 024 decisions, 13 held-out puzzles].
-- Sampled demonstrations run ~143 decisions, so one miss per six is not a working program.
+- Sampled demonstrations run ~143 decisions; one miss per six is not a working program.
 - Only 18 % of leaderboard demonstrations show END (1 050 of 5 911) [M], and they use expert multi-arm layouts, while
   ~87 % of sampled layouts have one arm [M].
 - Beyond layouts there is real weakness: g7-10 (Bond 2) has reachable sampled layouts, a classical layout and 0/8.
@@ -43,7 +43,7 @@ both cells of a two-cell glyph, and most sampled layouts cannot reach both cells
   in evaluation rows. Re-baseline the evaluation, which uses the same sampler.
 - Measure: from today's competence alone, difficulty 5 should reach ~24 % (5 / 20.5) [G]; ceiling above 6 within
   ~10 000 steps [G]; `eval_solve_rate` up on sampled layouts. Compare a branch from ckpt-0010 at equal steps.
-- Source: unsolvable training environments are the named failure mode in UED [Dennis].
+- Source: unsolvable environments are the named failure mode in UED [Dennis].
 
 **2. Classical solutions for every training puzzle.** *One day; ~8 min on all cores per data build, then cached [G].*
 - What: call `add_solver_runs` on `train_gen` before `sp_tasks` is built (`train.py:250-262`) and cache the result.
@@ -79,9 +79,8 @@ both cells of a two-cell glyph, and most sampled layouts cannot reach both cells
 - Add Q min-max rescaling: mctx (the reference Gumbel code) rescales by default, `search.rs:63` uses a fixed range. It may amplify noise [G].
 - Measure how many expert moves sequential masks forbid: `data.rs:336` allows them only in training, so self-play
   cannot make some coordinated moves (`env.rs:119`). Impact unknown; likely leaderboard only [G].
-- About 80 % of generated failures are "collision with an atom" [M]. Masks keep the written pass legal, so these happen on
-  repeats [C]. AlphaDev rewards correctness per step and sees machine state; a bonus for firing the right glyph could
-  help. Decide only after item 1.
+- About 80 % of generated failures are "collision with an atom" [M], on repeats, since masks keep the written pass
+  legal [C]. AlphaDev rewards correctness per step; a bonus for firing the right glyph could help. Decide after item 1.
 
 ## 3. What I would not do
 
@@ -92,12 +91,10 @@ both cells of a two-cell glyph, and most sampled layouts cannot reach both cells
 - **Chasing leaderboard puzzles.** Hybrid itself solves 3/24 there. 77 % of attempts hit the 48-cycle limit [M], and
   that limit may be too short [G].
 - **Layout head (M3) now.** Worthwhile later [Mirhoseini], but filtering plus classical layouts is days, not weeks.
-- **Decision Transformer.** The state is already Markov and return conditioning needs solved data.
-- **GFlowNets.** They fit diverse sampling once reward exists, and it is a cliff here.
+- **Decision Transformer, GFlowNets.** The state is already Markov, and both need solved data we lack.
 - **PAIRED/ACCEL/PLR.** They fix the same failure at higher cost; PLR is worth revisiting once tasks are solvable.
-- **MuZero.** We have the exact simulator.
-- **FunSearch-style LLM search as the core.** It is suited to evaluable heuristics. One listing reports LLM agents
-  solving up to 31/36 campaign puzzles (secondary source, not reproduced): a baseline to note, not a plan.
+- **LLM-guided search as the core.** One listing reports LLM agents solving up to 31/36 campaign puzzles (secondary
+  source, not reproduced). That is a baseline to note, not a plan.
 
 I found no published RL work on Opus Magnum.
 
@@ -119,5 +116,4 @@ I found no published RL work on Opus Magnum.
 - Mirhoseini et al., chip placement: https://arxiv.org/abs/2004.10746
 - Chen et al., Decision Transformer: https://arxiv.org/abs/2106.01345
 - Bengio et al., GFlowNets: https://arxiv.org/abs/2106.04399
-- FunSearch, Nature 2023: https://www.nature.com/articles/s41586-023-06924-6.pdf
 - Opus Magnum Bench listing: https://benchmarklist.com/benchmarks/opus_magnum_bench/
