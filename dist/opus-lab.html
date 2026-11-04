@@ -592,6 +592,7 @@ function compileSolution(puzzle, sol, opts) {
     for (const [u, v] of cells) if (!claim(u, v, 'glyph')) return rt;
     rt.glyphs.push({ type: g.type, cells, d: mod6(g.rot) });
   }
+  const claimedTracks = new Set();
   sol.arms.forEach((a, i) => {
     if (rt.err) return;
     const def = ARMS[a.type];
@@ -600,9 +601,12 @@ function compileSolution(puzzle, sol, opts) {
     if (a.track && a.track.hexes && a.track.hexes.length) {
       const hexes = a.track.hexes;
       const index = new Map();
+      const sig = hexes.map((h) => h[0] + ',' + h[1]).join(';');
+      const shared = claimedTracks.has(sig);
+      claimedTracks.add(sig);
       for (let j = 0; j < hexes.length; j++) {
         const [u, v] = hexes[j];
-        if (!claim(u, v, 'track' + i)) return;
+        if (!shared && !claim(u, v, 'track')) return;
         index.set(hexKey(u, v), j);
         if (j > 0 && hexDist(u - hexes[j - 1][0], v - hexes[j - 1][1]) !== 1) { rt.err = 'track is not contiguous'; return; }
       }
@@ -612,7 +616,7 @@ function compileSolution(puzzle, sol, opts) {
       if (trackIdx < 0) { rt.err = 'arm is not on its track'; return; }
     }
     const k = hexKey(a.u, a.v);
-    if (occ.has(k) && occ.get(k) !== 'track' + i) { rt.err = `arm base on another part at (${a.u},${a.v})`; return; }
+    if (occ.has(k) && !(occ.get(k) === 'track' && trackIdx >= 0)) { rt.err = `arm base on another part at (${a.u},${a.v})`; return; }
     if (!occ.has(k)) { occ.set(k, 'arm'); rt.footprint.push(k); }
     const ex = expandTape(a, def);
     const len = def.piston ? Math.max(1, Math.min(3, a.len | 0)) : Math.max(1, Math.min(3, a.len | 0));
@@ -822,80 +826,103 @@ function grabPhase(rt, st, override) {
   }
 }
 
+// omsim's record_swing_area: hexes a long arm sweeps when it rotates (counted as area).
+function swingArea(st, bu, bv, pu, pv, k) {
+  if (!st.area) return;
+  let ou = pu - bu, ov = pv - bv;
+  if (k === -1) { const t = ou; ou = ou + ov; ov = -t; }
+  const len = Math.abs(ou) | Math.abs(ov);
+  ou = Math.sign(ou); ov = Math.sign(ov);
+  const m = (a, b, c, d) => mark(st, bu + a * ou + b * ov, bv + c * ou + d * ov);
+  if (len >= 3) { m(3, -1, 1, 4); m(2, -2, 2, 4); m(1, -3, 3, 4); }
+  if (len >= 2) { m(2, -1, 1, 3); m(1, -1, 1, 2); m(1, -2, 2, 3); }
+}
+
+// Motion half-cycle, following omsim: every gripper holding an atom produces a movement of its
+// molecule; a molecule may be moved twice only by identical movements; an arm that holds a moving
+// atom while executing no motion itself fails; then continuous collision checks.
 function motionPhase(rt, st, override) {
   const moves = [];
   const atomMove = new Map();
   const armUpdates = [];
+  const moved = new Array(rt.arms.length).fill(false);
+  const equal = (a, b) => (a.kind === 'tr' && b.kind === 'tr') ? (a.du === b.du && a.dv === b.dv)
+    : (a.kind === 'rot' && b.kind === 'rot' && a.k === b.k && a.cu === b.cu && a.cv === b.cv);
   for (let i = 0; i < rt.arms.length; i++) {
     const c = instFor(rt, st, i, override);
     if (MOTION.indexOf(c) < 0) continue;
     const s = st.arms[i], arm = rt.arms[i];
-    let upd = null;
-    const addMove = (mv, holders) => {
-      mv.arm = i; mv.idx = moves.length; moves.push(mv); mv.atoms = [];
-      for (const h of holders) {
-        if (!h) continue;
-        for (const a of component(st, h)) {
-          const prev = atomMove.get(a);
-          if (prev !== undefined) { if (prev !== mv.idx) { fail(st, 'molecule pulled by two motions', a.u, a.v); return; } continue; }
-          atomMove.set(a, mv.idx); mv.atoms.push(a);
-        }
-      }
-    };
-    if (c === 'a' || c === 'd') {
-      const k = c === 'a' ? 1 : -1;
-      addMove({ kind: 'rot', cu: s.u, cv: s.v, k }, s.held);
-      upd = { rot: k };
-    } else if (c === 'q' || c === 'e') {
-      if (!s.grabbing) continue;
-      const k = c === 'q' ? 1 : -1;
-      for (let gi = 0; gi < arm.grips.length; gi++) {
-        if (!s.held[gi]) continue;
-        const [u, v] = gripPos(arm, s, gi);
-        addMove({ kind: 'rot', cu: u, cv: v, k }, [s.held[gi]]);
-      }
-    } else if (c === 'w' || c === 's') {
+    let tr = null;
+    if (c === 'w' || c === 's') {
       if (!arm.piston) { fail(st, 'extend/retract on a non-piston arm', s.u, s.v); return; }
-      const dl = c === 'w' ? 1 : -1;
-      if (s.len + dl < 1 || s.len + dl > 3) continue;
-      const d = DIRS[mod6(s.rot)];
-      addMove({ kind: 'tr', du: d[0] * dl, dv: d[1] * dl }, s.held);
-      upd = { len: dl };
+      if ((c === 'w' && s.len >= 3) || (c === 's' && s.len <= 1)) continue;
     } else if (c === 'g' || c === 't') {
       if (!arm.track) { fail(st, 'track move without a track', s.u, s.v); return; }
       const n = arm.track.hexes.length;
       let j = s.trackIdx + (c === 'g' ? 1 : -1);
       if (arm.track.loop) j = (j + n) % n; else if (j < 0 || j >= n) continue;
       const [nu, nv] = arm.track.hexes[j];
-      const du = nu - s.u, dv = nv - s.v;
-      addMove({ kind: 'tr', du, dv, base: true }, s.held);
-      upd = { du, dv, trackIdx: j, base: moves.length - 1 };
+      tr = { du: nu - s.u, dv: nv - s.v, j };
     }
-    if (st.err) return;
-    if (upd) armUpdates.push([i, upd]);
+    moved[i] = true;
+    const k = (c === 'a' || c === 'q') ? 1 : -1;
+    for (let gi = 0; gi < arm.grips.length; gi++) {
+      const [gu, gv] = gripPos(arm, s, gi);
+      if (c === 'a' || c === 'd') swingArea(st, s.u, s.v, gu, gv, k);
+      const h = s.held[gi];
+      if (!s.grabbing || !h) continue;
+      let mv;
+      if (c === 'a' || c === 'd') mv = { kind: 'rot', cu: s.u, cv: s.v, k };
+      else if (c === 'q' || c === 'e') mv = { kind: 'rot', cu: gu, cv: gv, k };
+      else if (c === 'w' || c === 's') { const d = DIRS[mod6(s.rot)], dl = c === 'w' ? 1 : -1; mv = { kind: 'tr', du: d[0] * dl, dv: d[1] * dl }; }
+      else mv = { kind: 'tr', du: tr.du, dv: tr.dv };
+      const prev = atomMove.get(h);
+      if (prev !== undefined) {
+        if (!equal(moves[prev], mv)) { fail(st, 'atom moved in two directions simultaneously', h.u, h.v); return; }
+        continue;
+      }
+      mv.idx = moves.length; mv.atoms = []; moves.push(mv);
+      for (const a of component(st, h)) if (!atomMove.has(a)) { atomMove.set(a, mv.idx); mv.atoms.push(a); }
+    }
+    if (c === 'a' || c === 'd') armUpdates.push([i, { rot: k }]);
+    else if (c === 'w' || c === 's') armUpdates.push([i, { len: c === 'w' ? 1 : -1 }]);
+    else if (tr) armUpdates.push([i, { du: tr.du, dv: tr.dv, trackIdx: tr.j }]);
   }
-  if (!moves.length) { st.curMoves = null; return; }
-  // atoms held by an arm that is not the one moving them -> torn molecule
+  // a static arm (no motion instruction this cycle, tape started) holding a moving atom
   for (let j = 0; j < rt.arms.length; j++) {
-    for (const h of st.arms[j].held) {
-      if (!h) continue;
-      const m = atomMove.get(h);
-      if (m !== undefined && moves[m].arm !== j) { fail(st, 'molecule held by another arm', h.u, h.v); return; }
-    }
+    const s = st.arms[j];
+    if (moved[j] || !s.grabbing) continue;
+    const started = !!override || (rt.arms[j].tape.length > 0 && st.cycle >= rt.arms[j].start);
+    if (!started) continue;
+    for (const h of s.held) if (h && atomMove.has(h)) { fail(st, 'atom moved while being held stationary by another arm', h.u, h.v); return; }
   }
-  // ---- continuous collision check
+  const applyArms = () => {
+    for (const [i, u] of armUpdates) {
+      const s = st.arms[i];
+      if (u.rot) s.rot = mod6(s.rot + u.rot);
+      if (u.len) s.len += u.len;
+      if (u.du !== undefined) { s.u += u.du; s.v += u.dv; s.trackIdx = u.trackIdx; }
+    }
+  };
+  const movingBase = armUpdates.some((u) => u[1].du !== undefined);
+  if (!moves.length && !movingBase) {
+    if (st.rec && armUpdates.length) st.curMoves = { atoms: new Map(), arms: armUpdates.map(([i, u]) => ({ i, ...u })) };
+    applyArms(); return;
+  }
+  // ---- continuous collision check (omsim's sampling: fixed fractions, end point excluded)
   const movers = [];
-  let maxDisp = 1;
+  let maxRot = 1;
   for (const mv of moves) {
-    const [px, py] = mv.kind === 'rot' ? toXY(mv.cu, mv.cv) : [0, 0];
-    mv.px = px; mv.py = py;
-    if (mv.kind === 'tr') { const [dx, dy] = toXY(mv.du, mv.dv); mv.dx = dx; mv.dy = dy; }
+    if (mv.kind === 'rot') { const [px, py] = toXY(mv.cu, mv.cv); mv.px = px; mv.py = py; }
+    else { const [dx, dy] = toXY(mv.du, mv.dv); mv.dx = dx; mv.dy = dy; }
     for (const a of mv.atoms) {
       const [x, y] = toXY(a.u, a.v);
       movers.push({ a, mv, x0: x, y0: y });
-      if (mv.kind === 'rot') { const r = Math.hypot(x - px, y - py); if (r * Math.PI / 3 > maxDisp) maxDisp = r * Math.PI / 3; }
+      if (mv.kind === 'rot') { const d = hexDist(a.u - mv.cu, a.v - mv.cv); if (d > maxRot) maxRot = d; }
     }
   }
+  let inc = 0.25 / Math.pow(2, Math.round(Math.log2(maxRot)));
+  if (!(inc <= 0.125)) inc = 0.125;
   const bases = rt.arms.map((a, i) => {
     const s = st.arms[i];
     const [x, y] = toXY(s.u, s.v);
@@ -903,21 +930,24 @@ function motionPhase(rt, st, override) {
     const [dx, dy] = up ? toXY(up[1].du, up[1].dv) : [0, 0];
     return { x, y, dx, dy, moving: !!up };
   });
-  const N = Math.max(8, Math.ceil(maxDisp * 8));
-  const AA2 = COLL_AA * COLL_AA, AB2 = COLL_AB * COLL_AB;
-  // static atoms as flat [x, y, u, v] list: far cheaper than hex lookups per substep
+  const AA2 = COLL_AA * COLL_AA, AB2 = COLL_AB * COLL_AB, BB2 = 4 * BASE_R * BASE_R;
+  const AP2 = (ATOM_R + 15 / 82) * (ATOM_R + 15 / 82), BP2 = (BASE_R + 15 / 82) * (BASE_R + 15 / 82);
   const stat = [];
-  for (const a of st.atoms.values()) {
-    if (atomMove.has(a)) continue;
-    stat.push(a.u + a.v / 2, a.v * SQ3_2, a.u, a.v);
-  }
+  for (const a of st.atoms.values()) { if (!atomMove.has(a)) stat.push(a.u + a.v / 2, a.v * SQ3_2, a.u, a.v); }
   const prod = []; for (const p of st.producing) prod.push(p.u + p.v / 2, p.v * SQ3_2, p.u, p.v);
-  const AP2 = (ATOM_R + 15 / 82) * (ATOM_R + 15 / 82);
-  const anyMovingBase = bases.some((b) => b.moving);
+  const fixedBases = bases.filter((b) => !b.moving), movBases = bases.filter((b) => b.moving);
   const pos = new Float64Array(movers.length * 2);
-  for (let sIdx = 1; sIdx <= N; sIdx++) {
-    const t = sIdx / N;
+  const mb = new Float64Array(movBases.length * 2);
+  for (let t = inc; t < 1; t += inc) {
     const angBase = t * Math.PI / 3, csP = Math.cos(angBase), snP = Math.sin(angBase);
+    for (let bi = 0; bi < movBases.length; bi++) {
+      const b = movBases[bi], bx = b.x + b.dx * t, by = b.y + b.dy * t;
+      mb[2 * bi] = bx; mb[2 * bi + 1] = by;
+      for (let j = 0; j < stat.length; j += 4) { const dx = bx - stat[j], dy = by - stat[j + 1]; if (dx * dx + dy * dy < AB2) { fail(st, 'arm base hit an atom', stat[j + 2], stat[j + 3]); return; } }
+      for (const o of fixedBases) { const dx = bx - o.x, dy = by - o.y; if (dx * dx + dy * dy < BB2) { fail(st, 'arm bases collided', ...fromXY(bx, by)); return; } }
+      for (let oj = 0; oj < bi; oj++) { const dx = bx - mb[2 * oj], dy = by - mb[2 * oj + 1]; if (dx * dx + dy * dy < BB2) { fail(st, 'arm bases collided', ...fromXY(bx, by)); return; } }
+      for (let j = 0; j < prod.length; j += 4) { const dx = bx - prod[j], dy = by - prod[j + 1]; if (dx * dx + dy * dy < BP2) { fail(st, 'arm base hit an atom being produced', prod[j + 2], prod[j + 3]); return; } }
+    }
     for (let m = 0; m < movers.length; m++) {
       const mo = movers[m], mv = mo.mv;
       let x, y;
@@ -935,10 +965,8 @@ function motionPhase(rt, st, override) {
         const dx = x - prod[j], dy = y - prod[j + 1];
         if (dx * dx + dy * dy < AP2) { fail(st, 'collision with an atom being produced', prod[j + 2], prod[j + 3]); return; }
       }
-      for (let bi = 0; bi < bases.length; bi++) {
-        const b = bases[bi], dx = x - (b.x + b.dx * t), dy = y - (b.y + b.dy * t);
-        if (dx * dx + dy * dy < AB2) { fail(st, 'atom hit an arm base', ...fromXY(b.x + b.dx * t, b.y + b.dy * t)); return; }
-      }
+      for (const b of fixedBases) { const dx = x - b.x, dy = y - b.y; if (dx * dx + dy * dy < AB2) { fail(st, 'atom hit an arm base', ...fromXY(b.x, b.y)); return; } }
+      for (let bi = 0; bi < movBases.length; bi++) { const dx = x - mb[2 * bi], dy = y - mb[2 * bi + 1]; if (dx * dx + dy * dy < AB2) { fail(st, 'atom hit an arm base', ...fromXY(mb[2 * bi], mb[2 * bi + 1])); return; } }
       if (st.area) {
         const [hu, hv] = fromXY(x, y);
         for (let d = -1; d < 6; d++) {
@@ -953,16 +981,6 @@ function motionPhase(rt, st, override) {
         if (movers[m].mv === movers[n].mv) continue;
         const dx = pos[2 * m] - pos[2 * n], dy = pos[2 * m + 1] - pos[2 * n + 1];
         if (dx * dx + dy * dy < AA2) { fail(st, 'moving atoms collided', ...fromXY(pos[2 * m], pos[2 * m + 1])); return; }
-      }
-    }
-    if (anyMovingBase) {
-      for (const b of bases) {
-        if (!b.moving) continue;
-        const bx = b.x + b.dx * t, by = b.y + b.dy * t;
-        for (let j = 0; j < stat.length; j += 4) {
-          const dx = bx - stat[j], dy = by - stat[j + 1];
-          if (dx * dx + dy * dy < AB2) { fail(st, 'arm base hit an atom', stat[j + 2], stat[j + 3]); return; }
-        }
       }
     }
   }
@@ -982,12 +1000,7 @@ function motionPhase(rt, st, override) {
     if (st.atoms.has(k)) { fail(st, 'atoms overlap', a.u, a.v); return; }
     st.atoms.set(k, a); mark(st, a.u, a.v);
   }
-  for (const [i, u] of armUpdates) {
-    const s = st.arms[i];
-    if (u.rot) s.rot = mod6(s.rot + u.rot);
-    if (u.len) s.len += u.len;
-    if (u.du !== undefined) { s.u += u.du; s.v += u.dv; s.trackIdx = u.trackIdx; }
-  }
+  applyArms();
 }
 
 function step(rt, st, override) {
@@ -1016,7 +1029,11 @@ function step(rt, st, override) {
 // ---------------------------------------------------------------- scoring
 function solutionCost(sol) {
   let c = 0;
-  for (const a of sol.arms) { c += ARMS[a.type].cost; if (a.track && a.track.hexes) c += TRACK_COST * a.track.hexes.length; }
+  const seen = new Set();
+  for (const a of sol.arms) {
+    c += ARMS[a.type].cost;
+    if (a.track && a.track.hexes) { const sig = a.track.hexes.map((h) => h[0] + ',' + h[1]).join(';'); if (!seen.has(sig)) { seen.add(sig); c += TRACK_COST * a.track.hexes.length; } }
+  }
   for (const g of sol.glyphs) c += GLYPHS[g.type].cost;
   return c;
 }

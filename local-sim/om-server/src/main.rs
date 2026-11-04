@@ -66,6 +66,7 @@ async fn main() {
     match args.get(1).map(String::as_str) {
         Some("bench") => bench(&args),
         Some("simbench") => simbench(),
+        Some("verify") => verify(&args),
         Some("serve") | None => serve(&args).await,
         Some(x) => { eprintln!("unknown command {x}; use serve, bench or simbench"); std::process::exit(2); }
     }
@@ -263,6 +264,96 @@ fn bench(args: &[String]) {
     let solved = r.iter().filter(|x| x.1.contains(" sum ")).count();
     for (_, l) in &r { println!("{l}"); }
     println!("{solver} solved {solved} / {} in {:.1} s wall", r.len(), t0.elapsed().as_secs_f64());
+}
+
+/// Run every leaderboard record (om-leaderboard repo) through the simulator and compare with the
+/// recorded cycles / cost / area. `--repo PATH [--limit N] [--json out.json]`
+fn verify(args: &[String]) {
+    let repo = std::path::PathBuf::from(arg(args, "--repo").unwrap_or_else(|| "om-leaderboard".into()));
+    let limit: usize = arg(args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+    let (lb, _) = leaderboard();
+    let by_file: HashMap<String, Puzzle> = lb.into_iter().filter_map(|p| p.file_id.clone().map(|f| (f, p))).collect();
+    let mut files = vec![];
+    fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) { if let Ok(rd) = std::fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { walk(&p, out); } else if p.extension().map_or(false, |x| x == "json") { out.push(p); } } } }
+    walk(&repo, &mut files);
+    if let Some(o) = arg(args, "--only") { files.retain(|f| f.to_string_lossy().contains(&o)); }
+    let trace = args.iter().any(|a| a == "--trace");
+    files.sort(); files.truncate(limit);
+    println!("verify: {} records under {}", files.len(), repo.display());
+    #[derive(Default)] struct Tally { total: usize, skipped: BTreeMap<String, usize>, exact: usize, cyc_cost_ok_area_off: usize, mismatch: usize, failed: BTreeMap<String, usize>, area_diff: Vec<i64>, examples: Vec<String> }
+    use std::collections::BTreeMap;
+    let tally = Mutex::new(Tally::default());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..detected_cores() {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= files.len() { break; }
+                let rec: serde_json::Value = match std::fs::read_to_string(&files[i]).ok().and_then(|s| serde_json::from_str(&s).ok()) { Some(v) => v, None => continue };
+                let skip = |why: &str| { let mut t = tally.lock().unwrap(); t.total += 1; *t.skipped.entry(why.to_string()).or_default() += 1; };
+                let sc = &rec["score"];
+                if sc["overlap"].as_bool() == Some(true) { skip("overlap category"); continue; }
+                let Some(cycles) = sc["cycles"].as_u64() else { skip("no cycles (production/polymer)"); continue };
+                let Some(dp) = rec["dataPath"].as_str() else { skip("no solution"); continue };
+                let Ok(bytes) = std::fs::read(repo.join(dp)) else { skip("solution file missing"); continue };
+                let sf = match om_core::files::parse_solution(&bytes) { Ok(s) => s, Err(e) => { skip(&format!("parse: {e}")); continue } };
+                let Some(p) = by_file.get(&sf.puzzle) else { skip("puzzle not in Sum set"); continue };
+                if !om_core::analyze_cached(p).supported { skip("puzzle not simulated"); continue; }
+                let (sol, _instr) = match om_core::files::to_solution(p, &sf) { Ok(x) => x, Err(e) => { skip(&format!("convert: {e}")); continue } };
+                if trace {
+                    for part in &sf.parts { println!("part {} ({},{}) size {} rot {} instr {:?}", part.name, part.u, part.v, part.size, part.rot, part.instr.iter().map(|(i, c)| format!("{}{}", i, *c as char)).collect::<Vec<_>>()); }
+                    for a in &sol.arms { println!("sol arm {:?} start {} tape {:?}", a.kind, a.start, a.tape); }
+                    let rt = om_core::sim::compile(p, &sol, Default::default()).unwrap();
+                    for a in &rt.arms { println!("arm {:?} at ({},{}) rot {} len {} start {} tape {}", a.kind, a.u, a.v, a.rot, a.len, a.start, String::from_utf8_lossy(&a.tape)); }
+                    let mut st = om_core::sim::State::new(&rt, true, false);
+                    while st.err.is_none() && !st.done && st.cycle < cycles as u32 + 5 {
+                        let atoms: Vec<String> = st.alive_atoms().map(|(_, a)| format!("{}:({},{})", a.el, a.u, a.v)).collect();
+                        let arms: Vec<String> = st.arms.iter().map(|a| format!("({},{})r{}l{}{}{:?}", a.u, a.v, a.rot, a.len, if a.grabbing { "G" } else { "" }, a.held.iter().filter(|&&h| h != u32::MAX).collect::<Vec<_>>())).collect();
+                        println!("c{} arms {} atoms {}", st.cycle, arms.join(" "), atoms.join(" "));
+                        st.step(&rt, None);
+                    }
+                    println!("end: cycle {} err {:?} at {:?}", st.cycle, st.err, st.err_at);
+                }
+                let r = om_core::evaluate(p, &sol, om_core::EvalOpts { max_cycles: cycles as u32 + 5, ..Default::default() });
+                let mut t = tally.lock().unwrap();
+                t.total += 1;
+                match r.score {
+                    Some(s) => {
+                        let (c_ok, g_ok) = (s.cycles as u64 == cycles, s.cost as u64 == sc["cost"].as_u64().unwrap_or(0));
+                        let a_rec = sc["area"].as_i64().unwrap_or(0);
+                        if c_ok && g_ok && s.area as i64 == a_rec { t.exact += 1; }
+                        else if c_ok && g_ok { t.cyc_cost_ok_area_off += 1; t.area_diff.push(s.area as i64 - a_rec); }
+                        else {
+                            t.mismatch += 1;
+                            if t.examples.len() < 12 { t.examples.push(format!("{} {}: ours {}c {}g {}a, record {}c {}g {}a", sf.puzzle, dp, s.cycles, s.cost, s.area, cycles, sc["cost"], a_rec)); }
+                        }
+                    }
+                    None => {
+                        let e = r.err.unwrap_or_default();
+                        *t.failed.entry(e.clone()).or_default() += 1;
+                        if t.examples.len() < 12 { t.examples.push(format!("{} {}: FAILED at cycle {}: {}", sf.puzzle, dp, r.cycles, e)); }
+                    }
+                }
+            });
+        }
+    });
+    let t = tally.into_inner().unwrap();
+    let simulated = t.exact + t.cyc_cost_ok_area_off + t.mismatch + t.failed.values().sum::<usize>();
+    println!("records: {} · simulated: {} · skipped: {}", t.total, simulated, t.total - simulated);
+    for (k, v) in &t.skipped { println!("  skipped {v:>6}  {k}"); }
+    let pc = |x: usize| 100.0 * x as f64 / simulated.max(1) as f64;
+    println!("exact (cycles, cost and area):        {:>6}  {:.1}%", t.exact, pc(t.exact));
+    println!("cycles and cost exact, area differs:  {:>6}  {:.1}%", t.cyc_cost_ok_area_off, pc(t.cyc_cost_ok_area_off));
+    println!("cycles or cost differ:                {:>6}  {:.1}%", t.mismatch, pc(t.mismatch));
+    let nf: usize = t.failed.values().sum();
+    println!("fails in our simulator:               {:>6}  {:.1}%", nf, pc(nf));
+    let mut fails: Vec<_> = t.failed.iter().collect(); fails.sort_by_key(|x| std::cmp::Reverse(*x.1));
+    for (k, v) in fails.iter().take(8) { println!("  {v:>6}  {k}"); }
+    if !t.area_diff.is_empty() {
+        let mut d = t.area_diff.clone(); d.sort();
+        println!("area difference when off: median {:+}, min {:+}, max {:+}", d[d.len() / 2], d[0], d[d.len() - 1]);
+    }
+    for e in &t.examples { println!("  e.g. {e}"); }
 }
 
 /// Raw simulator throughput: full evaluations per second of planner-found solutions, 1 thread vs all.

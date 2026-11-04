@@ -115,11 +115,14 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
         for &(u, v) in &cells { claim(&mut occ, u, v, -1, &mut rt)?; }
         rt.glyphs.push(RtGlyph { kind: g.kind, cells, d: mod6(g.rot) as usize });
     }
-    for (i, a) in sol.arms.iter().enumerate() {
+    let mut claimed_tracks: Vec<&Vec<(i32, i32)>> = vec![];
+    for (_i, a) in sol.arms.iter().enumerate() {
         let mut track = None; let mut track_idx = -1;
         if let Some(t) = a.track.as_ref().filter(|t| !t.hexes.is_empty()) {
+            let shared = claimed_tracks.iter().any(|h| **h == t.hexes);
+            if !shared { claimed_tracks.push(&t.hexes); }
             for (j, &(u, v)) in t.hexes.iter().enumerate() {
-                claim(&mut occ, u, v, i as i32, &mut rt)?;
+                if !shared { claim(&mut occ, u, v, 1000, &mut rt)?; }
                 if j > 0 && hex_dist(u - t.hexes[j - 1].0, v - t.hexes[j - 1].1) != 1 { return Err("track is not contiguous".into()); }
             }
             let n = t.hexes.len();
@@ -130,9 +133,10 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
         }
         let k = hex_key(a.u, a.v);
         match occ.get(&k) {
-            Some(&tag) if tag != i as i32 => return Err(format!("arm base on another part at ({},{})", a.u, a.v)),
+            Some(&tag) if !(tag == 1000 && track_idx >= 0) => return Err(format!("arm base on another part at ({},{})", a.u, a.v)),
             Some(_) => {}
             None => { occ.insert(k, -2); rt.footprint.push(k); }
+            #[allow(unreachable_patterns)] _ => {}
         }
         let (tape, lead) = expand_tape(a);
         rt.arms.push(RtArm { kind: a.kind, grips: a.kind.grips(), piston: a.kind.piston(), u: a.u, v: a.v, rot: mod6(a.rot), len: a.len.clamp(1, 3), start: a.start + lead, tape, track, track_idx });
@@ -419,94 +423,108 @@ impl State {
         }
     }
 
+    /// omsim's `record_swing_area`: hexes a long arm sweeps when it rotates (marked as area).
+    fn swing_area(&mut self, base: (i32, i32), pos: (i32, i32), k: i32) {
+        if self.area.is_none() { return; }
+        let mut o = (pos.0 - base.0, pos.1 - base.1);
+        if k == -1 { o = (o.0 + o.1, -o.0); }
+        let len = o.0.abs() | o.1.abs();
+        let o = (o.0.signum(), o.1.signum());
+        let m = |s: &mut State, a: i32, b: i32, c: i32, d: i32| s.mark(base.0 + a * o.0 + b * o.1, base.1 + c * o.0 + d * o.1);
+        if len >= 3 { m(self, 3, -1, 1, 4); m(self, 2, -2, 2, 4); m(self, 1, -3, 3, 4); }
+        if len >= 2 { m(self, 2, -1, 1, 3); m(self, 1, -1, 1, 2); m(self, 1, -2, 2, 3); }
+    }
+
+    /// Motion half-cycle, following omsim: every gripper holding an atom produces a movement of its
+    /// molecule; a molecule may be moved twice only by identical movements; an arm that holds a
+    /// moving atom while executing no motion itself fails; then continuous collision checks.
     fn motion_phase(&mut self, rt: &Runtime, ov: Option<&[u8]>) {
-        struct Mv { rot: bool, cu: i32, cv: i32, k: i32, du: i32, dv: i32, arm: usize, atoms: Vec<u32>, px: f64, py: f64, dx: f64, dy: f64 }
+        #[derive(Clone)]
+        struct Mv { rot: bool, cu: i32, cv: i32, k: i32, du: i32, dv: i32, atoms: Vec<u32>, px: f64, py: f64, dx: f64, dy: f64 }
+        let equal = |a: &Mv, b: &Mv| if !a.rot && !b.rot { a.du == b.du && a.dv == b.dv } else { a.rot && b.rot && a.k == b.k && a.cu == b.cu && a.cv == b.cv };
         struct Upd { arm: usize, rot: i32, len: i32, tr: Option<(i32, i32, i32)> }
         let mut moves: Vec<Mv> = vec![];
         let mut atom_move: Vec<i32> = vec![-1; self.atoms.len()];
         let mut upds: Vec<Upd> = vec![];
+        let mut moved = vec![false; rt.arms.len()];
         for i in 0..rt.arms.len() {
             let c = self.inst_for(rt, i, ov);
             if !MOTION.contains(&c) { continue; }
             let arm = &rt.arms[i];
             let s = self.arms[i].clone();
-            // collect (move, holders) then attach molecules
-            let mut new_moves: Vec<(Mv, Vec<u32>)> = vec![];
             let mut upd: Option<Upd> = None;
-            let holders: Vec<u32> = s.held.iter().copied().filter(|&h| h != NO_ATOM).collect();
-            let mk = |rot: bool, cu, cv, k, du, dv| Mv { rot, cu, cv, k, du, dv, arm: i, atoms: vec![], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0 };
+            // validate
+            let mut tr_motion = (0, 0, 0);
             match c {
-                b'a' | b'd' => {
-                    let k = if c == b'a' { 1 } else { -1 };
-                    new_moves.push((mk(true, s.u, s.v, k, 0, 0), holders));
-                    upd = Some(Upd { arm: i, rot: k, len: 0, tr: None });
-                }
-                b'q' | b'e' => {
-                    if !s.grabbing { continue; }
-                    let k = if c == b'q' { 1 } else { -1 };
-                    for gi in 0..arm.grips.len() {
-                        if s.held[gi] == NO_ATOM { continue; }
-                        let (u, v) = Self::grip_pos(arm, &s, gi);
-                        new_moves.push((mk(true, u, v, k, 0, 0), vec![s.held[gi]]));
-                    }
-                }
                 b'w' | b's' => {
                     if !arm.piston { self.fail("extend/retract on a non-piston arm", s.u, s.v); return; }
-                    let dl = if c == b'w' { 1 } else { -1 };
-                    if s.len + dl < 1 || s.len + dl > 3 { continue; }
-                    let d = DIRS[mod6(s.rot) as usize];
-                    new_moves.push((mk(false, 0, 0, 0, d.0 * dl, d.1 * dl), holders));
-                    upd = Some(Upd { arm: i, rot: 0, len: dl, tr: None });
+                    if (c == b'w' && s.len >= 3) || (c == b's' && s.len <= 1) { continue; }
                 }
-                _ => {
+                b'g' | b't' => {
                     let Some(tr) = arm.track.as_ref() else { self.fail("track move without a track", s.u, s.v); return; };
                     let n = tr.hexes.len() as i32;
                     let mut j = s.track_idx + if c == b'g' { 1 } else { -1 };
                     if tr.looped { j = (j + n) % n; } else if j < 0 || j >= n { continue; }
                     let (nu, nv) = tr.hexes[j as usize];
-                    let (du, dv) = (nu - s.u, nv - s.v);
-                    new_moves.push((mk(false, 0, 0, 0, du, dv), holders));
-                    upd = Some(Upd { arm: i, rot: 0, len: 0, tr: Some((du, dv, j)) });
+                    tr_motion = (nu - s.u, nv - s.v, j);
                 }
+                _ => {}
             }
-            for (mut mv, hs) in new_moves {
-                let idx = moves.len() as i32;
-                for h in hs {
-                    for a in self.component(h) {
-                        let prev = atom_move[a as usize];
-                        if prev >= 0 {
-                            if prev != idx { let at = self.atoms[a as usize]; self.fail("molecule pulled by two motions", at.u, at.v); return; }
-                            continue;
-                        }
-                        atom_move[a as usize] = idx; mv.atoms.push(a);
-                    }
+            moved[i] = true;
+            let k = if c == b'a' || c == b'q' { 1 } else { -1 };
+            for gi in 0..arm.grips.len() {
+                let gp = State::grip_pos(arm, &s, gi);
+                if c == b'a' || c == b'd' { self.swing_area((s.u, s.v), gp, k); }
+                let h = s.held[gi];
+                if !s.grabbing || h == NO_ATOM { continue; }
+                let mut mv = match c {
+                    b'a' | b'd' => Mv { rot: true, cu: s.u, cv: s.v, k, du: 0, dv: 0, atoms: vec![], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0 },
+                    b'q' | b'e' => Mv { rot: true, cu: gp.0, cv: gp.1, k, du: 0, dv: 0, atoms: vec![], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0 },
+                    b'w' | b's' => { let d = DIRS[mod6(s.rot) as usize]; let dl = if c == b'w' { 1 } else { -1 }; Mv { rot: false, cu: 0, cv: 0, k: 0, du: d.0 * dl, dv: d.1 * dl, atoms: vec![], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0 } }
+                    _ => Mv { rot: false, cu: 0, cv: 0, k: 0, du: tr_motion.0, dv: tr_motion.1, atoms: vec![], px: 0.0, py: 0.0, dx: 0.0, dy: 0.0 },
+                };
+                let prev = atom_move[h as usize];
+                if prev >= 0 {
+                    if !equal(&moves[prev as usize], &mv) { let a = self.atoms[h as usize]; self.fail("atom moved in two directions simultaneously", a.u, a.v); return; }
+                    continue;
                 }
+                let idx = moves.len() as i32;
+                for a in self.component(h) { if atom_move[a as usize] < 0 { atom_move[a as usize] = idx; mv.atoms.push(a); } }
                 moves.push(mv);
+            }
+            match c {
+                b'a' | b'd' => upd = Some(Upd { arm: i, rot: k, len: 0, tr: None }),
+                b'w' | b's' => upd = Some(Upd { arm: i, rot: 0, len: if c == b'w' { 1 } else { -1 }, tr: None }),
+                b'g' | b't' => upd = Some(Upd { arm: i, rot: 0, len: 0, tr: Some(tr_motion) }),
+                _ => {}
             }
             if let Some(u) = upd { upds.push(u); }
         }
-        if moves.is_empty() { return; }
-        // atoms held by an arm that is not the one moving them -> torn molecule
+        // a static arm (no motion instruction this cycle, tape started) holding a moving atom
         for j in 0..rt.arms.len() {
+            if moved[j] || !self.arms[j].grabbing { continue; }
+            let started = ov.is_some() || (!rt.arms[j].tape.is_empty() && self.cycle as i64 >= rt.arms[j].start as i64);
+            if !started { continue; }
             for &h in self.arms[j].held.iter() {
-                if h == NO_ATOM { continue; }
-                let m = atom_move[h as usize];
-                if m >= 0 && moves[m as usize].arm != j { let a = self.atoms[h as usize]; self.fail("molecule held by another arm", a.u, a.v); return; }
+                if h != NO_ATOM && atom_move[h as usize] >= 0 { let a = self.atoms[h as usize]; self.fail("atom moved while being held stationary by another arm", a.u, a.v); return; }
             }
         }
-        // ---- continuous collision check
+        if moves.is_empty() && !upds.iter().any(|u| u.tr.is_some()) { self.apply_arm_updates(upds.iter().map(|u| (u.arm, u.rot, u.len, u.tr))); return; }
+        // ---- continuous collision check (omsim's sampling: fixed fractions, end point excluded)
         struct Mover { slot: u32, mv: usize, x0: f64, y0: f64 }
         let mut movers: Vec<Mover> = vec![];
-        let mut max_disp = 1.0f64;
+        let mut max_rot = 1;
         for (mi, mv) in moves.iter_mut().enumerate() {
             if mv.rot { let (px, py) = to_xy(mv.cu, mv.cv); mv.px = px; mv.py = py; } else { let (dx, dy) = to_xy(mv.du, mv.dv); mv.dx = dx; mv.dy = dy; }
             for &a in &mv.atoms {
                 let at = self.atoms[a as usize];
                 let (x, y) = to_xy(at.u, at.v);
                 movers.push(Mover { slot: a, mv: mi, x0: x, y0: y });
-                if mv.rot { let r = ((x - mv.px).powi(2) + (y - mv.py).powi(2)).sqrt(); if r * std::f64::consts::PI / 3.0 > max_disp { max_disp = r * std::f64::consts::PI / 3.0; } }
+                if mv.rot { let d = hex_dist(at.u - mv.cu, at.v - mv.cv); if d > max_rot { max_rot = d; } }
             }
         }
+        let mut inc = 0.25 / 2f64.powf((max_rot as f64).log2().round());
+        if !(inc <= 0.125) { inc = 0.125; }
         struct Base { x: f64, y: f64, dx: f64, dy: f64, moving: bool }
         let bases: Vec<Base> = (0..rt.arms.len()).map(|i| {
             let s = &self.arms[i];
@@ -515,20 +533,25 @@ impl State {
             let (dx, dy) = tr.map_or((0.0, 0.0), |t| to_xy(t.0, t.1));
             Base { x, y, dx, dy, moving: tr.is_some() }
         }).collect();
-        let n_steps = 8.max((max_disp * 8.0).ceil() as i32);
-        let aa2 = (2.0 * ATOM_R) * (2.0 * ATOM_R);
-        let ab2 = (ATOM_R + BASE_R) * (ATOM_R + BASE_R);
-        let ap2 = (ATOM_R + PRODUCED_R) * (ATOM_R + PRODUCED_R);
+        let r2 = |a: f64| a * a;
+        let aa2 = r2(2.0 * ATOM_R); let ab2 = r2(ATOM_R + BASE_R); let ap2 = r2(ATOM_R + PRODUCED_R); let bb2 = r2(2.0 * BASE_R); let bp2 = r2(BASE_R + PRODUCED_R);
         let mut stat: Vec<(f64, f64, i32, i32)> = vec![];
         for (s, a) in self.alive_atoms() { if atom_move[s as usize] < 0 { stat.push((a.u as f64 + a.v as f64 / 2.0, a.v as f64 * SQ3_2, a.u, a.v)); } }
         let prod: Vec<(f64, f64, i32, i32)> = self.producing.iter().map(|p| (p.0 as f64 + p.1 as f64 / 2.0, p.1 as f64 * SQ3_2, p.0, p.1)).collect();
-        let any_moving_base = bases.iter().any(|b| b.moving);
         let mut pos = vec![(0.0f64, 0.0f64); movers.len()];
-        let multi = moves.len() > 1;
-        for si in 1..=n_steps {
-            let t = si as f64 / n_steps as f64;
+        let mut progress = inc;
+        while progress < 1.0 {
+            let t = progress;
             let ang = t * std::f64::consts::PI / 3.0;
             let (csp, snp) = (ang.cos(), ang.sin());
+            // moving arm bases: vs board atoms, static bases, produced atoms and each other
+            let mb: Vec<(f64, f64)> = bases.iter().filter(|b| b.moving).map(|b| (b.x + b.dx * t, b.y + b.dy * t)).collect();
+            for (bi, &(bx, by)) in mb.iter().enumerate() {
+                for s in &stat { if r2(bx - s.0) + r2(by - s.1) < ab2 { self.fail("arm base hit an atom", s.2, s.3); return; } }
+                for b in bases.iter().filter(|b| !b.moving) { if r2(bx - b.x) + r2(by - b.y) < bb2 { let (u, v) = from_xy(bx, by); self.fail("arm bases collided", u, v); return; } }
+                for o in &mb[..bi] { if r2(bx - o.0) + r2(by - o.1) < bb2 { let (u, v) = from_xy(bx, by); self.fail("arm bases collided", u, v); return; } }
+                for s in &prod { if r2(bx - s.0) + r2(by - s.1) < bp2 { self.fail("arm base hit an atom being produced", s.2, s.3); return; } }
+            }
             for (m, mo) in movers.iter().enumerate() {
                 let mv = &moves[mo.mv];
                 let (x, y) = if mv.rot {
@@ -537,35 +560,26 @@ impl State {
                     (mv.px + rx * csp - ry * sn, mv.py + rx * sn + ry * csp)
                 } else { (mo.x0 + mv.dx * t, mo.y0 + mv.dy * t) };
                 pos[m] = (x, y);
-                for s in &stat { let (dx, dy) = (x - s.0, y - s.1); if dx * dx + dy * dy < aa2 { self.fail("collision with an atom", s.2, s.3); return; } }
-                for s in &prod { let (dx, dy) = (x - s.0, y - s.1); if dx * dx + dy * dy < ap2 { self.fail("collision with an atom being produced", s.2, s.3); return; } }
-                for b in &bases {
-                    let (bx, by) = (b.x + b.dx * t, b.y + b.dy * t);
-                    let (dx, dy) = (x - bx, y - by);
-                    if dx * dx + dy * dy < ab2 { let (u, v) = from_xy(bx, by); self.fail("atom hit an arm base", u, v); return; }
-                }
+                for s in &stat { if r2(x - s.0) + r2(y - s.1) < aa2 { self.fail("collision with an atom", s.2, s.3); return; } }
+                for s in &prod { if r2(x - s.0) + r2(y - s.1) < ap2 { self.fail("collision with an atom being produced", s.2, s.3); return; } }
+                for b in bases.iter().filter(|b| !b.moving) { if r2(x - b.x) + r2(y - b.y) < ab2 { let (u, v) = from_xy(b.x, b.y); self.fail("atom hit an arm base", u, v); return; } }
+                for &(bx, by) in &mb { if r2(x - bx) + r2(y - by) < ab2 { let (u, v) = from_xy(bx, by); self.fail("atom hit an arm base", u, v); return; } }
                 if self.area.is_some() {
                     let (hu, hv) = from_xy(x, y);
                     for d in -1i32..6 {
                         let (nu, nv) = if d < 0 { (hu, hv) } else { (hu + DIRS[d as usize].0, hv + DIRS[d as usize].1) };
                         let (cx, cy) = (nu as f64 + nv as f64 / 2.0, nv as f64 * SQ3_2);
-                        if (x - cx).powi(2) + (y - cy).powi(2) < aa2 { self.mark(nu, nv); }
+                        if r2(x - cx) + r2(y - cy) < aa2 { self.mark(nu, nv); }
                     }
                 }
             }
-            if multi {
+            if moves.len() > 1 {
                 for m in 0..movers.len() { for n in (m + 1)..movers.len() {
                     if movers[m].mv == movers[n].mv { continue; }
-                    let (dx, dy) = (pos[m].0 - pos[n].0, pos[m].1 - pos[n].1);
-                    if dx * dx + dy * dy < aa2 { let (u, v) = from_xy(pos[m].0, pos[m].1); self.fail("moving atoms collided", u, v); return; }
+                    if r2(pos[m].0 - pos[n].0) + r2(pos[m].1 - pos[n].1) < aa2 { let (u, v) = from_xy(pos[m].0, pos[m].1); self.fail("moving atoms collided", u, v); return; }
                 }}
             }
-            if any_moving_base {
-                for b in bases.iter().filter(|b| b.moving) {
-                    let (bx, by) = (b.x + b.dx * t, b.y + b.dy * t);
-                    for s in &stat { let (dx, dy) = (bx - s.0, by - s.1); if dx * dx + dy * dy < ab2 { self.fail("arm base hit an atom", s.2, s.3); return; } }
-                }
-            }
+            progress += inc;
         }
         // ---- apply
         for mo in &movers { let a = self.atoms[mo.slot as usize]; self.grid.remove(&hex_key(a.u, a.v)); }
@@ -582,11 +596,15 @@ impl State {
             self.grid.insert(k, mo.slot);
             self.mark(u, v);
         }
-        for u in upds {
-            let s = &mut self.arms[u.arm];
-            if u.rot != 0 { s.rot = mod6(s.rot + u.rot); }
-            if u.len != 0 { s.len += u.len; }
-            if let Some((du, dv, j)) = u.tr { s.u += du; s.v += dv; s.track_idx = j; }
+        self.apply_arm_updates(upds.iter().map(|u| (u.arm, u.rot, u.len, u.tr)));
+    }
+
+    fn apply_arm_updates(&mut self, ups: impl Iterator<Item = (usize, i32, i32, Option<(i32, i32, i32)>)>) {
+        for (arm, rot, len, tr) in ups {
+            let s = &mut self.arms[arm];
+            if rot != 0 { s.rot = mod6(s.rot + rot); }
+            if len != 0 { s.len += len; }
+            if let Some((du, dv, j)) = tr { s.u += du; s.v += dv; s.track_idx = j; }
         }
     }
 
@@ -606,7 +624,11 @@ impl State {
 // ---------------------------------------------------------------- scoring
 pub fn solution_cost(sol: &Solution) -> u32 {
     let mut c = 0;
-    for a in &sol.arms { c += a.kind.cost(); if let Some(t) = &a.track { c += TRACK_COST * t.hexes.len() as u32; } }
+    let mut seen: Vec<&Vec<(i32, i32)>> = vec![];
+    for a in &sol.arms {
+        c += a.kind.cost();
+        if let Some(t) = &a.track { if !seen.contains(&&t.hexes) { seen.push(&t.hexes); c += TRACK_COST * t.hexes.len() as u32; } }
+    }
     for g in &sol.glyphs { c += g.kind.cost(); }
     c
 }
