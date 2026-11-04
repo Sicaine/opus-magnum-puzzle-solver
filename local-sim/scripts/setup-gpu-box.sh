@@ -13,13 +13,17 @@ set -euo pipefail
 LS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck disable=SC1091
 source "$LS/env.sh"
+CPU_ONLY="${CPU_ONLY:-0}" # 1 = no GPU (testing the setup on another machine)
 CUDA="${CUDA:-cu128}"     # PyTorch wheel index: cu126, cu128, … (see pytorch.org)
+[ "$CPU_ONLY" = 1 ] && CUDA=cpu
 PYVER="${PYVER:-3.12}"
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
 say "system"
-nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv || { echo "nvidia-smi not found: install the NVIDIA driver first"; exit 1; }
+if [ "$CPU_ONLY" != 1 ]; then
+  nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv || { echo "nvidia-smi not found: install the NVIDIA driver first (or CPU_ONLY=1)"; exit 1; }
+fi
 echo "cores: $(nproc)   RAM: $(free -g | awk '/Mem:/ {print $2}') GB   project: $OML_ROOT ($(df -h "$OML_ROOT" | awk 'NR==2 {print $4}') free)"
 for tool in git curl cc make; do command -v "$tool" >/dev/null || MISSING="${MISSING:-} $tool"; done
 if [ -n "${MISSING:-}" ]; then
@@ -41,13 +45,35 @@ uv python install "$PYVER"
 [ -x "$OML_VENV/bin/python" ] || uv venv --python "$PYVER" "$OML_VENV"
 
 say "python packages (in $OML_VENV)"
-uv pip install --python "$OML_VENV/bin/python" torch --index-url "https://download.pytorch.org/whl/$CUDA"
+# PyTorch: the CUDA build of torch comes from PyTorch's index, but that index links its nvidia-*
+# wheels to pypi.nvidia.com, which is slow or unreachable from many networks. The identical wheels
+# are on PyPI, so: resolve the full set once against PyTorch's index (metadata only), install torch
+# itself from PyTorch and every other pinned package from PyPI. Skipped when a working torch is
+# already installed, so reruns of this script download nothing again.
+PYB="$OML_VENV/bin/python"
+if "$PYB" -c "import torch, sys; sys.exit(0 if (torch.version.cuda or '$CUDA' == 'cpu') else 1)" 2>/dev/null; then
+  echo "torch already installed: $("$PYB" -c 'import torch; print(torch.__version__)')"
+else
+  LOCK="$OML_ROOT/.cache/torch-lock"; mkdir -p "$LOCK"
+  echo torch > "$LOCK/in.txt"
+  uv pip compile -q --python "$PYB" --index-url "https://download.pytorch.org/whl/$CUDA" --no-header --no-annotate -o "$LOCK/all.txt" "$LOCK/in.txt"
+  grep -E '^torch==' "$LOCK/all.txt" > "$LOCK/torch.txt"
+  grep -vE '^torch==' "$LOCK/all.txt" > "$LOCK/deps.txt"
+  echo "torch: $(cat "$LOCK/torch.txt"); $(wc -l < "$LOCK/deps.txt") dependencies from PyPI"
+  for attempt in 1 2 3 4 5; do
+    uv pip install --python "$PYB" --no-deps --index-url https://pypi.org/simple -r "$LOCK/deps.txt" \
+      && uv pip install --python "$PYB" --no-deps --index-url "https://download.pytorch.org/whl/$CUDA" -r "$LOCK/torch.txt" \
+      && break
+    [ "$attempt" = 5 ] && { echo "downloads kept failing; rerun this script (finished wheels are kept in $UV_CACHE_DIR)"; exit 1; }
+    echo "download interrupted (attempt $attempt/5); retrying in 10 s, finished wheels are reused…"; sleep 10
+  done
+fi
 uv pip install --python "$OML_VENV/bin/python" -r "$LS/trainer/requirements.txt"
-python - <<'PY'
-import sys, torch
+CPU_ONLY="$CPU_ONLY" python - <<'PY'
+import os, sys, torch
 print("python", sys.version.split()[0], "at", sys.executable)
 print("torch", torch.__version__, "CUDA", torch.version.cuda, "GPUs:", [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])
-assert torch.cuda.is_available(), "CUDA is not available to PyTorch"
+assert os.environ.get("CPU_ONLY") == "1" or torch.cuda.is_available(), "CUDA is not available to PyTorch"
 PY
 
 say "build: server + om extension"

@@ -1,6 +1,5 @@
-# PyTorch: install the build matching your CUDA (https://pytorch.org/get-started/locally/), e.g.
-#   pip install torch --index-url https://download.pytorch.org/whl/cu128
-torch>=2.4
+# PyTorch is NOT listed here: scripts/setup-gpu-box.sh installs it from PyTorch's own CUDA index
+# (installing it from PyPI would replace the CUDA build and download everything again).
 numpy>=1.26
 maturin>=1.5,<2
 # optional: ONNX export of promoted checkpoints
