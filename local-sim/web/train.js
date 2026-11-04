@@ -217,10 +217,13 @@ function renderResults(run) {
   let detail = '';
   if (sel && sel.eval && sel.eval.puzzles) {
     const pr = sel.eval.puzzles.map((p) => {
-      const g = p.neural != null ? (p.neural - p.classical) / p.classical : null;
-      return `<tr><td>${esc(p.name)}</td><td class="num">${p.neural == null ? 'unsolved' : p.neural}</td><td class="num">${p.classical ?? '–'}</td><td class="num">${p.record ?? '–'}</td><td class="num" style="color:${g == null ? 'inherit' : g <= 0 ? 'var(--good)' : 'var(--bad)'}">${signedPct(g)}</td></tr>`;
+      const rel = (a, b) => (a != null && b) ? (a - b) / b : null;
+      const cell = (g) => `<td class="num" style="color:${g == null ? 'inherit' : g <= 0 ? 'var(--good)' : 'var(--bad)'}">${signedPct(g)}</td>`;
+      return `<tr><td>${esc(p.name)}</td><td class="num">${p.neural == null ? 'unsolved' : p.neural}</td><td class="num">${p.classical ?? '–'}</td><td class="num">${p.record ?? '–'}</td>${cell(rel(p.neural, p.classical))}${cell(rel(p.neural, p.record))}</tr>`;
     }).join('');
-    detail = `<div class="panel-head"><h2>${esc(sel.id)} on held-out puzzles</h2></div><div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th>Neural Sum</th><th>Best classical</th><th>Record</th><th>vs classical</th></tr></thead><tbody>${pr}</tbody></table></div>`;
+    const ev = sel.eval;
+    const how = `Sum = cost + cycles + area, <b>lower is better</b>. <b>Neural</b>: this checkpoint's greedy search${ev.lookaheads ? ` (${ev.lookaheads} look-aheads per move)` : ''} on ${ev.layouts_per_puzzle ? ev.layouts_per_puzzle + ' sampled layouts + ' : 'sampled layouts and '}the classical solver's layout; best Sum found. <b>Classical</b>: ${esc(ev.classical_runner || 'Hybrid')} given ${ev.classical_ms ? (ev.classical_ms / 1000) + ' s' : 'a short budget'} per puzzle, run once. <b>vs</b> columns: (neural − other) / other; <span style="color:var(--bad)">+ = network worse</span>, <span style="color:var(--good)">− = network better</span>. None of these puzzles was used in training.`;
+    detail = `<div class="panel-head"><h2>${esc(sel.id)} on held-out puzzles</h2></div><p class="t-note" style="margin:0 0 8px;font-size:12.5px;color:var(--muted)">${how}</p><div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th>Neural Sum</th><th>Best classical</th><th>Record</th><th>vs classical</th><th>vs record</th></tr></thead><tbody>${pr}</tbody></table></div>`;
   }
   const recs = run.records.length ? run.records.map((r) => `<li>${esc(r.pid)}: Sum ${esc(r.sum)} ${r.verified_by ? '(verified by ' + esc(r.verified_by) + ')' : ''}</li>`).join('') : '<li class="note">No new records yet. Records only count after omsim confirms them.</li>';
   setHTML($('t-results'), `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Checkpoint</th><th>Stage</th><th>Step</th><th>Solve rate</th><th>vs classical</th><th>vs record</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${detail}<div class="panel-head"><h2>New records</h2></div><ul class="t-records">${recs}</ul>`);

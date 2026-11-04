@@ -614,7 +614,9 @@ class Trainer:
         solved = sum(1 for r in rows if r["neural"])
         ev = {"checkpoint": cid, "solve_rate": round(solved / max(1, len(rows)), 4),
               "median_gap_classical": round(statistics.median(gaps_c), 4) if gaps_c else None,
-              "median_gap_record": round(statistics.median(gaps_r), 4) if gaps_r else None, "puzzles": rows}
+              "median_gap_record": round(statistics.median(gaps_r), 4) if gaps_r else None, "puzzles": rows,
+              "lookaheads": sims, "layouts_per_puzzle": self.a.eval_layouts or self.prof.get("eval_layouts", 3),
+              "classical_runner": "Hybrid@1", "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
         self.outbox["eval"] = ev
         self.ema.v["eval_solve_rate"] = ev["solve_rate"]
         if ev["median_gap_classical"] is not None:
