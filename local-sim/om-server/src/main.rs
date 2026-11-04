@@ -1,6 +1,6 @@
 //! opus-lab: local Opus Lab server.
 //!
-//!   opus-lab serve   [--port 8080] [--host 127.0.0.1] [--threads N] [--data opus-lab-results.json]
+//!   opus-lab serve   [--port 8080] [--host 127.0.0.1] [--threads N] [--data opus-lab-results.json] [--race-config opus-lab-race.json]
 //!   opus-lab bench   [--solver planner@3] [--ms 5000] [--set gen|lb] [--seed 7] [--limit N] [--threads N]
 //!   opus-lab simbench
 //!
@@ -75,14 +75,16 @@ async fn main() {
 async fn serve(args: &[String]) {
     let threads: usize = arg(args, "--threads").and_then(|s| s.parse().ok()).unwrap_or(0);
     let data = arg(args, "--data").unwrap_or_else(|| "opus-lab-results.json".into());
-    let pool = Pool::new(threads, Some(data.clone().into()));
+    let race_cfg = arg(args, "--race-config").unwrap_or_else(|| "opus-lab-race.json".into());
+    let pool = Pool::new(threads, Some(data.clone().into()), Some(race_cfg.into()));
     let meta = load_sets(&pool);
     let restored = pool.load();
+    pool.load_config();
     {
         let mut c = pool.config.write().unwrap();
         let ps = pool.puzzles.read().unwrap();
         let sets = pool.sets.read().unwrap();
-        c.focus = sets["lb"].iter().find(|id| om_core::analyze_cached(&ps[*id]).supported).cloned().unwrap_or_default();
+        if !ps.contains_key(&c.focus) { c.focus = sets["lb"].iter().find(|id| om_core::analyze_cached(&ps[*id]).supported).cloned().unwrap_or_default(); }
     }
     pool.reschedule();
     pool.start_workers();
@@ -96,6 +98,8 @@ async fn serve(args: &[String]) {
         .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], APP_JS) }))
         .route("/train.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], TRAIN_JS) }))
         .route("/api/train/state", get(api_train_state))
+        .route("/api/train/summary", get(api_train_summary))
+        .route("/api/train/metrics", get(api_train_metrics))
         .route("/api/train/control", post(api_train_control))
         .route("/api/train/report", post(api_train_report))
         .route("/engine.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], ENGINE_JS) }))
@@ -190,6 +194,7 @@ async fn api_control(State(app): State<Arc<App>>, Json(c): Json<Control>) -> Jso
             }
         }
     }
+    pool.save_config();
     if c.forget == Some(true) { pool.forget(); } else { pool.reschedule(); }
     Json(serde_json::json!({ "ok": true }))
 }
@@ -234,6 +239,15 @@ async fn api_train_state(State(app): State<Arc<App>>) -> Json<serde_json::Value>
     v["system"] = sys;
     v["cores"] = app.pool.cores.into();
     Json(v)
+}
+#[derive(Deserialize)] struct SummaryQ { run: Option<String>, log: Option<usize> }
+async fn api_train_summary(State(app): State<Arc<App>>, Query(q): Query<SummaryQ>) -> Response {
+    let (gpus, _) = app.hw.view();
+    match app.training.summary(q.run.as_deref(), q.log.unwrap_or(20), gpus) { Some(v) => Json(v).into_response(), None => (StatusCode::NOT_FOUND, "no such run").into_response() }
+}
+#[derive(Deserialize)] struct MetricsQ { run: Option<String>, keys: Option<String>, points: Option<usize> }
+async fn api_train_metrics(State(app): State<Arc<App>>, Query(q): Query<MetricsQ>) -> Response {
+    match app.training.series(q.run.as_deref(), q.keys.as_deref(), q.points.unwrap_or(40)) { Some(v) => Json(v).into_response(), None => (StatusCode::NOT_FOUND, "no such run").into_response() }
 }
 async fn api_train_control(State(app): State<Arc<App>>, Json(a): Json<serde_json::Value>) -> Response {
     match app.training.control(&a) { Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(), Err(e) => (StatusCode::BAD_REQUEST, e).into_response() }

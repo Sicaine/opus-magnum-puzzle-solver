@@ -33,6 +33,7 @@ both implement this protocol.
   "data": { "leaderboard": 18432, "solver": 9120, "hindsight": 12000000, "curriculum": [2, 12], "replay_fill": 0.8 },
   "sample": { "pid": "g7-10", "solution": { /* Solution JSON */ },
               "steps": [ { "top": [["a", 0.81], ["d", 0.12], ["f", 0.04]], "value": -0.12 } ] },
+  "diag": { "phase_share": { "actor.infer": 0.8 }, "batch": { }, "episodes": { }, "replay": { } },  // free-form, stored as sent
   "gpus": [ { "index": 0, "name": "…", "role": "inference", "util": 93, "memUsed": 7.1e9, "memTotal": 25.7e9,
               "temp": 71, "powerW": 390, "powerLimitW": 450 } ],               // only used when the server has no NVML
   "system": { "actors": 6, "replayFill": 0.8 },
@@ -83,6 +84,10 @@ Rules:
 * `GET /api/train/state` — everything the tab shows: runs (settings, metrics, checkpoints, evaluations,
   log, throughput, data, sample), the settings schema, trainer connection, GPUs (NVML or trainer-reported)
   and CPU/RAM.
+* `GET /api/train/summary?run=&log=20` — a compact view for monitoring: latest metrics with their value 5 min
+  and 1 h ago, evaluations per checkpoint split by puzzle kind, tests, the trainer's `diag`, GPUs, log tail.
+* `GET /api/train/metrics?run=&keys=a,b&points=40` — learning curves as `[step, unix time, value]`; without
+  `keys`, the list of series. `tools/trainctl.py` wraps both.
 * `POST /api/train/control` — UI actions: `{ "action": "start" | "pause" | "stop" | "advance" |
   "restart_stage" | "select" | "promote" | "branch" | "settings" | "rename" | "test" | "test_stop" | "test_delete", "run": "run-1",
   "checkpoint": "ckpt-0007", "settings": { "selfplay": { "lookaheads": 32 } } }`.

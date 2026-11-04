@@ -202,8 +202,8 @@ of the last 64 valid attempts on the same puzzle:
 The objective is w_cost·cost + w_cycles·cycles + w_area·area. Weights of 1/1/1 give Sum; other weights
 target the other leaderboard categories.
 
-Training batches are 70 % self-play and 30 % demonstrations, in the imitation mix, so priors are not
-forgotten. The actor's inference copy of the weights is refreshed every 10 s.
+Training batches aim for 70 % self-play and 30 % demonstrations, in the imitation mix, so priors are not
+forgotten. Each source's share is scaled by how much it holds, up to 200 000 decisions. The actor's inference copy of the weights is refreshed every 10 s.
 
 **Curriculum.** Generated puzzles are sampled within [difficulty_min, difficulty_max] and leaderboard
 puzzles with `leaderboard_share`. Both are live settings.

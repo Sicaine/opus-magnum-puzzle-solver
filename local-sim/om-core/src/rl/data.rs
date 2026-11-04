@@ -264,13 +264,13 @@ impl Replay {
         self.by_src[ep.source.min(3) as usize] += ep.exec.len();
         self.eps.push_back(Arc::new(ep));
         // When full, evict the oldest self-play episode while self-play holds more than
-        // `selfplay_share` of the buffer; otherwise the oldest episode. Demonstrations
-        // (leaderboard, solver, hindsight) are never all pushed out by self-play.
-        while self.decisions > self.capacity && self.eps.len() > 1 {
+        // `selfplay_share` of the buffer, otherwise the oldest hindsight episode (or self-play when
+        // no hindsight is left). Leaderboard and solver demonstrations are a fixed set that cannot
+        // be regenerated, so they are never evicted, even if they alone exceed the capacity.
+        while self.decisions > self.capacity {
             let sp = self.by_src[SRC_SELFPLAY as usize] as f64;
-            let idx = if sp > self.selfplay_share * self.capacity as f64 {
-                self.eps.iter().position(|e| e.source == SRC_SELFPLAY).unwrap_or(0)
-            } else { 0 };
+            let first = if sp > self.selfplay_share * self.capacity as f64 { SRC_SELFPLAY } else { SRC_HINDSIGHT };
+            let Some(idx) = self.eps.iter().position(|e| e.source == first).or_else(|| self.eps.iter().position(|e| e.source >= SRC_HINDSIGHT)) else { break };
             let old = self.eps.remove(idx).unwrap();
             self.decisions -= old.exec.len();
             self.by_src[old.source.min(3) as usize] -= old.exec.len();

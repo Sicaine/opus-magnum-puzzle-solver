@@ -99,6 +99,8 @@ pub struct Pool {
     pub busy_ns: AtomicU64,
     dirty: AtomicBool,
     pub data_path: Option<std::path::PathBuf>,
+    /// where the race settings (running, mode, focus, threads, solvers) are remembered
+    pub config_path: Option<std::path::PathBuf>,
     shutdown: AtomicBool,
     pub started: Instant,
 }
@@ -107,17 +109,17 @@ pub struct Pool {
 struct SavedEntry { rid: String, pid: String, sig: String, best: Best, history: Vec<HistPoint>, elapsed: f64 }
 
 impl Pool {
-    pub fn new(threads: usize, data_path: Option<std::path::PathBuf>) -> Arc<Pool> {
+    pub fn new(threads: usize, data_path: Option<std::path::PathBuf>, config_path: Option<std::path::PathBuf>) -> Arc<Pool> {
         let cores = detected_cores();
         let max_threads = (cores * 2).max(threads);
         let enabled = RUNNERS.iter().map(|r| (r.0.to_string(), true)).collect();
         Arc::new(Pool {
             cores, max_threads,
-            config: RwLock::new(Config { running: true, mode: Mode::Focus, focus: String::new(), threads, enabled, lineup: default_lineup(), compare: None, set: "lb".into(), slice_ms: 50.0 }),
+            config: RwLock::new(Config { running: false, mode: Mode::Focus, focus: String::new(), threads, enabled, lineup: default_lineup(), compare: None, set: "lb".into(), slice_ms: 50.0 }),
             puzzles: RwLock::new(HashMap::new()), sets: RwLock::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()), active: RwLock::new(vec![]), active_keys: RwLock::new(vec![]), cursor: AtomicUsize::new(0),
             results: Mutex::new(HashMap::new()), evals_total: AtomicU64::new(0), busy_ns: AtomicU64::new(0), dirty: AtomicBool::new(false),
-            data_path, shutdown: AtomicBool::new(false), started: Instant::now(),
+            data_path, config_path, shutdown: AtomicBool::new(false), started: Instant::now(),
         })
     }
     pub fn threads_in_use(&self) -> usize { let t = self.config.read().unwrap().threads; if t == 0 { self.cores } else { t.min(self.max_threads) } }
@@ -251,6 +253,25 @@ impl Pool {
         drop(res); drop(ps);
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, serde_json::to_vec(&list).unwrap()).is_ok() { let _ = std::fs::rename(&tmp, path); }
+    }
+    /// Restore the race settings of the last session; returns false when there are none. `threads`
+    /// from the command line wins over the saved value.
+    pub fn load_config(&self) -> bool {
+        let Some(saved) = self.config_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str::<Config>(&s).ok()) else { return false };
+        let mut c = self.config.write().unwrap();
+        let threads = if c.threads > 0 { c.threads } else { saved.threads.min(self.max_threads) };
+        let known = |r: &String| RUNNERS.iter().any(|x| x.0 == r);
+        // the normal race always holds the newest versions, so a new solver version joins by itself
+        let lineup = match &saved.compare { Some(f) => family_lineup(f), None => default_lineup() };
+        let enabled = saved.enabled.into_iter().filter(|(r, _)| known(r)).chain(c.enabled.clone()).fold(BTreeMap::new(), |mut m, (r, v)| { m.entry(r).or_insert(v); m });
+        *c = Config { running: saved.running, mode: saved.mode, focus: saved.focus, threads, enabled, lineup, compare: saved.compare, set: saved.set, slice_ms: saved.slice_ms };
+        true
+    }
+    pub fn save_config(&self) {
+        let Some(path) = &self.config_path else { return };
+        let Ok(b) = serde_json::to_vec_pretty(&*self.config.read().unwrap()) else { return };
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, b).is_ok() { let _ = std::fs::rename(&tmp, path); }
     }
     pub fn mark_dirty(&self) { self.dirty.store(true, Ordering::Relaxed); }
     pub fn forget(&self) {

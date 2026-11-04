@@ -49,7 +49,7 @@ pub fn default_settings() -> Value {
     json!({
       "imitation": { "mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": true },
       "selfplay": { "lookaheads": 16, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1 },
-      "common": { "model": "small (7M)", "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 2000000 },
+      "common": { "model": "small (7M)", "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000 },
       "jobs": { "hindsight_job": true, "eval_job": true }
     })
 }
@@ -92,6 +92,8 @@ pub struct Run {
     #[serde(default)] pub throughput: Value,
     #[serde(default)] pub data: Value,
     #[serde(default)] pub sample: Value,
+    /// latest trainer diagnostics (phase timings, episode outcomes, replay contents)
+    #[serde(default)] pub diag: Value,
     #[serde(default)] pub records: Vec<Value>,
     #[serde(default)] pub tests: Vec<TestJob>,
 }
@@ -118,7 +120,7 @@ impl Run {
     fn new(id: String, name: String, parent: Option<(String, String)>, settings: Value, stage: &str) -> Run {
         Run { id, name, created: now_s(), parent, stage: stage.into(), status: "paused".into(), settings, settings_version: 1, restart_pending: vec![], restart_requested: 0,
               trainer_stage: None, trainer_status: None, step: 0.0, stage_progress: 0.0, stage_done: BTreeMap::new(), metrics: BTreeMap::new(), checkpoints: vec![], log: vec![],
-              throughput: Value::Null, data: Value::Null, sample: Value::Null, records: vec![], tests: vec![] }
+              throughput: Value::Null, data: Value::Null, sample: Value::Null, diag: Value::Null, records: vec![], tests: vec![] }
     }
     pub fn note(&mut self, kind: &str, msg: String) { self.log.push(LogEntry { t: now_s(), kind: kind.into(), msg }); if self.log.len() > 500 { self.log.drain(0..100); } }
 }
@@ -326,6 +328,7 @@ impl Training {
                 if !rep["throughput"].is_null() { r.throughput = rep["throughput"].clone(); for (k, v) in rep["throughput"].as_object().into_iter().flatten() { if let Some(v) = v.as_f64() { push_point(r.metrics.entry(format!("tp.{k}")).or_default(), Point { t, step: r.step, v }); } } }
                 if !rep["data"].is_null() { r.data = rep["data"].clone(); }
                 if !rep["sample"].is_null() { r.sample = rep["sample"].clone(); }
+                if !rep["diag"].is_null() { r.diag = rep["diag"].clone(); }
                 if let Some(rs) = rep["records"].as_array() { for x in rs { r.records.push(x.clone()); } }
                 if let Some(msg) = rep["message"].as_str() { r.note("trainer", msg.to_string()); }
                 if let Some(tr) = rep["test"].as_object() {
@@ -381,7 +384,67 @@ fn validate(def: &Value, v: &Value) -> Result<Value, String> {
     }
 }
 
+/// Value of a series `secs` seconds before its last point.
+fn value_ago(s: &[Point], secs: f64) -> Option<f64> {
+    let last = s.last()?;
+    let i = s.partition_point(|p| p.t <= last.t - secs);
+    if i == 0 { None } else { Some(s[i - 1].v) }
+}
+
 impl Training {
+    /// Everything needed to judge a run at a glance, small enough to read: latest metrics with their
+    /// trend, evaluations per checkpoint, the trainer's diagnostics and the end of the log.
+    pub fn summary(&self, run: Option<&str>, log_n: usize, gpus: Value) -> Option<Value> {
+        let st = self.state.lock().unwrap();
+        let id = run.map(String::from).or(st.active.clone())?;
+        let r = st.runs.iter().find(|r| r.id == id)?;
+        let round = |x: f64| (x * 10000.0).round() / 10000.0;
+        let metrics: serde_json::Map<String, Value> = r.metrics.iter().filter(|(k, _)| !k.starts_with("tp.")).filter_map(|(k, s)| {
+            let last = s.last()?;
+            Some((k.clone(), json!({ "last": round(last.v), "5m_ago": value_ago(s, 300.0).map(round), "1h_ago": value_ago(s, 3600.0).map(round) })))
+        }).collect();
+        let evaluated: Vec<&Checkpoint> = r.checkpoints.iter().filter(|c| c.eval.is_some()).collect();
+        let evals: Vec<Value> = evaluated[evaluated.len().saturating_sub(12)..].iter().map(|c| {
+            let e = c.eval.as_ref().unwrap();
+            let rows = e["puzzles"].as_array().cloned().unwrap_or_default();
+            let is_lb = |x: &&Value| x["pid"].as_str().map_or(false, |p| p.starts_with("lb:"));
+            let solved = |lb: bool| { let v: Vec<&Value> = rows.iter().filter(|x| is_lb(x) == lb).collect(); json!([v.iter().filter(|x| !x["neural"].is_null()).count(), v.len()]) };
+            let classical = rows.iter().filter(|x| !x["classical"].is_null()).count();
+            json!({ "checkpoint": c.id, "step": c.step, "stage": c.stage, "solve_rate": e["solve_rate"], "solved_generated": solved(false), "solved_leaderboard": solved(true),
+                    "classical_solved": classical, "median_gap_classical": e["median_gap_classical"], "median_gap_record": e["median_gap_record"], "lookaheads": e["lookaheads"] })
+        }).collect();
+        let tests: Vec<Value> = r.tests.iter().map(|t| json!({ "id": t.id, "checkpoint": t.checkpoint, "label": t.label, "status": t.status, "done": t.done, "total": t.total, "message": t.message })).collect();
+        let log = &r.log[r.log.len().saturating_sub(log_n)..];
+        let mut gpus = gpus;
+        for g in gpus.as_array_mut().into_iter().flatten() { if let Some(o) = g.as_object_mut() { o.remove("histUtil"); o.remove("histMem"); } }
+        let others: Vec<Value> = st.runs.iter().map(|x| json!({ "id": x.id, "name": x.name, "stage": x.stage, "status": x.status, "step": x.step })).collect();
+        Some(json!({
+            "now": now_s(), "run": r.id, "name": r.name, "parent": r.parent, "stage": r.stage, "status": r.status,
+            "trainer": { "connected": now_s() - st.trainer_seen < 10.0, "seen_s_ago": round(now_s() - st.trainer_seen), "stage": r.trainer_stage, "status": r.trainer_status, "system": st.trainer_system },
+            "step": r.step, "stage_progress": r.stage_progress, "stage_done": r.stage_done, "restart_pending": r.restart_pending,
+            "throughput": r.throughput, "data": r.data, "metrics": metrics, "evals": evals, "checkpoints": r.checkpoints.len(), "records": r.records.len(), "tests": tests,
+            "diag": r.diag, "settings": r.settings, "gpus": gpus, "runs": others, "log": log,
+        }))
+    }
+
+    /// Learning curves, thinned to about `points` points per series: {key: [[step, unix time, value], ...]}.
+    /// No `keys` lists what exists.
+    pub fn series(&self, run: Option<&str>, keys: Option<&str>, points: usize) -> Option<Value> {
+        let st = self.state.lock().unwrap();
+        let id = run.map(String::from).or(st.active.clone())?;
+        let r = st.runs.iter().find(|r| r.id == id)?;
+        let Some(keys) = keys else { return Some(json!({ "run": id, "keys": r.metrics.keys().collect::<Vec<_>>() })) };
+        let mut out = serde_json::Map::new();
+        for k in keys.split(',') {
+            let Some(s) = r.metrics.get(k) else { continue };
+            let every = (s.len() / points.max(1)).max(1);
+            let mut v: Vec<Value> = s.iter().step_by(every).map(|p| json!([p.step, p.t, p.v])).collect();
+            if let Some(p) = s.last() { v.push(json!([p.step, p.t, p.v])); }
+            out.insert(k.to_string(), Value::Array(v));
+        }
+        Some(json!({ "run": id, "series": out }))
+    }
+
     /// A solution found by a test job (for the .solution download).
     pub fn test_solution(&self, run: &str, test: &str, pid: &str) -> Option<(Value, u64)> {
         let st = self.state.lock().unwrap();

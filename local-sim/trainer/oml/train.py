@@ -13,6 +13,7 @@ Threads
 from __future__ import annotations
 
 import argparse
+import collections
 import copy
 import json
 import math
@@ -38,7 +39,7 @@ REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
     "selfplay": {"lookaheads": 16, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1},
-    "common": {"model": "small (7M)", "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 2000000},
+    "common": {"model": "small (7M)", "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
 PROFILES = {
@@ -50,6 +51,9 @@ PROFILES = {
                    max_steps=None, checkpoint_every=None, eval_layouts=3, eval_gen=24, classical_ms=3000, threads=0),
 }
 EVAL_GEN_SEED = 7  # the generated set shown in the Race tab is held out for evaluation
+SELFPLAY_SHARE = 0.7  # of a training batch
+FULL_SOURCE = 200_000  # decisions a data source must hold to get its full share of a batch
+LENGTH_BUCKETS = 4  # a batch is split by token count: attention cost grows with the square of the padded length
 
 
 def now():
@@ -161,6 +165,18 @@ class Trainer:
         self.learner_state = "starting"
         self.last_step_t = now()
         self.infer_version = -1
+        # diagnostics: seconds per phase since the last diag window, recent episodes, batch shapes
+        self.phase = collections.defaultdict(float)
+        self.phase_t0 = now()
+        self.phase_share = {}
+        self.batch_shape = {}
+        self.src_acc = {}
+        self.episodes = collections.deque(maxlen=3000)
+        if a.server:  # restart-only settings (replay size) must be right before the data is loaded
+            st = self.client.state()
+            run = next((r for r in (st or {}).get("runs", []) if r["id"] == st.get("active")), None)
+            if run:
+                self.settings = run["settings"]
         t0 = now()
         self.build_data()
         self.build_model()
@@ -198,7 +214,7 @@ class Trainer:
             t = now()
             st = json.loads(self.replay.add_leaderboard(lib, str(Path(a.leaderboard_repo).expanduser()), self.holdout_lb, a.max_len, self.threads))
             hs = json.loads(self.heldout.add_leaderboard(lib, str(Path(a.leaderboard_repo).expanduser()), self.train_lb, a.max_len, self.threads))
-            self.log(f"leaderboard demonstrations: {st['demos']} (held out {hs['demos']}) from {st['records']} records in {now() - t:.0f}s")
+            self.log(f"leaderboard demonstrations: {st['demos']} = {json.loads(self.replay.stats())['by_source']['leaderboard']} decisions, {st['with_end']} with END (held out {hs['demos']}) from {st['records']} records in {now() - t:.0f}s; skipped {st['skipped']}")
         else:
             self.log("no --leaderboard-repo: imitation uses hindsight and solver data only")
         results = Path(a.results or REPO / "local-sim" / "opus-lab-results.json")
@@ -222,7 +238,9 @@ class Trainer:
         self.hs_seed = 10_000
         # self-play tasks: expert layouts + sampled layouts for training puzzles
         t = now()
-        names = lib.task_names("lbdemo:") + lib.task_names("solver:") + lib.task_names("result:")
+        # lbdemo tasks exist for the held-out puzzles too (the held-out replay loads them)
+        names = [n for n in lib.task_names("lbdemo:") if n.split(":", 1)[1].rsplit(":", 1)[0] not in self.holdout_lb]
+        names += lib.task_names("solver:") + lib.task_names("result:")
         per = a.layouts_per_puzzle
         for i, pid in enumerate(self.train_gen):
             names += lib.make_layouts(pid, per, i + 1)
@@ -336,9 +354,12 @@ class Trainer:
     def infer(self, model, dev, pend):
         n, toks, pos, ntok, mask = pend
         t, p, nt, m = obs_tensors(n, toks, pos, ntok, mask, self.max_tok, self.S, self.A, dev)
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
-            logits, value = model(t, p, nt, m)
-        return logits.float().cpu().numpy().astype(np.float32), value.float().cpu().numpy().astype(np.float32)
+        logits, value = torch.empty(n, self.A, device=dev), torch.empty(n, device=dev)
+        for idx in nt.argsort().split(max(1, math.ceil(n / LENGTH_BUCKETS))):
+            T = int(nt[idx].max())
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                logits[idx], value[idx] = model(t[idx, :T], p[idx, :T], nt[idx], m[idx])
+        return logits.cpu().numpy().astype(np.float32), value.cpu().numpy().astype(np.float32)
 
     # ------------------------------------------------------------------ learner
     def source_weights(self):
@@ -348,10 +369,13 @@ class Trainer:
         share = {"leaderboard": im["mix_leaderboard"], "solver": im["mix_solver"], "hindsight": im["mix_hindsight"], "selfplay": 0.0}
         if self.stage == "selfplay" and c["selfplay"] > 0:
             tot = sum(share.values()) or 1
-            share = {k: 0.3 * v / tot for k, v in share.items()}
-            share["selfplay"] = 0.7
+            share = {k: (1 - SELFPLAY_SHARE) * v / tot for k, v in share.items()}
+            share["selfplay"] = SELFPLAY_SHARE
+        # a source only gets its share in proportion to what it holds: 30 % of a batch from a few hundred
+        # decisions would repeat them endlessly, and rejection sampling gives up before filling the batch
+        share = {k: v * min(1.0, c[k] / FULL_SOURCE) for k, v in share.items()}
         dens = {k: share[k] / c[k] if c[k] > 0 else 0.0 for k in share}
-        mx = max(dens.values()) or 1.0
+        mx = max(dens.values()) or 1.0  # acceptance weights: the relative density of each source
         return [dens[k] / mx for k in ("leaderboard", "solver", "hindsight", "selfplay")]
 
     def learner(self):
@@ -369,27 +393,38 @@ class Trainer:
             seed += 1
             self.learner_state = "sampling"
             w = self.source_weights()
+            t = now()
             s = self.replay.sample(batch, self.max_tok, seed, True, self.threads, w)
+            t = self.tick("learner.sample", t)
             if s[0] == 0:
                 self.learner_state = f"empty sample (source weights {[round(x, 3) for x in w]})"
                 time.sleep(0.2)
                 continue
             b = batch_tensors(s, self.max_tok, self.S, self.A, self.dev_learn)
+            self.batch_shape["learner"] = {"n": b["b"], "longest": b["toks"].shape[1], "mean_tokens": round(b["ntok"].float().mean().item(), 1)}
+            t = self.tick("learner.to_gpu", t)
             for g in self.opt.param_groups:
                 g["lr"] = self.lr()
             self.learner_state = "training"
-            micro = min(self.micro or b["b"], b["b"])
+            # micro-batches of similar length, each padded only to its own longest
+            order = b["ntok"].argsort()
+            for k in ("toks", "pos", "ntok", "mask", "policy", "value"):
+                b[k] = b[k][order]
+            micro = min(self.micro or math.ceil(b["b"] / LENGTH_BUCKETS), b["b"])
             with self.lock:
+                t = self.tick("learner.lock_wait", t)
                 self.model.train()
                 self.opt.zero_grad(set_to_none=True)
                 pls, vls, accs = [], [], []
-                src = torch.from_numpy(b["source"]).to(self.dev_learn)
+                src = torch.from_numpy(b["source"]).to(self.dev_learn)[order]
                 hit_demo = n_demo = hit_sp = n_sp = 0
+                by_src = [[0, 0, 0.0] for _ in range(4)]  # hits, n, summed |value error|
                 for i in range(0, b["b"], micro):
                     sl = slice(i, i + micro)
                     frac = (min(i + micro, b["b"]) - i) / b["b"]
+                    T = int(b["ntok"][sl].max())
                     with torch.autocast(self.dev_learn.type, dtype=torch.bfloat16, enabled=self.dev_learn.type == "cuda"):
-                        logits, value = self.model_c(b["toks"][sl], b["pos"][sl], b["ntok"][sl], b["mask"][sl])
+                        logits, value = self.model_c(b["toks"][sl][:, :T], b["pos"][sl][:, :T], b["ntok"][sl], b["mask"][sl])
                     loss, pl, vl, acc = losses(logits, value, b["policy"][sl], b["value"][sl])
                     if not torch.isfinite(loss):
                         raise FloatingPointError(f"non-finite loss {loss.item()} at step {self.step}")
@@ -400,12 +435,24 @@ class Trainer:
                         is_sp = src[sl] == 3
                         hit_demo += int((hit & ~is_sp).sum()); n_demo += int((~is_sp).sum())
                         hit_sp += int((hit & is_sp).sum()); n_sp += int(is_sp.sum())
+                        verr = (value.float() - b["value"][sl]).abs()
+                        for k in range(4):
+                            of = src[sl] == k
+                            by_src[k][0] += int((hit & of).sum()); by_src[k][1] += int(of.sum()); by_src[k][2] += float(verr[of].sum())
                 pl, vl, acc = sum(pls), sum(vls), sum(accs)
                 gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
                 self.step += 1
                 self.weights_version += 1
                 self.last_step_t = now()
+            if self.dev_learn.type == "cuda":
+                torch.cuda.synchronize(self.dev_learn)
+            t = self.tick("learner.train", t)
+            for k, name in enumerate(self.C["sources"]):
+                if by_src[k][1]:
+                    self.ema.add(f"acc_{name}", by_src[k][0] / by_src[k][1])
+                    self.ema.add(f"value_err_{name}", by_src[k][2] / by_src[k][1])
+                self.src_acc[name] = by_src[k][1]
             self.ema.add("policy_loss", pl.item())
             self.ema.add("value_loss", vl.item())
             # "accuracy": top move = the demonstrated (expert/solver/hindsight) move;
@@ -419,6 +466,7 @@ class Trainer:
             self.rates["samples_consumed"].add(b["b"])
             if self.step % 50 == 0:
                 self.heldout_eval()
+                t = self.tick("learner.heldout", t)
             if self.step % int(self.settings["selfplay"]["checkpoint_every"]) == 0:
                 self.save_checkpoint()
             if self.stage == "imitation":
@@ -428,7 +476,7 @@ class Trainer:
     def heldout_eval(self):
         if len(self.heldout) == 0:
             return
-        s = self.heldout.sample(min(512, int(self.settings["imitation"]["batch"])), self.max_tok, 7 + self.step, False, self.threads)
+        s = self.heldout.sample(min(1024, int(self.settings["imitation"]["batch"])), self.max_tok, 7 + self.step, False, self.threads)
         b = batch_tensors(s, self.max_tok, self.S, self.A, self.dev_learn)
         with self.lock:
             self.model.eval()
@@ -498,20 +546,29 @@ class Trainer:
                 continue
             if self.sp is None or self.sp_dirty:
                 self.build_selfplay()
-            if now() - last_sync > self.a.sync_every:
+            t = now()
+            if t - last_sync > self.a.sync_every:
                 self.sync_inference()
                 last_sync = now()
+                t = self.tick("actor.sync", t)
             n = self.sp.advance()
+            t = self.tick("actor.advance", t)
             if n:
                 pend = self.sp.pending(self.max_tok)
+                t = self.tick("actor.pending", t)
+                nt = np.frombuffer(pend[3], np.int32)[:n]
+                self.batch_shape["actor"] = {"n": n, "longest": int(nt.max()), "mean_tokens": round(float(nt.mean()), 1)}
                 logits, values = self.infer(self.infer_model, self.dev_inf, pend)
+                t = self.tick("actor.infer", t)
                 self.sp.feed(logits.tobytes(), values.tobytes())
+                t = self.tick("actor.feed", t)
                 self.rates["evals"].add(n)
             else:
                 time.sleep(0.05)
             if now() - last_drain > 0.5:
                 last_drain = now()
                 self.handle_finished(json.loads(self.sp.drain(self.replay, True)), "selfplay")
+                self.tick("actor.drain", t)
 
     def curriculum_ceiling(self):
         """Effective difficulty ceiling of the auto curriculum, inside [difficulty_min, difficulty_max]."""
@@ -553,6 +610,9 @@ class Trainer:
             self.rates["samples_produced"].add(f["decisions"])
             self.recent.append((o["ok"], f["reward"]))
             self.recent = self.recent[-500:]
+            if where == "selfplay":
+                vals = [v for v in f["values"] if v != 0.0]  # forced moves have no network value
+                self.episodes.append((pid.startswith("lb:"), self.puzzles.get(pid, {}).get("difficulty"), o["ok"], o.get("err"), o["period"], f["decisions"], f["reward"], o.get("progress", 0.0), sum(vals) / len(vals) if vals else None))
             if o["ok"] and (pid not in self.best_sums or o["sum"] < self.best_sums[pid]):
                 self.best_sums[pid] = o["sum"]
                 rec = self.puzzles.get(pid, {}).get("record_sum")
@@ -585,8 +645,8 @@ class Trainer:
             want = self.settings["imitation"]["mix_hindsight"] > 0
             if not want:
                 continue
-            # keep hindsight data at no more than ~half the buffer, and slow down during self-play
-            if c["by_source"]["hindsight"] > 0.5 * c["capacity"]:
+            # keep room for self-play in the buffer, and slow down during self-play
+            if c["by_source"]["hindsight"] > 0.3 * c["capacity"]:
                 continue
             chunk = self.a.hindsight_chunk or self.prof.get("hindsight_chunk", 2000)
             if self.stage == "selfplay":
@@ -601,15 +661,17 @@ class Trainer:
         ids = self.eval_gen + [i for i in self.holdout_lb if self.puzzles[i]["supported"]][: self.a.eval_lb]
         cache = self.out / "classical.json"
         self.classical = json.loads(cache.read_text()) if cache.exists() else {}
-        todo = [i for i in ids if i not in self.classical]
-        if todo:
-            ms = self.a.classical_ms or prof.get("classical_ms", 2000)
-            self.log(f"evaluation: classical baseline (hybrid@1, {ms} ms each) on {len(todo)} puzzles…")
-            tmp = om.Replay(10_000)
-            self.classical.update(json.loads(tmp.add_solver_runs(self.lib, todo, "hybrid@1", float(ms), self.threads, self.a.max_len)))
-            for i in todo:
-                self.classical.setdefault(i, None)
-            cache.write_text(json.dumps(self.classical))
+        # the solver runs also create the `solver:` layout tasks, which are not saved: run them on every
+        # start, or the evaluation silently loses the classical layouts after a trainer restart. The
+        # cached baseline only ever improves, so the reported gap stays comparable.
+        ms = self.a.classical_ms or prof.get("classical_ms", 2000)
+        self.log(f"evaluation: classical baseline (hybrid@1, {ms} ms each) on {len(ids)} puzzles…")
+        tmp = om.Replay(10_000)
+        fresh = json.loads(tmp.add_solver_runs(self.lib, ids, "hybrid@1", float(ms), self.threads, self.a.max_len))
+        for i in ids:
+            known = [x for x in (self.classical.get(i), fresh.get(i)) if x]
+            self.classical[i] = min(known) if known else None
+        cache.write_text(json.dumps(self.classical))
         tasks = []
         per = self.a.eval_layouts or prof.get("eval_layouts", 3)
         for k, pid in enumerate(ids):
@@ -654,6 +716,8 @@ class Trainer:
         """A checkpoint on any puzzles: greedy search over sampled layouts (+ the classical layout when
         known), best Sum per puzzle, with the solution so the tab can replay and download it."""
         tid, cid = spec["id"], spec["checkpoint"]
+        if self.eval_tasks is None:
+            self.build_eval()  # the classical baseline and layouts
         path = self.ckpt_path(self.run, cid)
         if not path.exists():
             self.outbox["test"] = {"id": tid, "status": "failed", "message": f"{cid} is not on this machine ({path})"}
@@ -750,7 +814,7 @@ class Trainer:
               "median_gap_classical": round(statistics.median(gaps_c), 4) if gaps_c else None,
               "median_gap_record": round(statistics.median(gaps_r), 4) if gaps_r else None, "puzzles": rows,
               "lookaheads": sims, "layouts_per_puzzle": self.a.eval_layouts or self.prof.get("eval_layouts", 3),
-              "classical_runner": "Hybrid@1", "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
+              "classical_layouts": sum(1 for t in self.eval_tasks if t.startswith("solver:")), "classical_runner": "Hybrid@1", "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
         self.outbox["eval"] = ev
         self.ema.v["eval_solve_rate"] = ev["solve_rate"]
         if ev["median_gap_classical"] is not None:
@@ -814,12 +878,12 @@ class Trainer:
             self.settings_version = ans.get("settings_version")
             self.restart_done_for = self.settings_version
             par = ans.get("parent")
-            if par and par.get("checkpoint"):
-                self.load_checkpoint(par["run"], par["checkpoint"])
             existing = sorted((self.out / "checkpoints" / str(self.run)).glob("ckpt-*.pt"))
-            if existing and not par:
+            if existing:  # a restarted run, branched or not, goes on from its own last checkpoint
                 self.ckpt_n = int(existing[-1].stem.split("-")[1])
                 self.load_checkpoint(self.run, existing[-1].stem)
+            elif par and par.get("checkpoint"):
+                self.load_checkpoint(par["run"], par["checkpoint"])
             self.stage = ans.get("stage", self.stage)
             self.stage_step0 = self.step
             self.sp_dirty = True
@@ -858,6 +922,44 @@ class Trainer:
             m["selfplay_reward"] = sum(r for _, r in self.recent) / len(self.recent)
         return m
 
+    def tick(self, name, t0):
+        """Add the time since t0 to a phase; returns now, so calls chain."""
+        t = now()
+        self.phase[name] += t - t0
+        return t
+
+    def diag(self, st):
+        """What the summary API shows: where the time goes, what the replay holds, how episodes end."""
+        t = now()
+        if t - self.phase_t0 >= 20:
+            dt = t - self.phase_t0
+            self.phase_share = {k: round(v / dt, 3) for k, v in sorted(self.phase.items())}
+            self.phase.clear()
+            self.phase_t0 = t
+        eps = list(self.episodes)
+
+        def group(rows):
+            n = len(rows)
+            if not n:
+                return None
+            fail = [r for r in rows if not r[2]]
+            errs = collections.Counter("".join(c for c in (r[3] or "none") if not c.isdigit()).strip()[:60] for r in fail)
+            mean = lambda xs: round(sum(xs) / len(xs), 3) if xs else None
+            return {"n": n, "solved": round(1 - len(fail) / n, 3), "reached_max_len": round(sum(1 for r in rows if r[4] >= self.a.selfplay_max_len) / n, 3),
+                    "mean_period": mean([r[4] for r in rows]), "mean_decisions": mean([r[5] for r in rows]), "mean_progress_failed": mean([r[7] for r in fail]),
+                    "predicted_value_solved": mean([r[8] for r in rows if r[2] and r[8] is not None]), "predicted_value_failed": mean([r[8] for r in fail if r[8] is not None]),
+                    "reward_solved": mean([r[6] for r in rows if r[2]]), "failures": errs.most_common(5)}
+        by_diff = {}
+        for r in eps:
+            if not r[0] and r[1] is not None:
+                by_diff.setdefault(int(r[1]), []).append(r)
+        with open("/proc/self/statm") as f:
+            rss = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        return {"phase_share": self.phase_share, "batch": self.batch_shape, "learner_state": self.learner_state, "crashes": self.crashes,
+                "seconds_since_step": round(t - self.last_step_t, 1), "micro_batch": self.micro, "replay": st, "last_batch_by_source": self.src_acc, "rss_gb": round(rss / 2**30, 2),
+                "episodes": {"window": len(eps), "generated": group([r for r in eps if not r[0]]), "leaderboard": group([r for r in eps if r[0]]),
+                             "generated_by_difficulty": {k: {"n": len(v), "solved": round(sum(1 for r in v if r[2]) / len(v), 3)} for k, v in sorted(by_diff.items())}}}
+
     def report(self):
         st = json.loads(self.replay.stats())
         tp = {"train_steps_per_s": self.rates["train_steps"].rate(), "samples_consumed_per_s": self.rates["samples_consumed"].rate(),
@@ -869,6 +971,7 @@ class Trainer:
             "step": self.step,
             "stage_progress": self.imitation_progress() if self.stage == "imitation" else min(1.0, (self.step % int(self.settings["selfplay"]["checkpoint_every"])) / int(self.settings["selfplay"]["checkpoint_every"])),
             "metrics": {k: round(v, 6) for k, v in self.metrics().items()},
+            "diag": self.diag(st),
             "throughput": {k: round(v, 2) for k, v in tp.items()},
             "data": {"leaderboard": st["by_source"]["leaderboard"], "solver": st["by_source"]["solver"], "hindsight": st["by_source"]["hindsight"], "selfplay": st["by_source"]["selfplay"],
                      "curriculum": [self.settings["selfplay"]["difficulty_min"], self.curriculum_ceiling() if self.settings["selfplay"].get("auto_curriculum", True) else self.settings["selfplay"]["difficulty_max"]], "replay_fill": round(st["decisions"] / max(1, st["capacity"]), 4)},

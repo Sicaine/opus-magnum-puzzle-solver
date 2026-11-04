@@ -28,6 +28,10 @@ active workers live (Auto = all detected cores, max 2× cores). Work is split in
 a job and the workers time-slice all of them. Switching solvers or thread counts never resets a job; new
 replicas start from the best known result.
 
+**Remembered settings.** The race starts paused the first time. After that, running/paused, mode, focus,
+threads and solver switches are saved to `opus-lab-race.json` on every change (`--race-config` changes the
+path) and restored on the next start. A race and a training run compete for the same cores.
+
 **Saved results.** Best solution, history and search time per (solver version, puzzle) are written to
 `opus-lab-results.json` every 5 s and on Ctrl-C, and handed back to the solvers on the next start
 (only onto an identical puzzle). *Download .solution* gives a file the game can load.

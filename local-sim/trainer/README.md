@@ -50,10 +50,12 @@ The setup script does the following:
 ./start.sh                          # from the repository root: server on 0.0.0.0:8765 + trainer
 ```
 
-`start.sh` sources `env.sh`, rebuilds what changed, starts the server, waits for it and starts the trainer
-(profile `2x4090`, leaderboard data from `local-sim/data`). **Ctrl-C stops both**: the trainer saves a
-checkpoint, then the server saves its state. Variants:
+`start.sh` sources `env.sh`, rebuilds what changed, stops any running instance of this checkout, starts the
+server, waits for it and starts the trainer (profile `2x4090`, leaderboard data from `local-sim/data`).
+**Ctrl-C stops both**: the trainer saves a checkpoint, then the server saves its state. Output goes to
+`local-sim/logs/`. Variants:
 
+- `./start.sh --detach` runs in the background; `./start.sh --stop` and `./start.sh --status` go with it.
 - `./start.sh --no-trainer` starts the web UI only.
 - `PORT=9000 ./start.sh --profile cpu-smoke` changes the port; other arguments go to the trainer.
 

@@ -22,13 +22,23 @@ Design and reasoning: `local-sim/docs/RL_DESIGN.md`. Protocol between the server
 ## Daily use
 
 ```bash
-./start.sh                      # web UI on 0.0.0.0:8765 + trainer; Ctrl-C stops both cleanly
+./start.sh                      # (re)start web UI on 0.0.0.0:8765 + trainer; Ctrl-C stops both cleanly
+./start.sh --detach             # same, in the background: survives closing the terminal
 ./start.sh --no-trainer         # UI and classical solvers only
+./start.sh --stop               # stop everything
+./start.sh --status             # what runs, and how training is going
 ```
+
+Running `start.sh` again restarts: it builds first (a compile error leaves the old instance running), then
+finds this checkout's processes (server by binary, trainer by module + working directory, other `start.sh`
+by resolved path), lets the trainer save a checkpoint and the server save its state, and starts fresh.
 
 - The UI is at `http://<host>:8765`, with Race and Training tabs.
 - Training state lives in `local-sim/opus-lab-training.json`.
 - Classical results live in `local-sim/opus-lab-results.json`.
+- Race settings (running, mode, focus, threads, solvers) live in `local-sim/opus-lab-race.json`; the race
+  is off until someone starts it, and otherwise comes back the way it was left.
+- Logs: `local-sim/logs/{server,trainer}.log` (previous run: `*.1.log`).
 - Checkpoints, exports and candidate records live in `local-sim/runs/`.
 
 First-time setup: `bash local-sim/scripts/setup-gpu-box.sh`. It installs everything inside `local-sim/`;
@@ -37,6 +47,27 @@ First-time setup: `bash local-sim/scripts/setup-gpu-box.sh`. It installs everyth
 After changing Rust code under `om-core/` or `om-py/`:
 - `bash local-sim/scripts/build-om.sh` rebuilds the Python extension;
 - `start.sh` rebuilds the server.
+
+## Checking on a run
+
+`local-sim/tools/trainctl.py` is the quick way in, for people and agents (`./start.sh --status` calls it):
+
+```bash
+python3 local-sim/tools/trainctl.py status                     # progress, speed, where the time goes
+python3 local-sim/tools/trainctl.py metrics heldout_accuracy,selfplay_solved
+python3 local-sim/tools/trainctl.py set selfplay.lookaheads=32
+```
+
+Behind it: `GET /api/train/summary` (compact), `GET /api/train/metrics?keys=a,b&points=40`. The summary's
+`diag` tells whether things work as intended:
+
+- `diag.batch.learner.n` must equal the batch size;
+- `data` must keep its `leaderboard` and `solver` counts;
+- `diag.phase_share` is the share of wall time per phase;
+- `diag.episodes` shows how self-play ends, by puzzle kind and difficulty, including why attempts fail
+  and whether the value head separates solved from failed attempts.
+
+Per-source curves: `acc_<source>`, `value_err_<source>`.
 
 ## Tests
 
@@ -65,7 +96,18 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
   restarts; CUDA OOM halves the micro-batch. If it happens again, the log says why.
 - **Accuracy in self-play is not imitation accuracy.** The charts now separate `accuracy` (matches the
   demonstrated move) from `search_agreement` (matches the self-play search's choice).
-- **Replay buffer.** Self-play evicts its own oldest episodes once it holds 70 %, so demonstrations stay.
+- **Replay buffer.** Leaderboard and solver demonstrations are never evicted. It used to be plain FIFO, so
+  200 000 hindsight puzzles pushed every leaderboard demonstration out while the data was still loading.
+  The earlier "held-out plateau at 52 %, the model memorises" was this: it never saw a real demonstration.
+- **Batch mix.** A source's share is scaled by what it holds (`FULL_SOURCE`). A 30 % share of 360 solver
+  decisions silently gave batches of 18–144 samples instead of 2048, because rejection sampling gave up.
+- **Don't run the race during training.** It takes every core; self-play lost about a third of its speed.
+- **Padding.** States average 30–70 tokens but batches contain a 160. Batches are split by length
+  (`LENGTH_BUCKETS`), which with the other fixes took self-play from ~6 k to ~30 k evaluations/s.
+- **Evaluation across restarts.** `solver:` layout tasks are only created by the solver runs, so a cached
+  baseline dropped them. The solve rate fell from 19 % to 4 % at exactly such a restart, which looked like
+  self-play damage; with the layouts back it stays at 17–19 % during self-play. The solver runs now happen
+  on every start.
 
 ## Open problems and next steps (in priority order)
 
@@ -77,12 +119,8 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
      - lower `leaderboard_share`;
      - a higher `max_len`, so more leaderboard records keep an END label;
      - start self-play only once held-out accuracy is higher.
-2. **Held-out accuracy plateau (~50–55 %)** while training accuracy reaches 85–90 %: the model memorises
-   the training puzzles. Try:
-   - the reflection augmentation (not implemented; it swaps a↔d and q↔e);
-   - more hindsight data (`hindsight_init` / chunk);
-   - dropout or weight decay;
-   - the medium model once the data is larger.
+2. **Held-out accuracy**: solved once demonstrations stayed in the buffer (above 80 %). Reflection
+   augmentation (a↔d, q↔e) is still not implemented.
 3. **Layouts are not learned.** Self-play only writes programs for layouts from samplers, records and the
    classical solvers. A layout head (pointer over placements) is designed (RL_DESIGN §2) but not built.
 4. **Neural runner in the Race tab.** Load the ONNX export in `om-server` (`ort` crate), add `neural@1`

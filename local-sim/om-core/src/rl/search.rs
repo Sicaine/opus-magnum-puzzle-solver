@@ -293,7 +293,9 @@ impl SelfPlay {
     /// Their observations are written by `fill_pending`.
     pub fn advance(&mut self) -> usize {
         let cfg = self.cfg.clone();
-        let thr: Vec<f32> = self.tasks.iter().map(|t| self.threshold(&t.key)).collect();
+        // only the tasks in play: there can be tens of thousands of tasks and this runs every batch
+        let mut thr = vec![f32::INFINITY; self.tasks.len()];
+        for s in &self.slots { thr[s.task] = self.threshold(&self.tasks[s.task].key); }
         let threads = self.threads.min(self.slots.len().max(1));
         let chunk = self.slots.len().div_ceil(threads.max(1)).max(1);
         // advance searches in parallel; finished decisions are applied here too
