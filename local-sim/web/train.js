@@ -288,7 +288,7 @@ function evalStats(c) {
   const isLb = (p) => String(p.pid || '').startsWith('lb:'), n = (f) => rows.filter(f).length;
   return { id: c.id, step: c.step, t: c.t, stage: c.stage, solved: n((p) => p.neural != null), total: rows.length, gen: n((p) => p.neural != null && !isLb(p)), genT: n((p) => !isLb(p)),
     lb: n((p) => p.neural != null && isLb(p)), lbT: n(isLb), classical: n((p) => p.classical != null), beat: n((p) => p.neural != null && p.classical != null && p.neural <= p.classical),
-    gap: e.median_gap_classical, record: e.median_gap_record, look: e.lookaheads, rate: e.solve_rate };
+    sampled: n((p) => p.layout === 'sampled'), gap: e.median_gap_classical, record: e.median_gap_record, look: e.lookaheads, rate: e.solve_rate };
 }
 const median = (v) => { const a = v.slice().sort((x, y) => x - y), m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
 // Theil-Sen line through the recent evaluations: one lucky evaluation cannot swing it. `noise` is the
@@ -332,7 +332,7 @@ function renderProgress(run) {
     <div><small>Equal or better Sum</small><b>${cur.beat}</b><span class="note">of ${cur.solved} solved, vs classical</span></div>
     <div><small>Projected</small><b>${proj}</b><span class="note">${projNote}</span></div>
   </div><div class="t-verdict ${cls}">${verdict}</div>`);
-  const info = (e) => [`${e.id} · ${e.stage}`, `generated ${e.gen}/${e.genT} · leaderboard ${e.lb}/${e.lbT}`, `median Sum vs classical ${signedPct(e.gap)}`, ...(e.look ? [`${e.look} look-aheads`] : [])];
+  const info = (e) => [`${e.id} · ${e.stage}`, `generated ${e.gen}/${e.genT} · leaderboard ${e.lb}/${e.lbT}`, `${e.sampled} solved on sampled layouts`, `median Sum vs classical ${signedPct(e.gap)}`, ...(e.look ? [`${e.look} look-aheads`] : [])];
   const accent = css('--accent'), brass = css('--brass'), series = [
     { color: accent, name: 'Solved', dots: true, area: true, showDelta: true, pts: ev.map((e) => [e.step, e.solved, { t: e.t, info: info(e) }]) },
     { color: brass, name: 'Equal or better Sum', dots: true, width: 1.5, pts: ev.map((e) => [e.step, e.beat, { t: e.t }]) }];

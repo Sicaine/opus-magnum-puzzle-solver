@@ -259,7 +259,8 @@ class Trainer:
                 names += lib.make_layouts(pid, per, 50_000 + i)
         self.sp_tasks = sorted(set(names))
         self.task_pid = {n: json.loads(lib.task_json(n))["puzzle"] for n in self.sp_tasks}
-        self.log(f"self-play tasks: {len(self.sp_tasks)} layouts in {now() - t:.0f}s")
+        without = sorted(set(self.train_gen) - {self.task_pid[n] for n in self.sp_tasks})
+        self.log(f"self-play tasks: {len(self.sp_tasks)} layouts in {now() - t:.0f}s; {len(without)} generated puzzles have no reachable layout")
         self.eval_tasks = None
         self.classical = {}
 
@@ -656,7 +657,7 @@ class Trainer:
             self.recent = self.recent[-500:]
             if where == "selfplay":
                 vals = [v for v in f["values"] if v != 0.0]  # forced moves have no network value
-                self.episodes.append((pid.startswith("lb:"), self.puzzles.get(pid, {}).get("difficulty"), o["ok"], o.get("err"), o["period"], f["decisions"], f["reward"], o.get("progress", 0.0), sum(vals) / len(vals) if vals else None, o.get("last_closed", 0)))
+                self.episodes.append((pid.startswith("lb:"), self.puzzles.get(pid, {}).get("difficulty"), o["ok"], o.get("err"), o["period"], f["decisions"], f["reward"], o.get("progress", 0.0), sum(vals) / len(vals) if vals else None, o.get("last_closed", 0), self.family(pid)))
             if o["ok"] and (pid not in self.best_sums or o["sum"] < self.best_sums[pid]):
                 self.best_sums[pid] = o["sum"]
                 rec = self.puzzles.get(pid, {}).get("record_sum")
@@ -670,6 +671,10 @@ class Trainer:
                     self.log(f"NEW RECORD? {pid}: Sum {o['sum']} < {rec} (saved for omsim verification)")
             if o["ok"] and f.get("solution") and (pid.startswith("lb:") or pid.startswith(f"g{EVAL_GEN_SEED}-")):
                 self.set_sample(f, where)
+
+    def family(self, pid):
+        """Puzzle family from a generated puzzle's name, e.g. "Split pair"."""
+        return self.puzzles.get(pid, {}).get("name", "").split("· ")[-1]
 
     def set_sample(self, f, note):
         n = max(1, f["n_arms"])
@@ -824,6 +829,13 @@ class Trainer:
             self._solver_tasks_n = len(self._solver_tasks)
         return self._solver_tasks
 
+    def layout_kind(self, pid, f):
+        """Whether a solution uses the classical solver's layout or a sampled one."""
+        if not f or f"solver:{pid}" not in self.solver_tasks():
+            return "sampled" if f else None
+        parts = lambda s: ([{k: v for k, v in a.items() if k not in ("tape", "start")} for a in s["arms"]], s["glyphs"])
+        return "classical" if parts(f["solution"]) == parts(json.loads(self.lib.task_json(f"solver:{pid}"))["layout"]) else "sampled"
+
     def run_eval(self, cid):
         if self.eval_tasks is None:
             self.build_eval()
@@ -848,7 +860,7 @@ class Trainer:
             neural = best[pid]["outcome"]["sum"] if pid in best else None
             classical = self.classical.get(pid)
             record = self.puzzles[pid].get("record_sum")
-            rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": neural, "classical": classical, "record": record})
+            rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": neural, "classical": classical, "record": record, "layout": self.layout_kind(pid, best.get(pid))})
             if neural and classical:
                 gaps_c.append((neural - classical) / classical)
             if neural and record:
@@ -930,6 +942,7 @@ class Trainer:
                 self.load_checkpoint(self.run, existing[-1].stem)
             elif par and par.get("checkpoint"):
                 self.load_checkpoint(par["run"], par["checkpoint"])
+                self.auto_sims, self.la_best = None, None  # a branch judges its own progress from the setting
             self.stage = ans.get("stage", self.stage)
             self.stage_step0 = self.step
             self.sp_dirty = True
@@ -1002,12 +1015,17 @@ class Trainer:
         for r in eps:
             if not r[0] and r[1] is not None:
                 by_diff.setdefault(int(r[1]), []).append(r)
+        by_family = {}
+        for r in eps:
+            if not r[0]:
+                by_family.setdefault(r[10], []).append(r)
         with open("/proc/self/statm") as f:
             rss = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
         return {"phase_share": self.phase_share, "batch": self.batch_shape, "learner_state": self.learner_state, "crashes": self.crashes,
                 "seconds_since_step": round(t - self.last_step_t, 1), "micro_batch": self.micro, "replay": st, "last_batch_by_source": self.src_acc, "relabelled_failures": self.relabelled, "rss_gb": round(rss / 2**30, 2),
                 "episodes": {"window": len(eps), "generated": group([r for r in eps if not r[0]]), "leaderboard": group([r for r in eps if r[0]]),
-                             "generated_by_difficulty": {k: {"n": len(v), "solved": round(sum(1 for r in v if r[2]) / len(v), 3)} for k, v in sorted(by_diff.items())}}}
+                             "generated_by_difficulty": {k: {"n": len(v), "solved": round(sum(1 for r in v if r[2]) / len(v), 3)} for k, v in sorted(by_diff.items())},
+                             "generated_by_family": {k: {"n": len(v), "solved": round(sum(1 for r in v if r[2]) / len(v), 3)} for k, v in sorted(by_family.items())}}}
 
     def report(self):
         st = json.loads(self.replay.stats())
@@ -1115,7 +1133,7 @@ def main(argv=None):
     p.add_argument("--max-len", type=int, default=96, help="longest demonstration (cycles)")
     p.add_argument("--selfplay-max-len", type=int, default=48, help="longest self-play program (cycles)")
     p.add_argument("--gen-seeds", type=int, default=0)
-    p.add_argument("--layouts-per-puzzle", type=int, default=2)
+    p.add_argument("--layouts-per-puzzle", type=int, default=8)
     p.add_argument("--hindsight-init", type=int, default=None)
     p.add_argument("--hindsight-chunk", type=int, default=0)
     p.add_argument("--eval-layouts", type=int, default=0)

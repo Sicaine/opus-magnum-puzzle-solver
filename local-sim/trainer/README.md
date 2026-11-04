@@ -145,6 +145,8 @@ held-out puzzles within 3 minutes.
   - 16 is a good default with Gumbel search; 8 is still a policy improvement.
   - Raise it (32–64) once self-play solves a fair share of its attempts and progress flattens.
   - The Test button usually wants more look-aheads than training, since there speed matters less.
+- **Layouts.** Sampled layouts must pass `reachable_parts`, and each puzzle gets up to 8 (`--layouts-per-puzzle`).
+  Expert and classical layouts are not filtered: the check rejects 16 % of real leaderboard machines.
 - **Teacher** (`common.teacher`, off by default, applies on restart or in a new branch). A rule-based reader
   of the puzzle: each observation gets a direction token on the hex the decided arm should head for: an input
   while it is empty, then the unbonder, a transmutation glyph, a bonding glyph or the output, depending on what it holds

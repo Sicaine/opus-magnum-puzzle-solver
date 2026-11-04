@@ -27,6 +27,20 @@ pub fn reach_list(arm: &ArmPart) -> Vec<(i32, i32)> {
     }}}
     out
 }
+/// Which parts of a layout some gripper can reach, as [inputs, outputs, bonder, unbonder, projection].
+/// Every input and output needs one reachable cell, and a two-cell glyph needs both, on at least one
+/// glyph of its type (parts the layout does not have count as reachable). It ignores collisions and
+/// molecules carried onto a cell, see `tests/rl.rs` for how it does on real machines.
+pub fn reachable_parts(p: &Puzzle, sol: &Solution) -> [bool; 5] {
+    let reach: FxHashSet<u32> = sol.arms.iter().flat_map(reach_list).map(|(u, v)| hex_key(u, v)).collect();
+    let on = |&(u, v): &(i32, i32)| reach.contains(&hex_key(u, v));
+    let io = |parts: &[IoPart], mols: &[Molecule]| parts.iter().all(|x| {
+        let cells: Vec<(i32, i32)> = mols[x.idx].atoms.iter().map(|a| (a.u, a.v)).collect();
+        cells_at(&cells, x.u, x.v, x.rot).iter().any(on)
+    });
+    let glyph = |k: GlyphType| { let mut g = sol.glyphs.iter().filter(|g| g.kind == k).peekable(); g.peek().is_none() || g.any(|g| cells_at(g.kind.cells(), g.u, g.v, g.rot).iter().all(on)) };
+    [io(&sol.inputs, &p.reagents), io(&sol.outputs, &p.products), glyph(GlyphType::Bonder), glyph(GlyphType::Unbonder), glyph(GlyphType::Proj)]
+}
 pub fn straight_track(rng: &mut Rng, arm: &ArmPart, n: usize) -> Track {
     let d = DIRS[rng.int(6)];
     Track { hexes: (0..n as i32).map(|i| (arm.u + d.0 * i, arm.v + d.1 * i)).collect() }

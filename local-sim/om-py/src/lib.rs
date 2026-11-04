@@ -87,7 +87,9 @@ impl Library {
         Ok(())
     }
     /// Sample `n` layouts for a puzzle (single-arm hubs from the planner's sampler and multi-arm
-    /// layouts from the evolution generator); returns the new task names.
+    /// layouts from the evolution generator); returns the new task names. Layouts whose parts no
+    /// gripper can reach are skipped, so a puzzle may get fewer than `n` or none: the trained network
+    /// solved 0 of 2 256 such attempts on puzzles where it solves 8-79 % of the reachable ones.
     fn make_layouts(&self, py: Python<'_>, puzzle_id: &str, n: usize, seed: u32) -> PyResult<Vec<String>> {
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
         let made: Vec<Arc<Task>> = py.allow_threads(|| {
@@ -95,7 +97,7 @@ impl Library {
             let mut rng = om_core::geom::Rng::new(seed.max(1));
             let mut out = vec![];
             let mut tries = 0;
-            while out.len() < n && tries < n * 20 {
+            while out.len() < n && tries < n * 60 {
                 tries += 1;
                 let sol = if rng.chance(0.6) {
                     om_core::solvers::layout::sample_hub_layout(&p, &an, &mut rng, None, None, None, true)
@@ -103,7 +105,8 @@ impl Library {
                     let mut evo = om_core::solvers::evo::Evo::new(&p, rng.int(1 << 30) as u32 + 1, om_core::solvers::evo::EvoOpts::v2());
                     evo.random_solution()
                 };
-                if let Some(sol) = sol { if let Ok(t) = Task::new(&p.id, p.clone(), sol) { out.push(t); } }
+                let Some(sol) = sol.filter(|s| om_core::solvers::layout::reachable_parts(&p, s).iter().all(|&r| r)) else { continue };
+                if let Ok(t) = Task::new(&p.id, p.clone(), sol) { out.push(t); }
             }
             out
         });
@@ -115,6 +118,12 @@ impl Library {
             names.push(name);
         }
         Ok(names)
+    }
+    /// Reachability of a task's layout: [inputs, outputs, bonder, unbonder, projection].
+    fn task_reach(&self, name: &str) -> PyResult<Vec<bool>> {
+        let g = self.inner.read().unwrap();
+        let t = g.tasks.get(name).ok_or_else(|| PyKeyError::new_err(name.to_string()))?;
+        Ok(om_core::solvers::layout::reachable_parts(&t.puzzle, &t.layout).to_vec())
     }
     /// Task names, optionally only those starting with `prefix`.
     #[pyo3(signature = (prefix=None))]

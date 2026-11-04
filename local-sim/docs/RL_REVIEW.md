@@ -16,7 +16,10 @@ both cells of a two-cell glyph, and most sampled layouts cannot reach both cells
   placement anchors only one glyph cell (`layout.rs:172-181`; `layout.rs:111` asks for two cells only for bonders).
   For Project and Split pair, 0 of 269 such layouts passed [M]. 64 % of Split pair and 65 % of Project training
   puzzles have no reachable layout at all, because each puzzle gets two fixed layouts (`train.py:1118`) [M].
-- **Cost.** About 48 % of generated attempts run on provably unsolvable layouts [M]. That probably also stalls the
+- **Cost.** About 48 % of generated attempts run on layouts failing this check [M]. "Provably unsolvable" was too
+  strong: the rule rejects 16 % of real leaderboard machines (1 518 of 9 397), which get there with carried molecules
+  on harder puzzles. On the simple generated families it holds up: at ckpt-0036 the network solved 0 of 2 256 attempts
+  on failing layouts, against 8-79 % on passing layouts of the same puzzles [M]. Change 1 below is applied. That probably also stalls the
   curriculum, and the look-ahead rise from 16 to 24 may have been a false "stall" [G: inferred, not tested].
 - **The model can do the chemistry [M].** In all 8 evaluations, g7-5 (Split pair) and g7-8 (Bond 2) were solved 8/8,
   and g7-3 (Project) and g7-4 (Split pair) 5/8, although none of their sampled evaluation layouts is reachable. Those

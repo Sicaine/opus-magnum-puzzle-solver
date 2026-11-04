@@ -46,6 +46,8 @@ def status(s):
                     print(f"            {n:5d} × {why}")
         if e.get("generated_by_difficulty"):
             print("difficulty  " + "  ".join(f"{k}:{v['solved']:.0%}({v['n']})" for k, v in e["generated_by_difficulty"].items()))
+        if e.get("generated_by_family"):
+            print("family      " + "  ".join(f"{k}:{v['solved']:.0%}({v['n']})" for k, v in e["generated_by_family"].items()))
     print(f"{'metric':26s}{'now':>12s}{'5 min ago':>12s}{'1 h ago':>12s}")
     for k, v in sorted(s["metrics"].items()):
         print(f"{k:26s}{num(v['last']):>12s}{num(v['5m_ago']):>12s}{num(v['1h_ago']):>12s}")

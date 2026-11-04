@@ -177,3 +177,12 @@ fn teacher_points_at_real_parts() {
     TEACHER.store(false, Ordering::Relaxed);
     assert_eq!(with, without + 1);
 }
+
+#[test]
+fn reach_sees_parts_out_of_range() {
+    use om_core::solvers::layout::reachable_parts;
+    let (p, mut sol, _) = valid_cases().into_iter().find(|c| !c.1.inputs.is_empty()).expect("a solution");
+    assert!(reachable_parts(&p, &sol)[0], "a working machine reaches its inputs");
+    for x in &mut sol.inputs { x.u += 100; }
+    assert!(!reachable_parts(&p, &sol)[0]);
+}
