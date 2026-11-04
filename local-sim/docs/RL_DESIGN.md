@@ -1,220 +1,322 @@
 # A learned solver for Opus Magnum on two RTX 4090s
 
-Design for training a model that **suggests** machines: next instructions, part placements, whole
-solutions and Sum-lowering edits. It builds on what exists: the Rust simulator (`om-core`, ~1 M simulated
-cycles/s per core, verified identical to the browser engine) and four working solver families.
+This is the design for training a model that **suggests** machines: next instructions, whole programs
+and, later, part placements and Sum-lowering edits. It builds on four things:
+
+- the Rust simulator (`om-core`), which reproduces omsim on 99 % of the community leaderboard records (§8);
+- the classical solvers;
+- the Training tab;
+- the RL stack in `om-core/src/rl`, `om-py` and `trainer/`, which is built and tested on CPU (§9).
+
+The plan is **AlphaZero with a warm start**, in two stages:
+
+1. **Imitation.** Learn from leaderboard records, classical-solver solutions and hindsight-relabelled
+   random machines.
+2. **Self-play.** Gumbel AlphaZero search with the network as prior and value. The network trains on the
+   search's improved policies and the episodes' ranked rewards.
+
+An intermediate "plug the network into the classical solvers" stage was considered and dropped as a
+stage. It remains a possible *product* of a trained checkpoint (§2).
 
 ---
 
-## 1. What kind of problem this is (and is not)
+## 1. What kind of problem this is
 
 | Property | Consequence for the design |
 |---|---|
-| Deterministic, fully observed, single agent | No need for a learned dynamics model (MuZero); use the real simulator inside search, as AlphaZero does. |
-| The output is a **program + layout**, checked by a simulator | Program synthesis with a verifier. Closest published successes: **AlphaDev** (Mankowitz et al., *Nature* 2023: AlphaZero over assembly programs, reward = correctness + latency) and **DeepCubeA** (Agostinelli et al., *Nat. Mach. Intell.* 2019: learned cost-to-go inside batched weighted A\*). |
-| Validity is a cliff (one collision = worthless) | Never let the network propose illegal moves: the environment computes **action masks** by trying each move in the simulator (cheap: a step is 1–5 µs). |
-| Reward is sparse and long-horizon (30–80 decisions) | Keep the **cyclic formulation** the planner already uses: an episode ends when the board is back at its start state with every product made once. That cuts the horizon by ~6× versus simulating 6 outputs. Add a value function and shaped auxiliary targets. |
-| Objective is a scalar we can compute exactly (Sum), but scales differ wildly between puzzles | Use **relative rewards** (ranked reward, §5.3), never raw Sum. |
-| Strong hand-written solvers already exist | Start with **imitation + learned guidance for those solvers** (fast wins), then expert iteration; do not start RL from scratch. |
-| The simulator approximates the game (area in particular) | RL will exploit any gap. Every improvement that leaves the lab must be re-verified with **omsim's `libverify`** (C library, callable from Rust via FFI). |
+| Deterministic, fully observed, single agent | No learned dynamics model (MuZero) is needed. Search uses the real simulator, as AlphaZero does. |
+| The output is a **program + layout**, checked by a simulator | Program synthesis with a verifier. The closest published successes are **AlphaDev** (AlphaZero over assembly programs) and **DeepCubeA** (learned cost-to-go inside batched A\*). |
+| Validity is a cliff (one collision = worthless) | The network never proposes illegal moves. The environment computes **action masks** by simulating each candidate (§4.2). |
+| Reward is sparse and long-horizon | Programs are written cycle by cycle for one loop of the machine. The episode ends when the agent closes the loop. The full 6-output run is evaluated once, at the end. |
+| Sum scales differ wildly between puzzles | **Ranked reward** (§5.2) is used, never raw Sum. |
+| Strong hand-written solvers and 10 000 top-human solutions exist | Self-play starts from imitation, not from scratch. |
 
-**GPU vs CPU.** The simulator is branchy, sequential and collision-checked: a poor fit for a GPU. The GPU
-work is the neural network — evaluating thousands of board states per batch. So: simulator and search on
-CPU threads (Rust), network inference and training on the two 4090s.
-
----
-
-## 2. What the model suggests (the four products)
-
-1. **Next-move prior** — for a given board state and arm, a distribution over instructions
-   (rotate ±, pivot ±, grab, drop, extend/retract, track ±). Used by search; shown in the UI as
-   "suggested next instruction".
-2. **Layout prior** — for an empty or partial layout, a distribution over placements of the next part
-   (pointer over candidate cells × rotations). UI: a heatmap of good spots for each glyph/input/output.
-3. **Value / cost-to-go** — from a state: expected cycles until the loop closes, probability of closing
-   it, and the expected final Sum relative to the best known. Replaces the hand-written A\* heuristic and
-   prunes NRPA/evolution candidates without simulating them to the end.
-4. **Edit proposer** — given a *valid* solution, propose small edits (delete/swap instruction, move a
-   part, change arm type…) ranked by predicted Sum gain. A learned version of the Hybrid's
-   neighbourhood descent.
-
-All four are heads of **one network** (shared encoder), so every training signal helps the others.
+**GPU vs CPU.** The simulator is branchy, sequential and collision-checked, a poor fit for a GPU. The GPU
+work is the network, which evaluates thousands of board states per batch. So the simulator and search run
+on CPU threads (Rust), and inference and training run on the two 4090s.
 
 ---
 
-## 3. Data — where the training examples come from
+## 2. What the model suggests
 
-### 3.1 Expert demonstrations (immediately available)
-* **Community leaderboard solutions.** The zachtronics-leaderboards/om-leaderboard repository stores every
-  Pareto-frontier record as a `.solution` file next to its score (tens of thousands of solutions over
-  ~224 Sum-ranked puzzles plus every other category). Write a `.solution` → `Solution` importer (format is
-  in omsim's `parse.c`/`decode.c`, including reset/repeat expansion), keep the ones our simulator
-  reproduces exactly (same cycles/cost, area within tolerance), and convert each into a decision
-  trajectory (layout decisions + per-cycle instructions). These are top-human quality.
-* **Our own solvers.** The Rust pool already produces thousands of valid solutions per hour across
-  generated puzzles; log every solution plus the search traces (A\* paths, NRPA best sequences,
-  descent before/after pairs for the edit head).
-
-### 3.2 Hindsight relabelling — unlimited verified data
-Any machine that runs without collision and emits *some* molecule is a correct solution to the puzzle
-"make that molecule". So: sample random layouts + tapes (the Evolution v2 generator does this), simulate,
-collect every molecule that leaves a glyph/arm cycle in a steady loop, prune the machine to its minimal
-form (descent), and emit `(puzzle = reagents → that molecule, solution)` pairs. This is Hindsight
-Experience Replay (Andrychowicz et al., 2017) applied to synthesis, and the same trick AlphaGeometry
-(Trinh et al., *Nature* 2024) used to make 100 M synthetic theorems. It removes the sparse-reward problem
-for pretraining: every sample is a success.
-
-### 3.3 Procedural curriculum
-Extend `gen.rs` so the generated mix matches the **leaderboard's statistics** (molecule sizes, glyph mix,
-number of inputs/outputs) with a difficulty knob. Train easy→hard; keep held-out seeds and ~20 % of
-leaderboard puzzles out of all training for evaluation.
+1. **Next-instruction prior.** For a board state and the arm being decided: a distribution over the 11
+   instructions plus END. It is used by the search and shown in the tab's "live look inside" panel.
+2. **Value.** From a state: the expected ranked reward of finishing the program from here. Search uses it
+   to prune hopeless branches.
+3. Later products of the same network (not trained yet):
+   - a **layout head**: pointer over candidate placements;
+   - an **edit head**: rank small edits of a valid solution;
+   - **neural versions of the classical solvers**: Planner with the value head as A\* heuristic, NRPA with
+     the policy as playout prior. These become new runner versions behind the Race tab's Compare button.
 
 ---
 
-## 4. Representation and network
+## 3. Data
 
-### 4.1 Tokens
-Everything is a set of tokens on the hex grid; positions are **relative** (to the arm under decision, or
-to the product's first atom), so the model is translation-invariant by construction.
+### 3.1 Leaderboard demonstrations (`leaderboard_demos`)
+`opus-lab verify` replays every record of the zachtronics-leaderboards/om-leaderboard repository. Of the
+9 020 records on puzzles we simulate, 8 934 reproduce cycles, cost and area exactly.
 
-| Token | Features |
-|---|---|
-| board atom | element (17), normal-bond mask (6 bits), triplex mask (18 bits), grabbed flag, on-which-glyph |
-| part cell | part type (input k / output k / each glyph / track / arm base), cell index within the part |
-| arm | type, rotation, length, grabbing, track index, gripper offsets |
-| target atom | the product molecule (what must be built), and the *start state* (what the loop must return to) |
-| global | cycle within loop, products made (mask), objective weights (see §5.4) |
+Each reproduced record becomes a decision sequence for its own layout:
 
-Typical state: 30–80 tokens. Hex geometry enters as an **attention bias indexed by the relative hex
-offset** (du, dv) clipped to radius 6 — a 13×13 learned table per head — so the model sees "adjacent",
-"two apart on the same axis", etc. directly.
+- **Decisions.** Each cycle, the instruction each arm executes becomes the target. Instructions that do
+  nothing are relabelled as no-ops.
+- **END label.** Added only when no arm's tape wraps past the period, because only then does replaying
+  the sequence give exactly the same program. Many records start arms on different cycles; those keep their
+  per-cycle targets without the END label.
+- **Value target.** The record's rank by Sum among that puzzle's records: best +1, worst −0.5.
 
-### 4.2 Symmetry
-Augment with the 6 rotations and the reflection. A reflection swaps clockwise/counter-clockwise
-instructions (rotate ↺/↻, pivot ↺/↻) — relabel actions accordingly, and it is an exact symmetry. That is
-12× the data for free and a strong regulariser.
+With programs up to 64 cycles long, this gives 7 665 demonstrations and 1.47 M decisions. Raising the
+maximum length adds more.
 
-### 4.3 Network
-* Encoder: transformer, d = 256, 8 layers, 8 heads, ~7 M parameters (scale to d = 512 / 12 layers,
-  ~40 M, once data allows).
-* Heads: instruction logits per arm (≤ 10, masked); placement pointer (dot product between a part
-  embedding and cell tokens, masked to legal cells); value (expected relative Sum, success probability,
-  cycles-to-close); edit scores (pointer over (tape position | part) × edit type).
-* The puzzle prefix (reagents, products, start state) is encoded once per episode and cached; per-step
-  inference only re-encodes the board tokens (KV cache for the prefix).
+### 3.2 Hindsight relabelling (`hindsight`)
+Any machine that runs without collision and leaves some molecule lying free is a correct solution to the
+puzzle "make that molecule". The hindsight generator works like this:
+
+1. Sample a random machine with the Evolution v2 generator.
+2. Simulate four periods.
+3. Prefer molecules that reappear at the same place one period later.
+4. Put an output there and evaluate.
+5. Prune the machine greedily, keeping it only while it stays valid and its Sum does not get worse.
+
+About 1 in 8 random machines yields a valid puzzle. That is roughly 200 new solved puzzles per second per
+core: unlimited data with no sparse-reward problem (Hindsight Experience Replay; AlphaGeometry's
+synthetic theorems).
+
+### 3.3 Classical solvers
+Best solutions from `opus-lab serve` (`opus-lab-results.json`) and solver runs started by the trainer
+(`add_solver_runs`).
+
+### 3.4 Held out
+These puzzles never appear in training and are used only for evaluation:
+
+- every 5th leaderboard puzzle (stable split by id);
+- the generated set with seed 7, the one shown in the Race tab.
+
+---
+
+## 4. Environment and representation
+
+### 4.1 Episode
+The layout is fixed per task:
+
+- **Leaderboard tasks**: expert layouts.
+- **Classical tasks**: the solver's layout.
+- **Sampled tasks**: the Planner's hub sampler or the evolution generator.
+
+The agent writes the program one cycle at a time. Within a cycle, each arm in turn picks one of
+`O a d q e w s g t f r`. The first decision of a cycle may instead be **END**. The simulator runs the cycle
+once every arm has chosen.
+
+END turns the written grid into tapes exactly the way the game repeats a program:
+
+- the period is the number of cycles written;
+- each arm starts at its first instruction;
+- trailing no-ops still count toward the period.
+
+The whole solution is then evaluated by the normal simulator, so every finished episode has a real Sum.
+Demonstrations are tested to replay to exactly the same score: 311 of 311 in `tests/rl.rs`.
+
+### 4.2 Masks
+An action is legal if it:
+
+- does something: no grab when already grabbing or with nothing under any gripper, no pivot when holding
+  nothing, no extend past length 3, no track move off the end; and
+- simulates without error, given the choices of the arms already decided and no-ops for the arms still
+  to decide.
+
+By induction, no-op is always legal. Masking costs about 11 simulated cycles per decision.
+
+### 4.3 Tokens (`feat.rs`)
+A state is a set of up to 160 tokens on the hex grid:
+
+- a global token;
+- arms, grippers and track hexes;
+- glyph cells;
+- input and output cells, where the required product sits;
+- board atoms, nearest to the decided arm first.
+
+Each token has 16 small categorical features, embedded and summed. They are:
+
+- kind, element, bond mask and triplex directions;
+- glyph type and cell;
+- arm type and pose, flags (grabbing, decided arm, held, gripper full);
+- reagent or product index;
+- the arm's last three instructions and the instruction already chosen this cycle;
+- cycle or start time;
+- arm offset from its start pose (what the loop must return to), and arm id.
+
+Augmentation applies all six board rotations. Instructions are rotation-invariant, so the targets do not
+change. Reflection, which swaps ↺/↻, is not implemented yet.
+
+### 4.4 Network (`trainer/oml/model.py`)
+- **Encoder.** Pre-LN transformer:
+  - tiny: d 64 / 2 layers, 0.16 M parameters, for CPU tests;
+  - small: d 256 / 8 layers, 6.7 M parameters;
+  - medium: d 512 / 12 layers, about 40 M parameters.
+- **Positions.** 2-D rotary embeddings on the axial coordinates (half of each head's dimensions rotate
+  with u, half with v). Attention depends only on the relative hex offset, so the model is
+  translation-invariant. This replaces the learned 13×13 relative bias table of the first draft: same
+  inductive bias, and it works with fused attention kernels without a T×T bias tensor per layer.
+- **Heads.**
+  - Policy: the decided arm's token concatenated with the global token, passed through an MLP to 12
+    logits, masked.
+  - Value: the global token, passed through an MLP and tanh.
 
 ---
 
 ## 5. Training
 
-### 5.1 Stage A — imitation (days 1–3 of GPU time)
-Behaviour cloning on §3.1 + §3.2: cross-entropy on decisions, regression on value targets (true remaining
-cycles; final Sum relative to the puzzle's best). bf16, AdamW, lr 3e-4 cosine, batch 2048 states, 12×
-symmetry augmentation. This alone gives usable priors and a usable cost-to-go.
+### 5.1 Stage 1: imitation
+- **Loss.** Soft-target cross-entropy on decisions (one-hot for demonstrations) plus 0.5 × value MSE.
+- **Optimiser.** AdamW, lr 3e-4 with a 500-step warm-up, bf16 on GPU.
+- **Batch mix.** Sources are mixed by the tab's settings (leaderboard / solver / hindsight shares). The
+  sampler accepts each source with probability ∝ share / count.
+- **Finish criterion.** Held-out instruction accuracy ≥ `target_accuracy` (default 60 %) or `max_steps`.
+  The server then advances to self-play if `auto_advance` is on.
 
-### 5.2 Stage B — plug the network into the existing solvers (no RL yet)
-* **Planner v4 (DeepCubeA-style):** replace the hand-written heuristic in weighted A\* with the value
-  head's cycles-to-close, and expand nodes in **batches** (pop 512 nodes, evaluate all children in one GPU
-  call). Order children by the policy head. This is the most direct attack on puzzles like generated #23,
-  where the hand heuristic gives no gradient.
-* **NRPA with a neural prior:** initialise the playout policy from the network instead of uniform.
-* **Evolution / Hybrid:** use the edit head as a learned mutation operator (sample edits ∝ predicted
-  gain); use the value head to skip simulating hopeless children.
-These become new runner versions (`planner@4`, `nrpa@2`, …) and are compared with the existing
-**Compare** button.
+### 5.2 Stage 2: self-play (Gumbel AlphaZero, `search.rs`)
+For every decision, the search runs as in Danihelka et al., ICLR 2022:
 
-### 5.3 Stage C — expert iteration (AlphaZero with Gumbel search)
-Self-play on the curriculum: for each decision run **Gumbel AlphaZero** search (Danihelka et al., ICLR
-2022) — it gives a policy improvement guarantee with only 16–32 simulations per move, which matters
-because every simulation costs a network call. Targets: the improved policy from search; the value from the
-episode's outcome.
+- **Root.** Gumbel-top-k sampling of candidate actions (k = 8), then sequential halving over `lookaheads`
+  simulations.
+- **Interior nodes.** The deterministic selection argmax π′(a) − N(a)/(1+ΣN), where
+  π′ = softmax(logits + σ(completed Q)).
+- **Forced moves.** A decision with at most one legal action needs no search and no network call.
 
-**Reward.** Single-player, scale-free: **ranked reward** (Laterre et al., 2018): an episode's reward is +1
-if its Sum beats the α-percentile (α ≈ 75 %) of recent episodes on the same puzzle, −1 otherwise; failed
-episodes get −1 plus a small shaped term (products made, best partial molecule match — the features the
-evolution fitness already computes). This turns "lower Sum" into a self-competition that keeps pushing.
+Training targets:
 
-**Layout and program in one episode.** Phase 1 places parts (pointer actions), phase 2 writes the loop one
-cycle at a time (per-arm instructions, autoregressive over arms when there are several). Actions that
-collide are masked by the environment.
+- **Policy:** π′ at the root.
+- **Value:** the episode's ranked reward.
 
-### 5.4 One model for every leaderboard category
-Feed the objective as input: weights (w_cost, w_cycles, w_area, w_instructions) sampled per episode;
-reward ranks the weighted score. The same network then suggests Sum-, cost- or cycle-optimised machines
-on request (preference-conditioned policy).
+**Ranked reward** (Laterre et al. 2018) compares the episode's objective with the `reward_percentile`
+of the last 64 valid attempts on the same puzzle:
+
+| Episode result | Reward |
+|---|---|
+| Beats it | +1 |
+| Ties it | 0 |
+| Valid but worse | −0.5 |
+| Fails | −1 + 0.3 × progress (outputs made, best partial match) |
+
+The objective is w_cost·cost + w_cycles·cycles + w_area·area. Weights of 1/1/1 give Sum; other weights
+target the other leaderboard categories.
+
+Training batches are 70 % self-play and 30 % demonstrations, in the imitation mix, so priors are not
+forgotten. The actor's inference copy of the weights is refreshed every 10 s.
+
+**Curriculum.** Generated puzzles are sampled within [difficulty_min, difficulty_max] and leaderboard
+puzzles with `leaderboard_share`. Both are live settings.
 
 ---
 
-## 6. System architecture on two RTX 4090s
+## 6. System on two RTX 4090s
 
 ```
-                         ┌──────────────── GPU 0 (inference) ────────────────┐
-  Rust actors            │  batched forward, ~7 M-param model, bf16          │
-  (om-core + MCTS,       │  dynamic batching: wait ≤ 2 ms or 1024 states     │
-   N CPU threads) ──────►│                                                   │
-     states, masks       └───────────────────────────────────────────────────┘
-        ▲     │  priors / values                     ▲ new weights every ~2 min
-        │     ▼                                      │
-   trajectories ─► replay buffer (CPU RAM, ~2 M states, sharded) ─► GPU 1 (learner)
-                                                                  PyTorch, bf16, AdamW
-   evaluation thread: held-out puzzles, omsim libverify on every new best
+            Rust: N searches (SelfPlay.advance, all cores)      ┌── GPU 0: inference ──┐
+  tasks ──► masks, simulation, tree bookkeeping ── leaves ────► │ one batched forward  │
+            ▲                               ◄── priors/values ─ └──────────────────────┘
+            │ finished episodes (actions + π′ + reward)               ▲ weights every 10 s
+            ▼                                                         │
+  Replay (Rust, compact: layout + 1 byte + 12 floats per decision) ──► GPU 1: learner
+            ▲ hindsight / solver / leaderboard demonstrations       (observations rebuilt by
+                                                                     replaying, in parallel)
 ```
 
-* **No NVLink on the 4090**, so no model parallelism; each GPU holds the whole model. One GPU serves
-  inference to the actors (SEED-RL style central inference, Espeholt et al. 2020), the other trains. For
-  pure search/serving, both serve inference; for stage A, both train (DDP over PCIe is fine: a 7 M-param
-  gradient is 14 MB).
-* **Environment bindings:** a new `om-py` crate (PyO3) exposing a *batched* environment — `reset(puzzles)`,
-  `step(actions)`, `masks()`, `observe()` → numpy arrays — in the style of EnvPool (Weng et al., 2022).
-  Search (MCTS/Gumbel) runs **in Rust** with leaf evaluations collected into batches and handed to Python
-  through one call per batch; Python never loops over states.
-* **Serving in the app:** export to ONNX; `om-server` loads it with the `ort` crate (CUDA execution
-  provider) as a new runner family `neural@1`, plus a **Suggest** mode in the UI (heatmap of placements,
-  top-3 next instructions, "apply best edit").
+- Episodes are stored compactly; observations are regenerated on demand by replaying the simulator. A
+  2 M-decision buffer is about 100 MB.
+- All of this runs in **one Python process** with four threads: learner, actor, data and eval. Every heavy
+  call releases the GIL: the Rust calls (`advance`, `feed`, `sample`) and the PyTorch kernels.
+- There is **no NVLink** on the 4090, so each GPU holds the whole model. GPU 0 serves the actors and the
+  evaluation; GPU 1 trains. Both are settings in the tab.
 
-### 6.1 Throughput budget (estimates to check in week 1)
+### 6.1 Throughput: why "~4 M episodes a day" and what bounds it
+The simulator is not the bottleneck. One cycle costs 1–5 µs, so the 30 cores of the box simulate
+millions of cycles per second. One episode, however, is about 50 decisions, and each decision runs a
+search with 16–32 simulations, **each needing a network evaluation** of a 60–160-token state.
+
 | Item | Estimate |
 |---|---|
-| Forward cost, 7 M params × 64 tokens | ≈ 2·P·T ≈ 0.9 GFLOP |
-| 4090 effective throughput on a small transformer | 50–80 TFLOP/s of the ≈ 165 bf16 dense on the spec sheet |
-| ⇒ network evaluations per GPU | ~60–90 k / s |
-| Gumbel search, 32 simulations × ~50 decisions | ~1 600 evaluations per episode ⇒ ~40–55 episodes / s on GPU 0 |
-| CPU work per evaluation (simulate step + featurise) | ~5–10 µs ⇒ 1–2 cores keep GPU 0 busy; the rest run classical solvers and verification |
-| Learner, batch 2048, ~3× forward cost | ~0.1 s / step ⇒ ~20 k states/s consumed vs ~80 k/s produced: replay ratio ≈ 0.25, fine |
-| Per day | ~4 M self-play episodes |
+| Forward pass, 7 M params × ~100 tokens | ≈ 1.4 GFLOP |
+| 4090 at a realistic 50–80 TFLOP/s on a small transformer | ~40–60 k evaluations/s |
+| Per episode: 50 decisions × 16 simulations, minus forced moves (often half) | ~400–800 evaluations |
+| ⇒ episodes on GPU 0 | ~50–150/s ⇒ **4–13 M per day** |
+| CPU per evaluation (mask ≈ 11 cycles + step + featurise) | ~20–40 µs ⇒ 4–8 cores keep GPU 0 busy |
+| Learner: batch 2048, ~3× forward cost | ~6 steps/s ⇒ ~12 k states/s consumed vs ~25–50 k/s produced |
 
-### 6.2 Software stack
-Rust (`om-core`, `om-py` via PyO3/maturin, `om-server` + `ort`), Python 3.11, PyTorch 2.x with
-`torch.compile`, bf16, Weights & Biases (or TensorBoard) for curves, omsim's `libverify` for ground truth.
+The levers, in order:
+
+1. Fewer look-aheads (Gumbel stays a policy improvement down to about 8).
+2. A smaller model, or `torch.compile` with bf16.
+3. Both GPUs for inference, with the learner sharing GPU 1.
+4. Caching the puzzle-prefix tokens.
+
+Measured on this repository's 4-core box with no GPU, the tiny model and a dummy network: about 20 k
+leaf evaluations/s on the Rust side.
 
 ---
 
-## 7. Milestones and how to know each worked
+## 7. Evaluation and milestones
 
-| # | Deliverable | Success criterion (held-out puzzles, equal wall time vs the current best runner) |
+**Evaluation** (eval thread, after every `eval_every` checkpoints):
+
+- greedy search (no Gumbel noise) on every held-out puzzle, over sampled layouts plus the classical
+  solver's layout;
+- the best Sum is compared with Hybrid@1 (cached baseline) and with the leaderboard record.
+
+The tab shows the solve rate, the median gap and a per-puzzle table for every evaluated checkpoint.
+
+| # | Deliverable | Criterion (held-out puzzles) | Status |
+|---|---|---|---|
+| M0 | `.solution` importer + verifier, environment, bindings, hindsight, trainer | ≥ 90 % of simulable records reproduce exactly | **done**: 99.0 % |
+| M1 | Imitation model | instruction top-1 ≥ 60 %, value MAE < 15 % of Sum | runs on CPU (tiny: 60 % in under 1 min on generated data); needs the GPU box for the leaderboard data |
+| M2 | Self-play | beats Hybrid@1 on median Sum at equal wall time | pending GPU time |
+| M3 | Layout head, so the network chooses parts too | solves puzzles without sampled layouts | design only |
+| M4 | `neural@1` runner in the Race tab (ONNX via `ort`) + Suggest mode | suggestions improve Sum in > 50 % of tries | export is done (promote → ONNX); runner pending |
+
+---
+
+## 8. Simulator fidelity (what RL will exploit)
+
+`opus-lab verify --repo <om-leaderboard>` currently gives:
+
+- 8 934 of 9 020 records exact (99.0 %);
+- 39 with area off by at most ±4;
+- 47 failing.
+
+41 of the failures are a single 2025 tournament puzzle (PASS_THROUGH_ALLOY) whose two-atom input
+collides on cycle 2 under our rules. Its records rely on behaviour we do not model.
+
+The rules now ported from omsim:
+
+- identical movements may share a molecule;
+- an arm executing no motion fails if it holds a moving atom;
+- collision checks sample at fractions 2^-k, chosen by the largest rotation radius, with the end point
+  excluded;
+- moving arm bases collide with each other and with atoms;
+- the swing area of long arms;
+- shared tracks;
+- trailing no-ops lengthen the period.
+
+Not simulated:
+
+- polymer and production puzzles;
+- the equilibrium glyph;
+- Van Berlo's wheel and the other baron parts;
+- halt instructions.
+
+The risk is that RL exploits a remaining gap. The mitigation is that every candidate record is written
+as a `.solution` file and only counts once omsim confirms it.
+
+## 9. Implementation map
+
+| Piece | Where | Tests |
 |---|---|---|
-| M0 | `.solution` importer + verifier; `om-py` batched env; dataset builder incl. hindsight relabelling | ≥ 90 % of simulable leaderboard solutions reproduce omsim's cycles/cost exactly |
-| M1 | Imitation model (stage A) | instruction top-1 accuracy ≥ 60 %, value MAE < 15 % of Sum |
-| M2 | Planner v4 (learned heuristic, batched A\*) | solves generated #23 class; ≥ 2× faster to first solution on the generated mix |
-| M3 | NRPA/Evolution with neural priors and learned edits | lower median Sum than Hybrid at 30 s per puzzle |
-| M4 | Expert iteration (stage C) | beats every classical runner on Sum at equal time; gap to leaderboard records shrinks week over week |
-| M5 | `neural@1` runner + Suggest UI | suggestions accepted by the user improve Sum in > 50 % of tries |
-
-## 8. Risks and mitigations
-* **Simulator ≠ game (area, rare collision cases).** Exact area as omsim computes it before trusting any
-  area-heavy result; omsim `libverify` on every new best; keep the differential tests and add omsim to them.
-* **Reward hacking.** RL will find simulator bugs. Treat every surprising improvement as a bug report
-  until omsim confirms it.
-* **Coverage of mechanics.** The 41 polymer puzzles and wheel parts are not simulated yet; the model can
-  only learn what the simulator models. Add them before chasing those records.
-* **Distribution shift** from generated to real puzzles. Match generator statistics to the leaderboard;
-  measure on held-out real puzzles, not only generated ones.
-* **Long multi-arm programs.** Factorise per arm and per cycle; add macro-actions ("move molecule from
-  station A to B", computed by the existing A\*) if horizons stay too long.
-
-## 9. First week, concretely
-1. `.solution` reader in `om-core` (omsim decode rules), verified against the leaderboard repo.
-2. `om-py`: batched env + `solution → trajectory` (the NRPA `seq_for` logic generalised to multi-arm).
-3. Hindsight generator: random machines → minimal machines → (puzzle, solution) pairs; 10 M states.
-4. Stage A model on one 4090 while the other runs the data generators; check M1.
-5. Planner v4 behind the Compare button.
+| `.solution` reader, verify | `om-core/src/files.rs`, `opus-lab verify` | leaderboard replay (§8) |
+| Environment, masks, END semantics | `om-core/src/rl/env.rs` | `tests/rl.rs`: demos replay to the same score; masked-legal actions never fail |
+| Tokens | `om-core/src/rl/feat.rs` | vocab bounds checked in `tests/rl.rs` |
+| Demonstrations, hindsight, replay store | `om-core/src/rl/data.rs` | hindsight validity, replay sampling |
+| Gumbel search, batched self-play | `om-core/src/rl/search.rs` | uniform-network episodes finish and replay |
+| Python bindings | `om-py` (PyO3, abi3) | `scripts/smoke-test.sh` |
+| Network, trainer, protocol client | `trainer/oml` | offline `--profile cpu-smoke`; live against `opus-lab serve` |
+| GPU box setup | `scripts/setup-gpu-box.sh` | – |

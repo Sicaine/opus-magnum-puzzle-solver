@@ -5,8 +5,8 @@ The Training tab never talks to the trainer directly. The server (`opus-lab serv
 doing, and gets the desired state back. A trainer that restarts or reconnects simply resumes from the
 next check-in.
 
-`tools/fake-trainer.py` implements this protocol with synthetic numbers; the real trainer must send
-the same shapes.
+The real trainer (`trainer/oml/train.py`) and `tools/fake-trainer.py` (synthetic numbers, no PyTorch)
+both implement this protocol.
 
 ## Check-in
 

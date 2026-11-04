@@ -1,0 +1,15 @@
+[package]
+name = "om-py"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Python bindings (PyO3) for the Opus Magnum RL environment: library, replay store, batched self-play"
+
+[lib]
+name = "om"
+crate-type = ["cdylib"]
+
+[dependencies]
+om-core = { path = "../om-core" }
+pyo3 = { version = "0.25", features = ["extension-module", "abi3-py310"] }
+serde_json = "1"

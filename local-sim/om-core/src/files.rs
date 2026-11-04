@@ -279,3 +279,21 @@ pub fn to_solution(p: &Puzzle, f: &SolutionFile) -> Result<(Solution, u32), Stri
     let _ = p;
     Ok((sol, instr))
 }
+
+/// Puzzles from the bundled leaderboard list (`src/leaderboard.json`: id, name, group, base64 file,
+/// record …). Ids become `lb:<id>`; the raw JSON entry is returned alongside.
+pub fn leaderboard_puzzles(json: &str) -> Vec<(Puzzle, serde_json::Value)> {
+    use base64::Engine;
+    let data: Vec<serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
+    let mut out = vec![];
+    for x in data {
+        let id = x["id"].as_str().unwrap_or_default().to_string();
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(x["file"].as_str().unwrap_or_default()) else { continue };
+        let Ok(mut p) = parse_puzzle(&bytes, &id) else { continue };
+        p.id = format!("lb:{id}");
+        p.name = x["name"].as_str().unwrap_or(&id).to_string();
+        p.category = x["group"].as_str().map(String::from);
+        out.push((p, x));
+    }
+    out
+}

@@ -51,12 +51,28 @@ The page has two tabs: **Race** (the solvers) and **Training** (the learned solv
   instructions and value estimate each cycle; the data mix; and a change log.
 
 The server keeps the desired state and the trainer checks in every few seconds
-([docs/TRAINER_PROTOCOL.md](docs/TRAINER_PROTOCOL.md)); training state is saved to
-`opus-lab-training.json` (`--training-data` to change). Until the real trainer exists, try the tab with
-the simulated one (all its numbers are synthetic and labelled as such):
+([docs/TRAINER_PROTOCOL.md](docs/TRAINER_PROTOCOL.md)). Training state is saved to
+`opus-lab-training.json`; `--training-data` changes the path.
+
+The trainer is in [`trainer/`](trainer/README.md):
+
+- imitation on leaderboard, solver and hindsight data;
+- Gumbel AlphaZero self-play, with the search in Rust (`om-core/src/rl`, bindings in `om-py`);
+- PyTorch on the GPUs.
+
+Everything it needs installs inside this folder (`env.sh`: toolchain, venv, caches, data, runs):
 ```bash
-python3 tools/fake-trainer.py --server http://127.0.0.1:8080 --speed 20
+bash scripts/setup-gpu-box.sh                       # once (CPU_ONLY=1 on a machine without GPU)
+source env.sh
+./target/release/opus-lab serve --port 8765 &
+cd trainer && python -m oml.train --server http://localhost:8765 --profile 2x4090 --leaderboard-repo $OML_DATA/om-leaderboard
 ```
+`tools/fake-trainer.py` still drives the tab with synthetic numbers, without PyTorch.
+
+**Checking the simulator against the leaderboard.**
+`opus-lab verify --repo <om-leaderboard clone>` replays every record and compares cycles, cost and area.
+Currently 99.0 % of the 9 020 simulable records match exactly.
+
 GPU monitoring loads NVIDIA's NVML at runtime: on a machine without NVIDIA drivers the tab says
 "no GPU detected" and shows GPUs only if a trainer reports them.
 

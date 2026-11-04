@@ -36,7 +36,7 @@ pub fn settings_schema() -> Value {
       { "group": "selfplay", "key": "lr", "label": "Learning rate", "type": "number", "min": 0.00001, "max": 0.01, "step": 0.00005, "live": true },
       { "group": "selfplay", "key": "checkpoint_every", "label": "Checkpoint every (steps)", "type": "integer", "min": 100, "max": 1000000, "step": 100, "live": true },
       { "group": "selfplay", "key": "eval_every", "label": "Evaluate every (checkpoints)", "type": "integer", "min": 1, "max": 100, "step": 1, "live": true },
-      { "group": "common", "key": "model", "label": "Model size", "type": "choice", "choices": ["small (7M)", "medium (40M)"], "live": false },
+      { "group": "common", "key": "model", "label": "Model size", "type": "choice", "choices": ["tiny (CPU test)", "small (7M)", "medium (40M)"], "live": false },
       { "group": "common", "key": "inference_gpus", "label": "GPUs serving inference", "type": "text", "placeholder": "0", "live": false },
       { "group": "common", "key": "learner_gpus", "label": "GPUs training", "type": "text", "placeholder": "1", "live": false },
       { "group": "common", "key": "replay_buffer", "label": "Replay buffer (states)", "type": "integer", "min": 10000, "max": 50000000, "step": 10000, "live": false },

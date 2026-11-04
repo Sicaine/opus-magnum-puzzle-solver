@@ -1,0 +1,117 @@
+//! RL environment checks: demonstrations replay to the same program and score, masks never allow
+//! a failing cycle, observations are well-formed, hindsight produces valid puzzles, and a search
+//! with a uniform "network" finishes episodes.
+
+use om_core::chem::*;
+use om_core::rl::*;
+use om_core::sim::*;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Case { puzzle: Puzzle, sol: Solution }
+
+fn valid_cases() -> Vec<(Puzzle, Solution, Score)> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sim-cases.json");
+    let Ok(s) = std::fs::read_to_string(p) else { return vec![] };
+    let cases: Vec<Case> = serde_json::from_str(&s).unwrap();
+    cases.into_iter().filter_map(|c| {
+        let r = evaluate(&c.puzzle, &c.sol, EvalOpts::default());
+        r.score.map(|s| (c.puzzle, c.sol, s))
+    }).collect()
+}
+
+#[test]
+fn demos_replay_to_the_same_score() {
+    let cases = valid_cases();
+    let (mut exact, mut same, mut partial) = (0, 0, 0);
+    for (p, sol, score) in &cases {
+        let ep = match demo_from_solution("t", p, sol, 400, 0.0, SRC_SOLVER) { Ok(e) => e, Err(_) => continue };
+        if *ep.exec.last().unwrap() != b'!' { partial += 1; continue; }
+        exact += 1;
+        let mut env = Env::new(ep.task.clone(), ep.max_len);
+        for (j, &c) in ep.exec.iter().enumerate() {
+            let tgt = (0..N_ACT).find(|&a| ep.policy[j * N_ACT + a] > 0.0).unwrap();
+            if c != b'!' && action_index(c) != tgt {
+                // relabelled no-op: execute the original instruction (it does nothing)
+                env.exec(c);
+            } else { env.step(tgt); }
+        }
+        let o = env.outcome.clone().expect("finished");
+        assert!(o.ok, "{:?}", o.err);
+        if o.sum == score.sum && o.cycles == score.cycles { same += 1; } else { eprintln!("sum {} vs {} (cycles {} vs {})", o.sum, score.sum, o.cycles, score.cycles); }
+    }
+    eprintln!("demos: {exact} exact ({same} same score), {partial} partial of {}", cases.len());
+    assert!(exact > 0);
+    assert_eq!(same, exact);
+}
+
+#[test]
+fn masks_and_observations() {
+    let cases = valid_cases();
+    let mut toks = vec![0u8; 160 * N_SLOTS];
+    let mut pos = vec![0i16; 160 * 2];
+    let mut steps = 0;
+    for (p, sol, _) in cases.iter().take(40) {
+        let task = Task::new("t", p.clone(), sol.clone()).unwrap();
+        let mut env = Env::new(task, 30);
+        let mut rng = om_core::geom::Rng::new(7);
+        while !env.done {
+            let m = env.legal_mask();
+            assert!(m[0], "no-op must always be legal");
+            let n = env.observe(rng.int(6) as i32, &mut toks, &mut pos, 160);
+            assert!(n >= 2 && n <= 160);
+            for t in 0..n { for (s, &v) in SLOT_VOCAB.iter().enumerate() { assert!((toks[t * N_SLOTS + s] as usize) < v, "slot {s}"); } }
+            let legal: Vec<usize> = (0..N_ACT).filter(|&a| m[a]).collect();
+            let a = legal[rng.int(legal.len())];
+            env.step(a);
+            if !env.done { assert!(env.st.err.is_none(), "a masked-legal action failed: {:?}", env.st.err); }
+            steps += 1;
+        }
+    }
+    assert!(steps > 100);
+}
+
+#[test]
+fn hindsight_makes_valid_puzzles() {
+    let base = om_core::gen::generate_puzzles(7, 24);
+    let mut made = 0;
+    for seed in 1..120u32 {
+        let b = &base[seed as usize % base.len()];
+        if let Some((p, sol, score)) = hindsight(b, seed, 60) {
+            let r = evaluate(&p, &sol, EvalOpts::default());
+            assert_eq!(r.score.map(|s| s.sum), Some(score.sum));
+            made += 1;
+        }
+    }
+    eprintln!("hindsight: {made}/119");
+    assert!(made > 5);
+}
+
+#[test]
+fn search_with_uniform_net_finishes() {
+    let cases = valid_cases();
+    let tasks: Vec<_> = cases.iter().take(6).map(|(p, s, _)| Task::new(&p.id, p.clone(), s.clone()).unwrap()).collect();
+    let cfg = SearchCfg { sims: 8, ..Default::default() };
+    let mut sp = SelfPlay::new(tasks, 6, cfg, 12, 3, 2);
+    let mut batch = Batch::new(64, 160);
+    for _ in 0..4000 {
+        let n = sp.advance();
+        if sp.episodes.len() >= 6 { break; }
+        if n == 0 { continue; }
+        if batch.b < n { batch = Batch::new(n, 160); }
+        sp.fill_pending(&mut batch);
+        sp.feed(&vec![0.0; n * N_ACT], &vec![0.0; n]);
+    }
+    assert!(sp.episodes.len() >= 6, "episodes {}", sp.episodes.len());
+    for ep in &sp.episodes {
+        assert_eq!(ep.policy.len(), ep.exec.len() * N_ACT);
+        let s: f32 = ep.policy[..N_ACT].iter().sum();
+        assert!((s - 1.0).abs() < 1e-3);
+    }
+    // replaying self-play episodes reproduces their outcome
+    let mut rep = Replay::new(100_000);
+    for ep in sp.episodes.drain(..) { rep.push(ep); }
+    let b = rep.sample(32, 160, 5, true, None, 2);
+    assert_eq!(b.b, 32);
+    for i in 0..32 { let m = &b.mask[i * N_ACT..(i + 1) * N_ACT]; assert!(m.iter().any(|&x| x)); }
+}

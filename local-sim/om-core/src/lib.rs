@@ -6,6 +6,7 @@ pub mod sim;
 pub mod files;
 pub mod gen;
 pub mod solvers;
+pub mod rl;
 
 pub use chem::{analyze_puzzle, Analysis, ArmType, GlyphType, Molecule, Puzzle};
 pub use sim::{evaluate, EvalOpts, EvalResult, Score, Solution};

@@ -1,0 +1,118 @@
+"""The network: a transformer over hex-grid tokens.
+
+Each token has N_SLOTS categorical features (embedded and summed) and an axial hex position.
+Positions enter only through 2-D rotary embeddings on (u, v), so attention depends on the
+*relative* offset between two tokens: the model is translation-invariant by construction and
+works with fused attention kernels (no T x T bias tensor to materialise).
+
+Heads:
+  * policy - logits over the 12 actions for the arm being decided (masked to legal actions);
+    reads the query arm's token together with the global token,
+  * value  - expected ranked reward in [-1, 1], read from the global token.
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+SIZES = {
+    "tiny": dict(d=64, layers=2, heads=4, ff=4),
+    "tiny (CPU test)": dict(d=64, layers=2, heads=4, ff=4),
+    "small (7M)": dict(d=256, layers=8, heads=8, ff=4),
+    "medium (40M)": dict(d=512, layers=12, heads=8, ff=4),
+}
+T_ARM = 6
+F_QUERY = 2
+
+
+class HexRope(nn.Module):
+    """Rotary embedding over the two axial coordinates: half the head dims rotate with u, half with v."""
+
+    def __init__(self, head_dim: int, base: float = 64.0):
+        super().__init__()
+        assert head_dim % 4 == 0, "head dim must be a multiple of 4"
+        n = head_dim // 4
+        self.register_buffer("inv", base ** (-torch.arange(n, dtype=torch.float32) / n), persistent=False)
+
+    def angles(self, pos: torch.Tensor):
+        # pos [B, T, 2] -> cos, sin [B, 1, T, D/2]
+        a = torch.cat([pos[..., 0:1] * self.inv, pos[..., 1:2] * self.inv], dim=-1)
+        return a.cos()[:, None], a.sin()[:, None]
+
+    @staticmethod
+    def apply(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        h = x.shape[-1] // 2
+        x1, x2 = x[..., :h], x[..., h:]
+        cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+        return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+
+
+class Block(nn.Module):
+    def __init__(self, d: int, heads: int, ff: int):
+        super().__init__()
+        self.h, self.dh = heads, d // heads
+        self.ln1 = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d)
+        self.proj = nn.Linear(d, d)
+        self.ln2 = nn.LayerNorm(d)
+        self.mlp = nn.Sequential(nn.Linear(d, ff * d), nn.GELU(), nn.Linear(ff * d, d))
+
+    def forward(self, x, cos, sin, attn_mask):
+        B, T, D = x.shape
+        q, k, v = self.qkv(self.ln1(x)).view(B, T, 3, self.h, self.dh).permute(2, 0, 3, 1, 4)
+        q, k = HexRope.apply(q, cos, sin), HexRope.apply(k, cos, sin)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        x = x + self.proj(a.transpose(1, 2).reshape(B, T, D))
+        return x + self.mlp(self.ln2(x))
+
+
+class Net(nn.Module):
+    def __init__(self, slot_vocab: list[int], n_act: int, size: str = "small (7M)"):
+        super().__init__()
+        cfg = SIZES[size]
+        d = cfg["d"]
+        self.size, self.slot_vocab, self.n_act = size, list(slot_vocab), n_act
+        self.emb = nn.ModuleList(nn.Embedding(v, d) for v in slot_vocab)
+        self.rope = HexRope(d // cfg["heads"])
+        self.blocks = nn.ModuleList(Block(d, cfg["heads"], cfg["ff"]) for _ in range(cfg["layers"]))
+        self.ln_f = nn.LayerNorm(d)
+        self.pol = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, n_act))
+        self.val = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        for e in self.emb:
+            nn.init.normal_(e.weight, std=0.02 / math.sqrt(len(slot_vocab)))
+
+    def forward(self, toks, pos, ntok, mask):
+        """toks long [B,T,S]; pos float [B,T,2]; ntok long [B]; mask bool [B,A] -> (logits [B,A], value [B])."""
+        B, T, S = toks.shape
+        x = self.emb[0](toks[..., 0])
+        for s in range(1, S):
+            x = x + self.emb[s](toks[..., s])
+        valid = torch.arange(T, device=toks.device)[None, :] < ntok[:, None]
+        attn_mask = valid[:, None, None, :]
+        cos, sin = self.rope.angles(pos)
+        for blk in self.blocks:
+            x = blk(x, cos, sin, attn_mask)
+        x = self.ln_f(x)
+        is_q = (toks[..., 0] == T_ARM) & ((toks[..., 7] & F_QUERY) > 0) & valid
+        q_idx = is_q.to(torch.int32).argmax(dim=1)
+        hq = x[torch.arange(B, device=x.device), q_idx]
+        hc = x[:, 0]
+        logits = self.pol(torch.cat([hq, hc], dim=-1)).float().masked_fill(~mask, -1e9)
+        value = torch.tanh(self.val(hc).squeeze(-1).float())
+        return logits, value
+
+
+def n_params(m: nn.Module) -> int:
+    return sum(p.numel() for p in m.parameters())
+
+
+def losses(logits, value, policy, value_t, value_weight: float = 0.5):
+    """Soft-target cross-entropy (search policies or one-hot demonstrations) + value MSE."""
+    logp = F.log_softmax(logits, dim=-1)
+    pl = -(policy * logp.clamp_min(-1e4)).sum(-1).mean()
+    vl = F.mse_loss(value, value_t)
+    acc = (logits.argmax(-1) == policy.argmax(-1)).float().mean()
+    return pl + value_weight * vl, pl.detach(), vl.detach(), acc.detach()

@@ -1,0 +1,386 @@
+//! `om`: Python bindings for the Opus Magnum RL environment.
+//!
+//! * `Library` – puzzles (leaderboard, generated) and tasks (puzzle + layout to write programs for).
+//! * `Replay` – the episode store that imitation data and self-play feed; `sample()` regenerates
+//!   observations in parallel and returns raw little-endian buffers (wrap with `numpy.frombuffer`).
+//! * `SelfPlay` – many Gumbel searches at once; `advance()` runs them until they wait for the
+//!   network, `pending()` returns that batch, `feed()` gives the network's answers back.
+//!
+//! Heavy calls release the GIL, so an actor thread and a learner thread can run side by side.
+//! Structured results are returned as JSON strings (`json.loads`).
+
+use om_core::chem::Puzzle;
+use om_core::rl::*;
+use om_core::sim::{evaluate, EvalOpts, Solution};
+use pyo3::exceptions::{PyKeyError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+fn err<E: std::fmt::Display>(e: E) -> PyErr { PyValueError::new_err(e.to_string()) }
+fn f32s(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
+fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) } }
+
+#[derive(Default)]
+struct Lib {
+    puzzles: HashMap<String, Puzzle>,
+    by_file: HashMap<String, String>,
+    meta: HashMap<String, Value>,
+    tasks: HashMap<String, Arc<Task>>,
+}
+
+#[pyclass(module = "om")]
+struct Library { inner: RwLock<Lib> }
+
+#[pymethods]
+impl Library {
+    #[new]
+    fn new() -> Self { Library { inner: RwLock::new(Lib::default()) } }
+
+    /// Load `src/leaderboard.json` (the bundled list of Sum-category puzzles). Returns the count.
+    fn load_leaderboard(&self, path: &str) -> PyResult<usize> {
+        let s = std::fs::read_to_string(path).map_err(err)?;
+        let list = om_core::files::leaderboard_puzzles(&s);
+        let mut g = self.inner.write().unwrap();
+        let n = list.len();
+        for (p, x) in list {
+            let record = x["record"].as_str().and_then(|r| { let r = r.replace('\'', "\""); serde_json::from_str::<Value>(&r).ok() }).or_else(|| x.get("record").cloned()).unwrap_or(Value::Null);
+            let sum = record.get("sum").and_then(|v| v.as_f64());
+            g.meta.insert(p.id.clone(), json!({ "group": x["group"], "date": x["date"], "record_sum": sum }));
+            if let Some(f) = &p.file_id { g.by_file.insert(f.clone(), p.id.clone()); }
+            g.puzzles.insert(p.id.clone(), p);
+        }
+        Ok(n)
+    }
+    /// Generated puzzles (ids `g<seed>-<n>`, with a difficulty).
+    fn add_generated(&self, seed: u32, count: usize) -> usize {
+        let ps = om_core::gen::generate_puzzles(seed, count);
+        let mut g = self.inner.write().unwrap();
+        let n = ps.len();
+        for p in ps { g.puzzles.insert(p.id.clone(), p); }
+        n
+    }
+    /// JSON list: id, name, group, difficulty, supported, record_sum, products.
+    fn puzzles_json(&self) -> String {
+        let g = self.inner.read().unwrap();
+        let mut v: Vec<Value> = g.puzzles.values().map(|p| {
+            let an = om_core::analyze_cached(p);
+            let m = g.meta.get(&p.id).cloned().unwrap_or(json!({}));
+            json!({ "id": p.id, "name": p.name, "group": m["group"], "difficulty": p.difficulty, "supported": an.supported, "record_sum": m["record_sum"], "products": p.products.len() })
+        }).collect();
+        v.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        Value::Array(v).to_string()
+    }
+    fn puzzle_json(&self, id: &str) -> PyResult<String> {
+        let g = self.inner.read().unwrap();
+        g.puzzles.get(id).map(|p| serde_json::to_string(p).unwrap()).ok_or_else(|| PyKeyError::new_err(id.to_string()))
+    }
+    /// Add a task: a layout (solution JSON; tapes are ignored) for a puzzle.
+    fn add_task(&self, name: &str, puzzle_id: &str, layout_json: &str) -> PyResult<()> {
+        let sol: Solution = serde_json::from_str(layout_json).map_err(err)?;
+        let mut g = self.inner.write().unwrap();
+        let p = g.puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let t = Task::new(puzzle_id, p, sol).map_err(err)?;
+        g.tasks.insert(name.to_string(), t);
+        Ok(())
+    }
+    /// Sample `n` layouts for a puzzle (single-arm hubs from the planner's sampler and multi-arm
+    /// layouts from the evolution generator); returns the new task names.
+    fn make_layouts(&self, py: Python<'_>, puzzle_id: &str, n: usize, seed: u32) -> PyResult<Vec<String>> {
+        let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let made: Vec<Arc<Task>> = py.allow_threads(|| {
+            let an = om_core::analyze_cached(&p);
+            let mut rng = om_core::geom::Rng::new(seed.max(1));
+            let mut out = vec![];
+            let mut tries = 0;
+            while out.len() < n && tries < n * 20 {
+                tries += 1;
+                let sol = if rng.chance(0.6) {
+                    om_core::solvers::layout::sample_hub_layout(&p, &an, &mut rng, None, None, None, true)
+                } else {
+                    let mut evo = om_core::solvers::evo::Evo::new(&p, rng.int(1 << 30) as u32 + 1, om_core::solvers::evo::EvoOpts::v2());
+                    evo.random_solution()
+                };
+                if let Some(sol) = sol { if let Ok(t) = Task::new(&p.id, p.clone(), sol) { out.push(t); } }
+            }
+            out
+        });
+        let mut g = self.inner.write().unwrap();
+        let mut names = vec![];
+        for t in made {
+            let name = format!("layout:{}:{}", puzzle_id, g.tasks.len());
+            g.tasks.insert(name.clone(), t);
+            names.push(name);
+        }
+        Ok(names)
+    }
+    /// Task names, optionally only those starting with `prefix`.
+    #[pyo3(signature = (prefix=None))]
+    fn task_names(&self, prefix: Option<&str>) -> Vec<String> {
+        let g = self.inner.read().unwrap();
+        let mut v: Vec<String> = g.tasks.keys().filter(|k| prefix.map_or(true, |p| k.starts_with(p))).cloned().collect();
+        v.sort();
+        v
+    }
+    fn task_json(&self, name: &str) -> PyResult<String> {
+        let g = self.inner.read().unwrap();
+        let t = g.tasks.get(name).ok_or_else(|| PyKeyError::new_err(name.to_string()))?;
+        Ok(json!({ "puzzle": t.key, "arms": t.rt.arms.len(), "layout": t.layout }).to_string())
+    }
+    /// Evaluate a solution (JSON) on a puzzle; returns the result as JSON.
+    fn evaluate(&self, puzzle_id: &str, solution_json: &str) -> PyResult<String> {
+        let g = self.inner.read().unwrap();
+        let p = g.puzzles.get(puzzle_id).ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
+        Ok(serde_json::to_string(&evaluate(p, &sol, EvalOpts::default())).unwrap())
+    }
+    /// The game's `.solution` file for a solution (for omsim verification or importing in the game).
+    fn solution_file<'py>(&self, py: Python<'py>, puzzle_id: &str, solution_json: &str, name: &str) -> PyResult<Bound<'py, PyBytes>> {
+        let g = self.inner.read().unwrap();
+        let p = g.puzzles.get(puzzle_id).ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
+        let score = evaluate(p, &sol, EvalOpts::default()).score;
+        Ok(PyBytes::new(py, &om_core::files::write_solution(p, &sol, name, score.as_ref())))
+    }
+}
+
+#[pyclass(module = "om")]
+struct Replay { inner: Mutex<om_core::rl::Replay> }
+
+fn stats_json(r: &om_core::rl::Replay) -> String {
+    let c = r.counts();
+    json!({ "episodes": r.eps.len(), "decisions": r.decisions, "capacity": r.capacity,
+            "by_source": { "leaderboard": c[0], "solver": c[1], "hindsight": c[2], "selfplay": c[3] },
+            "added": { "leaderboard": r.added[0], "solver": r.added[1], "hindsight": r.added[2], "selfplay": r.added[3] } }).to_string()
+}
+
+#[pymethods]
+impl Replay {
+    #[new]
+    fn new(capacity_decisions: usize) -> Self { Replay { inner: Mutex::new(om_core::rl::Replay::new(capacity_decisions)) } }
+    fn __len__(&self) -> usize { self.inner.lock().unwrap().decisions }
+    fn stats(&self) -> String { stats_json(&self.inner.lock().unwrap()) }
+
+    /// Demonstrations from a clone of the community leaderboard repository. Records of puzzles in
+    /// `holdout` are skipped. The expert layouts become tasks named `lbdemo:<puzzle>:<n>`.
+    fn add_leaderboard(&self, py: Python<'_>, lib: &Library, repo: &str, holdout: Vec<String>, max_len: u32, threads: usize) -> String {
+        let puzzles: HashMap<String, Puzzle> = {
+            let g = lib.inner.read().unwrap();
+            g.by_file.iter().filter(|(_, id)| !holdout.contains(id)).filter_map(|(f, id)| g.puzzles.get(id).map(|p| (f.clone(), p.clone()))).collect()
+        };
+        let (eps, stats) = py.allow_threads(|| leaderboard_demos(std::path::Path::new(repo), &puzzles, max_len, threads));
+        {
+            let mut g = lib.inner.write().unwrap();
+            let mut count: HashMap<String, usize> = HashMap::new();
+            for e in &eps {
+                let n = count.entry(e.task.key.clone()).or_default();
+                g.tasks.insert(format!("lbdemo:{}:{}", e.task.key, n), e.task.clone());
+                *n += 1;
+            }
+        }
+        let mut r = self.inner.lock().unwrap();
+        for e in eps { r.push(e); }
+        serde_json::to_string(&stats).unwrap()
+    }
+
+    /// Hindsight demonstrations: random machines on generated puzzles (ids starting with `g`, not in
+    /// `holdout`) relabelled with the molecule they make. Returns {"made", "tried"}.
+    fn add_hindsight(&self, py: Python<'_>, lib: &Library, n: usize, seed: u32, threads: usize, max_len: u32, holdout: Vec<String>) -> String {
+        let bases: Vec<Puzzle> = {
+            let g = lib.inner.read().unwrap();
+            let mut v: Vec<Puzzle> = g.puzzles.values().filter(|p| p.id.starts_with('g') && !holdout.contains(&p.id) && om_core::analyze_cached(p).supported).cloned().collect();
+            v.sort_by(|a, b| a.id.cmp(&b.id));
+            v
+        };
+        if bases.is_empty() { return json!({ "made": 0, "tried": 0 }).to_string(); }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (made, tried) = py.allow_threads(|| {
+            let out = Mutex::new((vec![], 0usize));
+            std::thread::scope(|sc| {
+                for _ in 0..threads.max(1) {
+                    sc.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n * 12 || out.lock().unwrap().0.len() >= n { break; }
+                        let s = seed.wrapping_add((i as u32).wrapping_mul(2654435761)).wrapping_add(1);
+                        let base = &bases[(s as usize) % bases.len()];
+                        let res = hindsight(base, s, 60).and_then(|(p, sol, _)| demo_from_solution(&p.id, &p, &sol, max_len, 0.0, SRC_HINDSIGHT).ok());
+                        let mut g = out.lock().unwrap();
+                        g.1 += 1;
+                        if let Some(ep) = res { if g.0.len() < n { g.0.push(ep); } }
+                    });
+                }
+            });
+            let (v, t) = out.into_inner().unwrap();
+            (v, t)
+        });
+        let k = made.len();
+        let mut r = self.inner.lock().unwrap();
+        for e in made { r.push(e); }
+        json!({ "made": k, "tried": tried }).to_string()
+    }
+
+    /// Run a classical solver (`runner`, e.g. "hybrid@1") for `ms` per puzzle and keep its best
+    /// solution as a demonstration (and as a task `solver:<puzzle>`). Returns per-puzzle Sums.
+    fn add_solver_runs(&self, py: Python<'_>, lib: &Library, puzzle_ids: Vec<String>, runner: &str, ms: f64, threads: usize, max_len: u32) -> PyResult<String> {
+        let ps: Vec<Puzzle> = { let g = lib.inner.read().unwrap(); puzzle_ids.iter().filter_map(|id| g.puzzles.get(id).cloned()).collect() };
+        if !om_core::solvers::RUNNERS.iter().any(|r| r.0 == runner) && !["planner", "evolution", "hybrid", "nrpa"].contains(&runner) { return Err(err(format!("unknown runner {runner}"))); }
+        let runner = runner.to_string();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let found: Vec<(Episode, u32)> = py.allow_threads(|| {
+            let out = Mutex::new(vec![]);
+            std::thread::scope(|sc| {
+                for _ in 0..threads.max(1) {
+                    sc.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= ps.len() { break; }
+                        let p = &ps[i];
+                        let Some(mut s) = om_core::solvers::make_solver(&runner, p, i as u32 + 1) else { continue };
+                        let t0 = std::time::Instant::now();
+                        while t0.elapsed().as_secs_f64() * 1000.0 < ms { s.iterate(50.0); }
+                        if let Some(b) = s.base().best.clone() {
+                            if let Ok(ep) = demo_from_solution(&p.id, p, &b.sol, max_len, 0.5, SRC_SOLVER) { out.lock().unwrap().push((ep, b.score.sum)); }
+                        }
+                    });
+                }
+            });
+            out.into_inner().unwrap()
+        });
+        let mut sums = serde_json::Map::new();
+        {
+            let mut g = lib.inner.write().unwrap();
+            for (e, sum) in &found { g.tasks.insert(format!("solver:{}", e.task.key), e.task.clone()); sums.insert(e.task.key.clone(), json!(sum)); }
+        }
+        let mut r = self.inner.lock().unwrap();
+        for (e, _) in found { r.push(e); }
+        Ok(Value::Object(sums).to_string())
+    }
+
+    /// Best solutions saved by `opus-lab serve` (opus-lab-results.json) as solver demonstrations.
+    fn add_results(&self, lib: &Library, path: &str, max_len: u32) -> PyResult<String> {
+        let s = std::fs::read_to_string(path).map_err(err)?;
+        let list: Vec<Value> = serde_json::from_str(&s).map_err(err)?;
+        let (mut added, mut skipped) = (0, 0);
+        let mut g = lib.inner.write().unwrap();
+        let mut r = self.inner.lock().unwrap();
+        for e in list {
+            let pid = e["pid"].as_str().unwrap_or_default().to_string();
+            let Some(p) = g.puzzles.get(&pid).cloned() else { skipped += 1; continue };
+            let Ok(sol) = serde_json::from_value::<Solution>(e["best"]["sol"].clone()) else { skipped += 1; continue };
+            match demo_from_solution(&p.id, &p, &sol, max_len, 0.5, SRC_SOLVER) {
+                Ok(ep) => { g.tasks.insert(format!("result:{}:{}", pid, e["rid"].as_str().unwrap_or("?")), ep.task.clone()); r.push(ep); added += 1; }
+                Err(_) => skipped += 1,
+            }
+        }
+        Ok(json!({ "added": added, "skipped": skipped }).to_string())
+    }
+
+    /// One solution (JSON) as a demonstration with the given value target and source
+    /// (0 leaderboard, 1 solver, 2 hindsight, 3 self-play).
+    fn add_solution(&self, lib: &Library, puzzle_id: &str, solution_json: &str, value: f32, source: u8, max_len: u32) -> PyResult<bool> {
+        let p = lib.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
+        match demo_from_solution(&p.id, &p, &sol, max_len, value, source) {
+            Ok(ep) => { self.inner.lock().unwrap().push(ep); Ok(true) }
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// A training batch: (b, toks u8[b,T,S], pos i16[b,T,2], ntok i32[b], mask u8[b,A],
+    /// policy f32[b,A], value f32[b], source u8[b]) as bytes.
+    #[pyo3(signature = (batch, max_tok, seed, augment=true, threads=4, source_weights=None))]
+    fn sample<'py>(&self, py: Python<'py>, batch: usize, max_tok: usize, seed: u32, augment: bool, threads: usize, source_weights: Option<Vec<f32>>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        let w = source_weights.map(|v| { let mut a = [1.0f32; 4]; for (i, x) in v.iter().take(4).enumerate() { a[i] = *x; } a });
+        let picks = self.inner.lock().unwrap().pick(batch, seed, augment, w);
+        let b = py.allow_threads(|| build_batch(&picks, max_tok, threads));
+        let mask: Vec<u8> = b.mask.iter().map(|&m| m as u8).collect();
+        (b.b, PyBytes::new(py, &b.toks), PyBytes::new(py, bytes_of(&b.pos)), PyBytes::new(py, bytes_of(&b.ntok)), PyBytes::new(py, &mask),
+         PyBytes::new(py, bytes_of(&b.policy)), PyBytes::new(py, bytes_of(&b.value)), PyBytes::new(py, &b.source)).into_pyobject(py)
+    }
+}
+
+#[pyclass(module = "om")]
+struct SelfPlay { inner: Mutex<om_core::rl::SelfPlay> }
+
+#[pymethods]
+impl SelfPlay {
+    /// `tasks`: task names from the library. `one_pass`: evaluation mode (every task once, greedy).
+    #[new]
+    #[pyo3(signature = (lib, tasks, n_envs, sims=16, max_k=8, max_len=48, seed=1, threads=4, greedy=false, one_pass=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(lib: &Library, tasks: Vec<String>, n_envs: usize, sims: u32, max_k: usize, max_len: u32, seed: u32, threads: usize, greedy: bool, one_pass: bool) -> PyResult<Self> {
+        let g = lib.inner.read().unwrap();
+        let ts: Vec<Arc<Task>> = tasks.iter().map(|n| g.tasks.get(n).cloned().ok_or_else(|| PyKeyError::new_err(n.clone()))).collect::<PyResult<_>>()?;
+        let cfg = SearchCfg { sims, max_k, greedy, ..Default::default() };
+        let sp = if one_pass { om_core::rl::SelfPlay::one_pass(ts, n_envs, cfg, max_len, threads) } else { om_core::rl::SelfPlay::new(ts, n_envs, cfg, max_len, seed, threads) };
+        Ok(SelfPlay { inner: Mutex::new(sp) })
+    }
+    /// Run every search until it waits for the network; returns the number of waiting leaves.
+    fn advance(&self, py: Python<'_>) -> usize { py.allow_threads(|| self.inner.lock().unwrap().advance()) }
+    /// (n, toks, pos, ntok, mask) of the waiting leaves, as bytes.
+    fn pending<'py>(&self, py: Python<'py>, max_tok: usize) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        let g = self.inner.lock().unwrap();
+        let n = g.pending_len();
+        let mut b = Batch::new(n, max_tok);
+        g.fill_pending(&mut b);
+        let mask: Vec<u8> = b.mask.iter().map(|&m| m as u8).collect();
+        (n, PyBytes::new(py, &b.toks), PyBytes::new(py, bytes_of(&b.pos)), PyBytes::new(py, bytes_of(&b.ntok)), PyBytes::new(py, &mask)).into_pyobject(py)
+    }
+    /// Network answers for the pending leaves: logits f32[n, A] and values f32[n], as bytes.
+    fn feed(&self, py: Python<'_>, logits: &[u8], values: &[u8]) {
+        let (l, v) = (f32s(logits), f32s(values));
+        py.allow_threads(|| self.inner.lock().unwrap().feed(&l, &v));
+    }
+    /// Finished episodes since the last call (JSON list); their decisions go into `replay` if given.
+    #[pyo3(signature = (replay=None, keep_solutions=true))]
+    fn drain(&self, replay: Option<&Replay>, keep_solutions: bool) -> String {
+        let mut g = self.inner.lock().unwrap();
+        let eps: Vec<Episode> = g.episodes.drain(..).collect();
+        if let Some(r) = replay { let mut r = r.inner.lock().unwrap(); for e in eps { r.push(e); } }
+        let fin: Vec<Value> = g.finished.drain(..).map(|f| {
+            let mut v = serde_json::to_value(&f).unwrap();
+            if !keep_solutions { v["solution"] = Value::Null; }
+            v
+        }).collect();
+        Value::Array(fin).to_string()
+    }
+    fn set_sims(&self, sims: u32) { self.inner.lock().unwrap().cfg.sims = sims.max(1); }
+    fn set_alpha(&self, alpha: f32) { self.inner.lock().unwrap().alpha = alpha.clamp(0.0, 1.0); }
+    fn set_objective(&self, w_cost: f32, w_cycles: f32, w_area: f32) { self.inner.lock().unwrap().cfg.obj = [w_cost, w_cycles, w_area]; }
+    /// Task sampling weights (same order as the task list).
+    fn set_weights(&self, w: Vec<f64>) -> PyResult<()> {
+        let mut g = self.inner.lock().unwrap();
+        if w.len() != g.tasks.len() { return Err(err("weights must match the task list")); }
+        g.weights = w;
+        Ok(())
+    }
+    fn stats(&self) -> String {
+        let g = self.inner.lock().unwrap();
+        let best: serde_json::Map<String, Value> = g.best.iter().map(|(k, (s, _))| (k.clone(), json!(s))).collect();
+        json!({ "decisions": g.decisions, "leaf_evals": g.leaf_evals, "active": g.active(), "slots": g.slots.len(), "best": best }).to_string()
+    }
+    /// Best solution found per puzzle: {puzzle: {"sum", "solution"}}.
+    fn best_json(&self) -> String {
+        let g = self.inner.lock().unwrap();
+        let m: serde_json::Map<String, Value> = g.best.iter().map(|(k, (s, sol))| (k.clone(), json!({ "sum": s, "solution": sol }))).collect();
+        Value::Object(m).to_string()
+    }
+}
+
+/// Sizes the network needs: actions, slots and their vocabularies.
+#[pyfunction]
+fn constants() -> String {
+    json!({ "n_act": N_ACT, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+            "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
+}
+
+#[pymodule]
+fn om(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Library>()?;
+    m.add_class::<Replay>()?;
+    m.add_class::<SelfPlay>()?;
+    m.add_function(wrap_pyfunction!(constants, m)?)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}

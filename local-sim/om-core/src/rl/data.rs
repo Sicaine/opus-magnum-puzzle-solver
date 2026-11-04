@@ -1,0 +1,404 @@
+//! Training data: demonstrations (any solution → decision sequence), hindsight relabelling (random
+//! machine → the puzzle it solves) and the replay store that both imitation and self-play feed.
+//! Episodes are stored compactly (layout + one byte per decision + policy targets); observations
+//! are regenerated on demand by replaying the simulator, in parallel.
+
+use super::env::*;
+use super::feat::*;
+use crate::chem::*;
+use crate::geom::*;
+use crate::sim::*;
+use crate::solvers::evo::{Evo, EvoOpts};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// One episode: the instruction executed at every decision (`!` = END), the policy target of every
+/// decision (N_ACT floats) and the value target.
+#[derive(Clone, Debug)]
+pub struct Episode {
+    pub task: Arc<Task>,
+    pub exec: Vec<u8>,
+    pub policy: Vec<f32>,
+    pub value: f32,
+    pub max_len: u32,
+    /// 0 leaderboard, 1 solver, 2 hindsight, 3 self-play
+    pub source: u8,
+    pub outcome: Option<Outcome>,
+}
+
+pub const SRC_LEADERBOARD: u8 = 0;
+pub const SRC_SOLVER: u8 = 1;
+pub const SRC_HINDSIGHT: u8 = 2;
+pub const SRC_SELFPLAY: u8 = 3;
+pub const SOURCE_NAMES: [&str; 4] = ["leaderboard", "solver", "hindsight", "selfplay"];
+
+/// Turn a complete solution into a decision sequence for its layout. The instruction an arm executes
+/// at every cycle becomes the target (relabelled to no-op where it does nothing). When no arm's tape
+/// wraps past the period the sequence ends with END and replays to exactly the same program;
+/// otherwise the first `period + latest start` cycles are kept as plain demonstrations.
+pub fn demo_from_solution(key: &str, p: &Puzzle, sol: &Solution, max_len: u32, value: f32, source: u8) -> Result<Episode, String> {
+    let rt = compile(p, sol, CompileOpts::default())?;
+    let period = rt.period.max(1) as u32;
+    let max_start = rt.arms.iter().map(|a| a.start).max().unwrap_or(0).max(0) as u32;
+    let exact = rt.arms.iter().all(|a| a.tape.is_empty() || a.start as u32 + a.tape.len() as u32 <= period);
+    let cycles = if exact { period } else { period + max_start };
+    if cycles > max_len { return Err(format!("program too long ({cycles} cycles)")); }
+    let task = Task::new(key, p.clone(), sol.clone())?;
+    let mut env = Env::new(task.clone(), max_len.max(cycles + 1));
+    let n = env.n_arms();
+    let mut exec = Vec::with_capacity(cycles as usize * n + 1);
+    let mut policy = Vec::with_capacity(exec.capacity() * N_ACT);
+    for c in 0..cycles {
+        for i in 0..n {
+            let a = &rt.arms[i];
+            let idx = c as i64 - a.start as i64;
+            let ins = if a.tape.is_empty() || idx < 0 { b'O' } else { let j = (idx % period as i64) as usize; if j < a.tape.len() { a.tape[j] } else { b'O' } };
+            let ins = if ins == b' ' { b'O' } else { ins };
+            let ai = action_index(ins);
+            let tgt = if env.useful(ai) { ai } else { 0 };
+            let mut row = [0f32; N_ACT]; row[tgt] = 1.0;
+            policy.extend_from_slice(&row);
+            exec.push(ins);
+            env.exec(ins);
+            if let Some(e) = env.st.err.clone() { return Err(format!("replay failed at cycle {c}: {e}")); }
+        }
+    }
+    if exact {
+        let mut row = [0f32; N_ACT]; row[END] = 1.0;
+        policy.extend_from_slice(&row);
+        exec.push(b'!');
+    }
+    Ok(Episode { task, exec, policy, value, max_len: max_len.max(cycles + 1), source, outcome: None })
+}
+
+/// Replays an episode up to decision `j` (exclusive) and returns the env there.
+pub fn replay_to(ep: &Episode, j: usize) -> Env {
+    let mut env = Env::new(ep.task.clone(), ep.max_len);
+    for &c in &ep.exec[..j.min(ep.exec.len())] { if c == b'!' || env.done { break; } env.exec(c); }
+    env
+}
+
+// ---------------------------------------------------------------- hindsight relabelling
+
+/// The free molecule containing `slot` as a puzzle molecule (relative to its first atom), or None
+/// when it is held, partly triplex-bonded, or a single atom.
+fn free_molecule(st: &State, slot: u32) -> Option<(Molecule, (i32, i32))> {
+    let comp = st.component(slot);
+    if comp.len() < 2 { return None; }
+    let atoms: Vec<Atom> = comp.iter().map(|&s| st.atoms[s as usize]).collect();
+    if atoms.iter().any(|a| a.g > 0) { return None; }
+    for a in &atoms { for d in 0..6 { let x = (a.t >> (3 * d)) & 7; if x != 0 && x != 7 { return None; } } }
+    let (u0, v0) = (atoms[0].u, atoms[0].v);
+    let index: HashMap<(i32, i32), usize> = atoms.iter().enumerate().map(|(i, a)| ((a.u, a.v), i)).collect();
+    let mut bonds = vec![];
+    for (i, a) in atoms.iter().enumerate() {
+        for d in 0..3usize {
+            let (nu, nv) = (a.u + DIRS[d].0, a.v + DIRS[d].1);
+            let Some(&j) = index.get(&(nu, nv)) else { continue };
+            if a.b & (1 << d) != 0 { bonds.push(Bond { i, j, triplex: false }); }
+            else if (a.t >> (3 * d)) & 7 == 7 { bonds.push(Bond { i, j, triplex: true }); }
+        }
+    }
+    let mol = Molecule { atoms: atoms.iter().map(|a| MolAtom { el: a.el, u: a.u - u0, v: a.v - v0 }).collect(), bonds };
+    Some((mol, (u0, v0)))
+}
+
+fn same_formula(a: &Molecule, b: &Molecule) -> bool {
+    let mut x: Vec<u8> = a.atoms.iter().map(|q| q.el).collect(); x.sort();
+    let mut y: Vec<u8> = b.atoms.iter().map(|q| q.el).collect(); y.sort();
+    x == y && a.bonds.len() == b.bonds.len()
+}
+
+/// Hindsight: a random machine for `base`'s reagents and parts; any molecule it leaves lying free
+/// becomes the product of a new puzzle, with an output placed where the molecule lies. Returns the
+/// (minimised) machine and its puzzle when the result is a valid solution.
+pub fn hindsight(base: &Puzzle, seed: u32, minimise_evals: usize) -> Option<(Puzzle, Solution, Score)> {
+    let mut rng = Rng::new(seed ^ 0x9e37_79b9);
+    for attempt in 0..12u32 {
+        let s = seed.wrapping_mul(31).wrapping_add(attempt * 1_000_003);
+        if let Some(x) = hindsight_once(base, s, &mut rng, minimise_evals) { return Some(x); }
+    }
+    None
+}
+
+fn mol_key(m: &Molecule, at: (i32, i32)) -> String {
+    let mut a: Vec<(i32, i32, u8)> = m.atoms.iter().map(|x| (x.u, x.v, x.el)).collect(); a.sort();
+    format!("{at:?}{a:?}{}", m.bonds.len())
+}
+
+fn hindsight_once(base: &Puzzle, seed: u32, rng: &mut Rng, minimise_evals: usize) -> Option<(Puzzle, Solution, Score)> {
+    let mut evo = Evo::new(base, seed, EvoOpts::v2());
+    let mut sol = evo.random_solution()?;
+    sol.outputs.clear();
+    let rt = compile(base, &sol, CompileOpts { allow_empty: false, partial: true }).ok()?;
+    let blocked: std::collections::HashSet<u32> = rt.footprint.iter().copied().collect();
+    let mut st = State::new(&rt, false, false);
+    let period = rt.period.max(1) as u32;
+    let horizon = (rt.arms.iter().map(|a| a.start).max().unwrap_or(0) as u32 + 4 * period).min(300);
+    // molecule (with position) -> cycles at which it was seen lying free
+    let mut seen_at: HashMap<String, (Molecule, (i32, i32), Vec<u32>)> = HashMap::new();
+    while st.cycle < horizon && st.err.is_none() {
+        st.step(&rt, None);
+        if st.err.is_some() { break; }
+        let mut seen = std::collections::HashSet::new();
+        for (slot, _) in st.alive_atoms() {
+            if seen.contains(&slot) { continue; }
+            let comp = st.component(slot);
+            for &s in &comp { seen.insert(s); }
+            let Some((m, at)) = free_molecule(&st, slot) else { continue };
+            if m.atoms.iter().any(|x| blocked.contains(&hex_key(x.u + at.0, x.v + at.1))) { continue; }
+            seen_at.entry(mol_key(&m, at)).or_insert_with(|| (m, at, vec![])).2.push(st.cycle);
+        }
+    }
+    // prefer molecules that reappear at the same place one period later (a steady loop)
+    let mut cands: Vec<(f64, Molecule, (i32, i32))> = seen_at.into_values().filter_map(|(m, at, cyc)| {
+        let periodic = cyc.iter().any(|&c| cyc.contains(&(c + period)));
+        let trivial = base.reagents.iter().any(|r| same_formula(r, &m));
+        if trivial && !rng.chance(0.1) { return None; }
+        Some((if periodic { 2.0 } else { 0.0 } + rng.next_f64(), m, at))
+    }).collect();
+    cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    for (_, mol, (u, v)) in cands.into_iter().take(4) {
+        let mut p = base.clone();
+        p.id = format!("hs:{seed}");
+        p.name = format!("hindsight {seed}");
+        p.products = vec![mol];
+        p.output_scale = 1;
+        let mut s = sol.clone();
+        s.outputs = vec![IoPart { idx: 0, u, v, rot: 0 }];
+        let r = evaluate(&p, &s, EvalOpts { max_cycles: 600, ..Default::default() });
+        if let Some(score) = r.score { return Some(minimise(&p, s, score, minimise_evals)); }
+    }
+    None
+}
+
+/// Greedy clean-up: drop instructions, glyphs and idle arms while the solution stays valid and its
+/// Sum does not get worse.
+pub fn minimise(p: &Puzzle, mut sol: Solution, mut score: Score, budget: usize) -> (Puzzle, Solution, Score) {
+    let mut evals = 0;
+    let try_it = |cand: &Solution, score: &mut Score, evals: &mut usize| -> bool {
+        *evals += 1;
+        let r = evaluate(p, cand, EvalOpts { max_cycles: (score.cycles * 2 + 50).min(2000), ..Default::default() });
+        match r.score { Some(s) if s.sum <= score.sum => { *score = s; true } _ => false }
+    };
+    let mut changed = true;
+    while changed && evals < budget {
+        changed = false;
+        for gi in (0..sol.glyphs.len()).rev() {
+            if evals >= budget { break; }
+            let mut c = sol.clone(); c.glyphs.remove(gi);
+            if try_it(&c, &mut score, &mut evals) { sol = c; changed = true; }
+        }
+        for ai in 0..sol.arms.len() {
+            let tape: Vec<u8> = sol.arms[ai].tape.bytes().collect();
+            for j in (0..tape.len()).rev() {
+                if evals >= budget { break; }
+                if matches!(tape[j], b'O' | b'X' | b' ') { continue; }
+                let mut c = sol.clone();
+                let mut t: Vec<u8> = c.arms[ai].tape.bytes().collect();
+                if j >= t.len() { continue; }
+                t.remove(j);
+                c.arms[ai].tape = String::from_utf8(t).unwrap();
+                if try_it(&c, &mut score, &mut evals) { sol = c; changed = true; }
+            }
+        }
+        for ai in (0..sol.arms.len()).rev() {
+            if sol.arms.len() > 1 && sol.arms[ai].tape.bytes().all(|c| c == b'O' || c == b'X') {
+                let mut c = sol.clone(); c.arms.remove(ai);
+                if try_it(&c, &mut score, &mut evals) { sol = c; changed = true; }
+            }
+        }
+    }
+    (p.clone(), sol, score)
+}
+
+// ---------------------------------------------------------------- replay store
+
+#[derive(Clone, Debug, Default)]
+pub struct Batch {
+    pub b: usize,
+    pub max_tok: usize,
+    pub toks: Vec<u8>,
+    pub pos: Vec<i16>,
+    pub ntok: Vec<i32>,
+    pub mask: Vec<bool>,
+    pub policy: Vec<f32>,
+    pub value: Vec<f32>,
+    pub source: Vec<u8>,
+}
+impl Batch {
+    pub fn new(b: usize, max_tok: usize) -> Batch {
+        Batch { b, max_tok, toks: vec![0; b * max_tok * N_SLOTS], pos: vec![0; b * max_tok * 2], ntok: vec![0; b], mask: vec![false; b * N_ACT], policy: vec![0.0; b * N_ACT], value: vec![0.0; b], source: vec![0; b] }
+    }
+    /// Fill row `i` from an env (observation + mask).
+    pub fn fill(&mut self, i: usize, env: &Env, rot: i32) -> [bool; N_ACT] {
+        let t = self.max_tok;
+        let n = env.observe(rot, &mut self.toks[i * t * N_SLOTS..(i + 1) * t * N_SLOTS], &mut self.pos[i * t * 2..(i + 1) * t * 2], t);
+        self.ntok[i] = n as i32;
+        let m = env.legal_mask();
+        self.mask[i * N_ACT..(i + 1) * N_ACT].copy_from_slice(&m);
+        m
+    }
+}
+
+pub struct Replay {
+    pub eps: std::collections::VecDeque<Arc<Episode>>,
+    pub capacity: usize,
+    pub decisions: usize,
+    prefix: Vec<usize>,
+    dirty: bool,
+    pub added: [u64; 4],
+}
+
+impl Replay {
+    pub fn new(capacity_decisions: usize) -> Replay {
+        Replay { eps: Default::default(), capacity: capacity_decisions, decisions: 0, prefix: vec![], dirty: true, added: [0; 4] }
+    }
+    pub fn push(&mut self, ep: Episode) {
+        if ep.exec.is_empty() { return; }
+        self.decisions += ep.exec.len();
+        self.added[ep.source.min(3) as usize] += 1;
+        self.eps.push_back(Arc::new(ep));
+        while self.decisions > self.capacity && self.eps.len() > 1 {
+            let old = self.eps.pop_front().unwrap();
+            self.decisions -= old.exec.len();
+        }
+        self.dirty = true;
+    }
+    pub fn counts(&self) -> [usize; 4] {
+        let mut c = [0; 4];
+        for e in &self.eps { c[e.source.min(3) as usize] += e.exec.len(); }
+        c
+    }
+    fn rebuild(&mut self) {
+        self.prefix.clear();
+        let mut s = 0;
+        for e in &self.eps { s += e.exec.len(); self.prefix.push(s); }
+        self.dirty = false;
+    }
+
+    /// Pick `b` decisions uniformly (optionally weighting sources) with a random board rotation each.
+    pub fn pick(&mut self, b: usize, seed: u32, augment: bool, source_weight: Option<[f32; 4]>) -> Vec<(Arc<Episode>, usize, i32)> {
+        if self.dirty { self.rebuild(); }
+        if self.decisions == 0 { return vec![]; }
+        let mut rng = Rng::new(seed.max(1));
+        let mut picks = Vec::with_capacity(b);
+        let mut tries = 0;
+        while picks.len() < b && tries < b * 200 {
+            tries += 1;
+            let x = rng.int(self.decisions);
+            let ei = self.prefix.partition_point(|&p| p <= x);
+            let ep = &self.eps[ei];
+            if let Some(w) = source_weight { if (rng.next_f64() as f32) > w[ep.source.min(3) as usize] { continue; } }
+            let j = x - if ei == 0 { 0 } else { self.prefix[ei - 1] };
+            picks.push((ep.clone(), j, if augment { rng.int(6) as i32 } else { 0 }));
+        }
+        picks
+    }
+    pub fn sample(&mut self, b: usize, max_tok: usize, seed: u32, augment: bool, source_weight: Option<[f32; 4]>, threads: usize) -> Batch {
+        let picks = self.pick(b, seed, augment, source_weight);
+        build_batch(&picks, max_tok, threads)
+    }
+}
+
+/// Observations, masks and targets for picked decisions (replays every episode, in parallel).
+pub fn build_batch(picks: &[(Arc<Episode>, usize, i32)], max_tok: usize, threads: usize) -> Batch {
+    let b = picks.len();
+    let mut batch = Batch::new(b, max_tok);
+    if b == 0 { return batch; }
+    let threads = threads.max(1).min(b);
+    let chunk = b.div_ceil(threads);
+    let parts: Vec<Batch> = std::thread::scope(|sc| {
+        let hs: Vec<_> = picks.chunks(chunk).map(|ps| sc.spawn(move || {
+            let mut out = Batch::new(ps.len(), max_tok);
+            for (i, (ep, j, rot)) in ps.iter().enumerate() {
+                let (j, rot) = (*j, *rot);
+                let env = replay_to(ep, j);
+                let m = out.fill(i, &env, rot);
+                let tgt = &ep.policy[j * N_ACT..(j + 1) * N_ACT];
+                // a demonstrated action is always allowed (a later arm in the same cycle may have
+                // made it legal)
+                for a in 0..N_ACT { if tgt[a] > 0.0 && !m[a] { out.mask[i * N_ACT + a] = true; } }
+                out.policy[i * N_ACT..(i + 1) * N_ACT].copy_from_slice(tgt);
+                out.value[i] = ep.value;
+                out.source[i] = ep.source;
+            }
+            out
+        })).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut off = 0;
+    for p in parts {
+        let n = p.b;
+        batch.toks[off * max_tok * N_SLOTS..(off + n) * max_tok * N_SLOTS].copy_from_slice(&p.toks);
+        batch.pos[off * max_tok * 2..(off + n) * max_tok * 2].copy_from_slice(&p.pos);
+        batch.ntok[off..off + n].copy_from_slice(&p.ntok);
+        batch.mask[off * N_ACT..(off + n) * N_ACT].copy_from_slice(&p.mask);
+        batch.policy[off * N_ACT..(off + n) * N_ACT].copy_from_slice(&p.policy);
+        batch.value[off..off + n].copy_from_slice(&p.value);
+        batch.source[off..off + n].copy_from_slice(&p.source);
+        off += n;
+    }
+    batch
+}
+
+// ---------------------------------------------------------------- leaderboard demonstrations
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct LbStats { pub records: usize, pub simulated: usize, pub exact: usize, pub demos: usize, pub with_end: usize, pub skipped: std::collections::BTreeMap<String, usize> }
+
+/// Every record of the community leaderboard repository (`repo`, a clone of
+/// zachtronics-leaderboards/om-leaderboard) whose puzzle is in `puzzles` (keyed by file id) and
+/// whose score our simulator reproduces exactly (cycles, cost, area) becomes a demonstration. Value
+/// target: rank by Sum among the puzzle's records (best +1 … worst −0.5).
+pub fn leaderboard_demos(repo: &std::path::Path, puzzles: &HashMap<String, Puzzle>, max_len: u32, threads: usize) -> (Vec<Episode>, LbStats) {
+    fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(d) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { walk(&p, out); } else if p.extension().map_or(false, |x| x == "json") { out.push(p); } } }
+    }
+    let mut files = vec![];
+    walk(repo, &mut files);
+    files.sort();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new((vec![], LbStats::default()));
+    std::thread::scope(|sc| {
+        for _ in 0..threads.max(1) {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= files.len() { break; }
+                let skip = |why: &str| { let mut r = results.lock().unwrap(); r.1.records += 1; *r.1.skipped.entry(why.to_string()).or_default() += 1; };
+                let Some(rec) = std::fs::read_to_string(&files[i]).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { continue };
+                let sc = &rec["score"];
+                if sc["overlap"].as_bool() == Some(true) { skip("overlap"); continue; }
+                let Some(cycles) = sc["cycles"].as_u64() else { skip("no cycles"); continue };
+                let Some(dp) = rec["dataPath"].as_str() else { skip("no solution"); continue };
+                let Ok(bytes) = std::fs::read(repo.join(dp)) else { skip("missing file"); continue };
+                let Ok(sf) = crate::files::parse_solution(&bytes) else { skip("parse"); continue };
+                let Some(p) = puzzles.get(&sf.puzzle) else { skip("puzzle not selected"); continue };
+                let Ok((sol, _)) = crate::files::to_solution(p, &sf) else { skip("unsupported part"); continue };
+                let r = evaluate(p, &sol, EvalOpts { max_cycles: cycles as u32 + 5, ..Default::default() });
+                let exact = r.score.map_or(false, |s| s.cycles as u64 == cycles && s.cost as u64 == sc["cost"].as_u64().unwrap_or(0) && s.area as u64 == sc["area"].as_u64().unwrap_or(0));
+                if !exact { let mut g = results.lock().unwrap(); g.1.records += 1; g.1.simulated += 1; *g.1.skipped.entry("not reproduced".into()).or_default() += 1; continue; }
+                let sum = r.score.unwrap().sum;
+                let demo = demo_from_solution(&p.id, p, &sol, max_len, sum as f32, SRC_LEADERBOARD);
+                let mut g = results.lock().unwrap();
+                g.1.records += 1; g.1.simulated += 1; g.1.exact += 1;
+                match demo {
+                    Ok(ep) => { g.1.demos += 1; if ep.exec.last() == Some(&b'!') { g.1.with_end += 1; } g.0.push(ep); }
+                    Err(e) => { *g.1.skipped.entry(if e.contains("too long") { "longer than max_len".to_string() } else { "demo failed".to_string() }).or_default() += 1; }
+                }
+            });
+        }
+    });
+    let (mut eps, stats) = results.into_inner().unwrap();
+    // value = rank by Sum within each puzzle (the Sum was parked in `value`)
+    let mut by: HashMap<String, Vec<f32>> = HashMap::new();
+    for e in &eps { by.entry(e.task.key.clone()).or_default().push(e.value); }
+    for v in by.values_mut() { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); }
+    for e in &mut eps {
+        let v = &by[&e.task.key];
+        let rank = v.partition_point(|&x| x < e.value) as f32;
+        e.value = if v.len() <= 1 { 1.0 } else { 1.0 - 1.5 * rank / (v.len() - 1) as f32 };
+    }
+    eps.sort_by(|a, b| a.task.key.cmp(&b.task.key));
+    (eps, stats)
+}

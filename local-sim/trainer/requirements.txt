@@ -1,0 +1,7 @@
+# PyTorch: install the build matching your CUDA (https://pytorch.org/get-started/locally/), e.g.
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+torch>=2.4
+numpy>=1.26
+maturin>=1.5,<2
+# optional: ONNX export of promoted checkpoints
+onnx>=1.16

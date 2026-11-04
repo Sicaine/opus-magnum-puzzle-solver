@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["om-core", "om-server"]
+members = ["om-core", "om-server", "om-py"]
+# om-py is a Python extension (built with maturin); plain `cargo build` skips it
+default-members = ["om-core", "om-server"]
 
 [workspace.package]
 edition = "2021"

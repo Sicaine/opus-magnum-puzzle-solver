@@ -2,3 +2,10 @@ target/
 opus-lab-results.json
 *.tmp
 opus-lab-training.json
+# project-local toolchain, venv, caches, data and runs (see env.sh)
+.toolchain/
+.venv/
+.cache/
+data/
+runs/
+__pycache__/

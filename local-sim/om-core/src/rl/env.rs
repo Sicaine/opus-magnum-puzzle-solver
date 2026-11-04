@@ -1,0 +1,182 @@
+//! The program-writing environment.
+//!
+//! An episode writes the program for a fixed layout, one cycle at a time. Within a cycle every arm in
+//! turn picks one of 11 instructions; the first decision of a cycle may instead be END, which closes
+//! the loop. The simulator runs the cycle once every arm has chosen. Instructions that would fail
+//! (collision, torn molecule, …) or do nothing are masked.
+//!
+//! END turns the written grid into tapes exactly the way the game repeats a program: the period is
+//! the number of cycles written and each arm starts at its first instruction. The whole solution is
+//! then evaluated with the normal simulator, so a finished episode has a real score.
+
+use crate::chem::*;
+use crate::sim::*;
+use std::sync::Arc;
+
+/// Action alphabet: `O` (no-op), rotate ↺/↻, pivot ↺/↻, extend/retract, track +/−, grab, drop, END.
+pub const ACTIONS: [u8; 12] = *b"Oadqewsgtfr!";
+pub const N_ACT: usize = 12;
+pub const END: usize = 11;
+pub fn action_index(c: u8) -> usize {
+    match c { b'a' => 1, b'd' => 2, b'q' => 3, b'e' => 4, b'w' => 5, b's' => 6, b'g' => 7, b't' => 8, b'f' => 9, b'r' => 10, b'!' => END, _ => 0 }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Outcome {
+    pub ok: bool,
+    pub sum: u32, pub cost: u32, pub cycles: u32, pub area: u32, pub instr: u32,
+    /// 0..1 progress for failed programs (outputs made, best partial match)
+    pub progress: f32,
+    pub err: Option<String>,
+    pub period: u32,
+}
+
+/// Compiled layout shared by every env of one task.
+#[derive(Debug)]
+pub struct Task {
+    pub key: String,
+    pub puzzle: Puzzle,
+    pub layout: Solution,
+    pub rt: Runtime,
+}
+impl Task {
+    pub fn new(key: &str, puzzle: Puzzle, mut layout: Solution) -> Result<Arc<Task>, String> {
+        for a in &mut layout.arms { a.tape.clear(); a.start = 0; }
+        if layout.arms.is_empty() { return Err("layout has no arms".into()); }
+        let rt = compile(&puzzle, &layout, CompileOpts { allow_empty: true, partial: false })?;
+        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout, rt }))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Env {
+    pub task: Arc<Task>,
+    pub st: State,
+    /// instructions written so far, per arm (one byte per cycle)
+    pub grid: Vec<Vec<u8>>,
+    /// this cycle's choices of the arms decided so far
+    pub pending: Vec<u8>,
+    /// arm being decided
+    pub k: usize,
+    /// cycles written
+    pub t: u32,
+    pub max_len: u32,
+    pub done: bool,
+    pub outcome: Option<Outcome>,
+    pub arm0: Vec<ArmState>,
+}
+
+impl Env {
+    pub fn new(task: Arc<Task>, max_len: u32) -> Env {
+        let st = State::new(&task.rt, false, false);
+        let arm0 = st.arms.clone();
+        let n = task.rt.arms.len();
+        Env { st, grid: vec![vec![]; n], pending: vec![], k: 0, t: 0, max_len: max_len.max(1), done: false, outcome: None, arm0, task }
+    }
+    pub fn n_arms(&self) -> usize { self.task.rt.arms.len() }
+
+    /// Legal without simulating: excludes instructions that would do nothing.
+    pub fn useful(&self, a: usize) -> bool {
+        if self.done { return false; }
+        if a == END { return self.k == 0 && self.t >= 1 && self.grid.iter().any(|r| r.iter().any(|&c| c != b'O')); }
+        let (arm, s) = (&self.task.rt.arms[self.k], &self.st.arms[self.k]);
+        let holds = s.grabbing && s.held.iter().any(|&h| h != NO_ATOM);
+        match ACTIONS[a] {
+            b'O' | b'a' | b'd' => true,
+            b'q' | b'e' => holds,
+            b'w' => arm.piston && s.len < 3,
+            b's' => arm.piston && s.len > 1,
+            b'g' | b't' => match &arm.track {
+                None => false,
+                Some(tr) => tr.looped || { let j = s.track_idx + if ACTIONS[a] == b'g' { 1 } else { -1 }; j >= 0 && (j as usize) < tr.hexes.len() }
+            },
+            b'f' => !s.grabbing && (0..arm.grips.len()).any(|g| { let (u, v) = State::grip_pos(arm, s, g); self.st.at(u, v).is_some() }),
+            b'r' => s.grabbing,
+            _ => false,
+        }
+    }
+
+    /// Legal-action mask: useful, and the cycle simulates without error given the choices of the
+    /// arms already decided and no-ops for the arms still to decide.
+    pub fn legal_mask(&self) -> [bool; N_ACT] {
+        let mut m = [false; N_ACT];
+        if self.done { return m; }
+        let n = self.n_arms();
+        let mut ov = Vec::with_capacity(n);
+        for a in 0..N_ACT {
+            if !self.useful(a) { continue; }
+            if a == END || a == 0 { m[a] = true; continue; }
+            ov.clear(); ov.extend_from_slice(&self.pending); ov.push(ACTIONS[a]); ov.resize(n, b'O');
+            let mut s2 = self.st.search_clone();
+            s2.step(&self.task.rt, Some(&ov));
+            m[a] = s2.err.is_none();
+        }
+        m
+    }
+
+    /// Apply an action (assumed legal). Returns true when the episode ended.
+    pub fn step(&mut self, a: usize) -> bool {
+        if self.done { return true; }
+        if a == END { self.finish(); return true; }
+        self.exec(ACTIONS[a]);
+        self.done
+    }
+
+    /// Execute a raw instruction for the current arm (used to replay demonstrations: no checks).
+    pub fn exec(&mut self, c: u8) {
+        let c = if c == b' ' { b'O' } else { c };
+        self.pending.push(c);
+        self.k += 1;
+        if self.k == self.n_arms() {
+            self.st.step(&self.task.rt, Some(&self.pending));
+            for (i, &c) in self.pending.iter().enumerate() { self.grid[i].push(c); }
+            self.pending.clear();
+            self.k = 0;
+            self.t += 1;
+            if self.st.err.is_some() {
+                self.done = true;
+                self.outcome = Some(Outcome { ok: false, err: self.st.err.clone(), period: self.t, ..Default::default() });
+            } else if self.t >= self.max_len { self.finish(); }
+        }
+    }
+
+    /// The written program as a solution (period = cycles written).
+    pub fn solution(&self) -> Solution {
+        let mut sol = self.task.layout.clone();
+        for (i, row) in self.grid.iter().enumerate() {
+            if row.iter().all(|&c| c == b'O') { sol.arms[i].tape.clear(); continue; }
+            let mut r = row.clone();
+            // trailing no-ops still belong to the loop: keep them as blanks so the period stays
+            for c in r.iter_mut().rev() { if *c == b'O' { *c = b' '; } else { break; } }
+            sol.arms[i].tape = String::from_utf8(r).unwrap();
+        }
+        sol
+    }
+
+    fn finish(&mut self) {
+        self.done = true;
+        let sol = self.solution();
+        let target = self.task.rt.target.max(1);
+        let max_cycles = (200 + self.t * (target + 4)).min(5000);
+        let r = evaluate(&self.task.puzzle, &sol, EvalOpts { max_cycles, progress: true, early_stop: 0, area: true });
+        let progress = (0.6 * r.out_frac + 0.25 * r.best_out + 0.15 * r.best_asm) as f32;
+        self.outcome = Some(match r.score {
+            Some(s) => Outcome { ok: true, sum: s.sum, cost: s.cost, cycles: s.cycles, area: s.area, instr: s.instr, progress: 1.0, err: None, period: self.t },
+            None => Outcome { ok: false, progress, err: r.err, period: self.t, ..Default::default() },
+        });
+    }
+}
+
+impl Outcome {
+    /// Weighted objective (weights for cost, cycles, area; [1, 1, 1] = Sum).
+    pub fn obj(&self, w: [f32; 3]) -> f32 { w[0] * self.cost as f32 + w[1] * self.cycles as f32 + w[2] * self.area as f32 }
+}
+
+/// Reward of a finished episode against the puzzle's threshold (ranked reward: +1 beats the
+/// threshold, 0 ties it, −0.5 is valid but worse; failures −1 plus a little shaping).
+pub fn reward(o: &Outcome, threshold: f32, w: [f32; 3]) -> f32 {
+    if o.ok {
+        let s = o.obj(w);
+        if !threshold.is_finite() || s < threshold - 1e-3 { 1.0 } else if (s - threshold).abs() <= 1e-3 { 0.0 } else { -0.5 }
+    } else { -1.0 + 0.3 * o.progress.clamp(0.0, 1.0) }
+}
