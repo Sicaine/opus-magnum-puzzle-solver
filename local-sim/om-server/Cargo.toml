@@ -1,0 +1,19 @@
+[package]
+name = "om-server"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Local Opus Lab: autoscaling solver pool over all cores + web UI"
+
+[[bin]]
+name = "opus-lab"
+path = "src/main.rs"
+
+[dependencies]
+om-core = { path = "../om-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+base64 = "0.22"
+rustc-hash = "2"

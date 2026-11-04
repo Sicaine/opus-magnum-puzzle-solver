@@ -1,0 +1,263 @@
+//! opus-lab: local Opus Lab server.
+//!
+//!   opus-lab serve   [--port 8080] [--host 127.0.0.1] [--threads N] [--data opus-lab-results.json]
+//!   opus-lab bench   [--solver planner@3] [--ms 5000] [--set gen|lb] [--seed 7] [--limit N] [--threads N]
+//!   opus-lab simbench
+//!
+//! `serve` runs every enabled solver over a worker pool sized to the cores this process may use and
+//! serves the web UI; `bench` solves a puzzle set in parallel (one puzzle per core) and prints the
+//! results; `simbench` measures raw simulator speed.
+
+mod pool;
+
+use axum::extract::{Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use om_core::chem::Puzzle;
+use om_core::solvers::{make_solver, RUNNERS};
+use pool::*;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+const INDEX_HTML: &str = include_str!("../../web/index.html");
+const APP_JS: &str = include_str!("../../web/app.js");
+const ENGINE_JS: &str = include_str!("../../../src/engine.js");
+const LEADERBOARD_JSON: &str = include_str!("../../../src/leaderboard.json");
+
+struct App { pool: Arc<Pool>, meta: HashMap<String, serde_json::Value>, rate: Mutex<(Instant, u64, f64)> }
+
+fn arg(args: &[String], name: &str) -> Option<String> { args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned()) }
+
+/// Leaderboard puzzles (embedded): id "lb:<id>", sorted by how long the Sum record has stood.
+fn leaderboard() -> (Vec<Puzzle>, HashMap<String, serde_json::Value>) {
+    let data: Vec<serde_json::Value> = serde_json::from_str(LEADERBOARD_JSON).unwrap_or_default();
+    let mut out = vec![]; let mut meta = HashMap::new();
+    for x in data {
+        let id = x["id"].as_str().unwrap_or_default().to_string();
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(x["file"].as_str().unwrap_or_default()) else { continue };
+        let Ok(mut p) = om_core::files::parse_puzzle(&bytes, &id) else { continue };
+        p.id = format!("lb:{id}");
+        p.name = x["name"].as_str().unwrap_or(&id).to_string();
+        p.category = x["group"].as_str().map(String::from);
+        meta.insert(p.id.clone(), serde_json::json!({ "date": x["date"], "record": x["record"], "group": x["group"] }));
+        out.push(p);
+    }
+    (out, meta)
+}
+
+fn load_sets(pool: &Pool) -> HashMap<String, serde_json::Value> {
+    pool.add_puzzles("gen", om_core::gen::generate_puzzles(7, 24));
+    let (lb, meta) = leaderboard();
+    pool.add_puzzles("lb", lb);
+    meta
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("bench") => bench(&args),
+        Some("simbench") => simbench(),
+        Some("serve") | None => serve(&args).await,
+        Some(x) => { eprintln!("unknown command {x}; use serve, bench or simbench"); std::process::exit(2); }
+    }
+}
+
+async fn serve(args: &[String]) {
+    let threads: usize = arg(args, "--threads").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let data = arg(args, "--data").unwrap_or_else(|| "opus-lab-results.json".into());
+    let pool = Pool::new(threads, Some(data.clone().into()));
+    let meta = load_sets(&pool);
+    let restored = pool.load();
+    {
+        let mut c = pool.config.write().unwrap();
+        let ps = pool.puzzles.read().unwrap();
+        let sets = pool.sets.read().unwrap();
+        c.focus = sets["lb"].iter().find(|id| om_core::analyze_cached(&ps[*id]).supported).cloned().unwrap_or_default();
+    }
+    pool.reschedule();
+    pool.start_workers();
+    let app = Arc::new(App { pool: pool.clone(), meta, rate: Mutex::new((Instant::now(), 0, 0.0)) });
+    let router = Router::new()
+        .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], APP_JS) }))
+        .route("/engine.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], ENGINE_JS) }))
+        .route("/api/info", get(api_info))
+        .route("/api/puzzle", get(api_puzzle))
+        .route("/api/state", get(api_state))
+        .route("/api/control", post(api_control))
+        .route("/api/import", post(api_import))
+        .route("/api/solution", get(api_solution))
+        .with_state(app);
+    let host = arg(args, "--host").unwrap_or_else(|| "127.0.0.1".into());
+    let port = arg(args, "--port").unwrap_or_else(|| "8080".into());
+    let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| { eprintln!("cannot listen on {addr}: {e}"); std::process::exit(1) });
+    println!("opus-lab: {} cores detected, {} worker threads, {} saved results restored from {data}", pool.cores, pool.threads_in_use(), restored);
+    println!("open http://{addr}");
+    let p2 = pool.clone();
+    axum::serve(listener, router).with_graceful_shutdown(async move { let _ = tokio::signal::ctrl_c().await; p2.stop(); println!("saved; bye"); }).await.unwrap();
+}
+
+// ---------------------------------------------------------------- API
+fn summary(p: &Puzzle, meta: Option<&serde_json::Value>) -> serde_json::Value {
+    let an = om_core::analyze_cached(p);
+    let needs: Vec<&str> = om_core::chem::ALL_GLYPHS.iter().filter(|g| an.need(**g)).map(|g| g.label()).collect();
+    serde_json::json!({ "id": p.id, "name": p.name, "category": p.category, "supported": an.supported, "reason": an.reason, "needs": needs, "outputs": 6 * p.output_scale.max(1), "lb": meta })
+}
+async fn api_info(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    let pool = &app.pool;
+    let ps = pool.puzzles.read().unwrap();
+    let sets = pool.sets.read().unwrap();
+    let sets_json: serde_json::Map<String, serde_json::Value> = sets.iter().map(|(k, ids)| (k.clone(), serde_json::Value::Array(ids.iter().filter_map(|id| ps.get(id)).map(|p| summary(p, app.meta.get(&p.id))).collect()))).collect();
+    Json(serde_json::json!({
+        "cores": pool.cores, "maxThreads": pool.max_threads,
+        "runners": RUNNERS.iter().map(|(id, d)| serde_json::json!({ "id": id, "desc": d, "family": family(id), "version": version(id) })).collect::<Vec<_>>(),
+        "sets": sets_json,
+    }))
+}
+#[derive(Deserialize)] struct IdQ { id: String }
+async fn api_puzzle(State(app): State<Arc<App>>, Query(q): Query<IdQ>) -> Response {
+    match app.pool.puzzles.read().unwrap().get(&q.id) { Some(p) => Json(p.as_ref().clone()).into_response(), None => StatusCode::NOT_FOUND.into_response() }
+}
+#[derive(Deserialize)] struct StateQ { pid: Option<String> }
+async fn api_state(State(app): State<Arc<App>>, Query(q): Query<StateQ>) -> Json<serde_json::Value> {
+    let pool = &app.pool;
+    let cfg = pool.config.read().unwrap().clone();
+    let pid = q.pid.unwrap_or(cfg.focus.clone());
+    let total = pool.evals_total.load(std::sync::atomic::Ordering::Relaxed);
+    let rate = { let mut r = app.rate.lock().unwrap(); let dt = r.0.elapsed().as_secs_f64(); if dt > 1.0 { r.2 = (total - r.1) as f64 / dt; *r = (Instant::now(), total, r.2); } r.2 };
+    let res = pool.results.lock().unwrap();
+    let mut runners = serde_json::Map::new();
+    for (rid, _) in RUNNERS {
+        if let Some(r) = res.get(&(rid.to_string(), pid.clone())) {
+            runners.insert(rid.to_string(), serde_json::json!({ "best": r.best, "history": r.history, "stats": r.stats(), "elapsed": r.elapsed(), "replicas": r.replicas.len() }));
+        }
+    }
+    let mut list = serde_json::Map::new();
+    for ((rid, p), r) in res.iter() { if let Some(b) = &r.best { list.entry(p.clone()).or_insert_with(|| serde_json::json!({})).as_object_mut().unwrap().insert(rid.clone(), b.score.sum.into()); } }
+    let uptime = pool.started.elapsed().as_secs_f64();
+    let busy = pool.busy_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
+    Json(serde_json::json!({ "config": cfg, "pid": pid, "cores": pool.cores, "threadsInUse": pool.threads_in_use(), "evalsPerSec": rate, "evalsTotal": total, "uptime": uptime, "busySeconds": busy, "runners": runners, "list": list, "saved": res.values().filter(|r| r.best.is_some()).count() }))
+}
+#[derive(Deserialize)]
+struct Control {
+    running: Option<bool>, mode: Option<Mode>, focus: Option<String>, threads: Option<usize>, enabled: Option<HashMap<String, bool>>,
+    /// a family name to compare its versions, `null` to go back to the full race, absent to leave as is
+    #[serde(default = "absent")] compare: serde_json::Value,
+    set: Option<String>, slice_ms: Option<f64>, forget: Option<bool>,
+}
+fn absent() -> serde_json::Value { serde_json::Value::Bool(false) }
+async fn api_control(State(app): State<Arc<App>>, Json(c): Json<Control>) -> Json<serde_json::Value> {
+    let pool = &app.pool;
+    {
+        let mut cfg = pool.config.write().unwrap();
+        if let Some(v) = c.running { cfg.running = v; }
+        if let Some(v) = c.mode { cfg.mode = v; }
+        if let Some(v) = c.focus { cfg.focus = v; }
+        if let Some(v) = c.threads { cfg.threads = v.min(pool.max_threads); }
+        if let Some(v) = c.set { cfg.set = v; }
+        if let Some(v) = c.slice_ms { cfg.slice_ms = v.clamp(5.0, 2000.0); }
+        if let Some(e) = c.enabled { for (k, v) in e { cfg.enabled.insert(k, v); } }
+        let cmp = match &c.compare { serde_json::Value::String(f) => Some(Some(f.clone())), serde_json::Value::Null => Some(None), _ => None };
+        if let Some(cmp) = cmp {
+            match cmp {
+                Some(fam) => { // compare: newest and previous version on, the rest of the family off
+                    let l = family_lineup(&fam);
+                    for (i, r) in l.iter().enumerate() { cfg.enabled.insert(r.clone(), i < 2); }
+                    cfg.lineup = l; cfg.compare = Some(fam);
+                }
+                None => { cfg.lineup = default_lineup(); cfg.compare = None; for r in cfg.lineup.clone() { cfg.enabled.insert(r, true); } }
+            }
+        }
+    }
+    if c.forget == Some(true) { pool.forget(); } else { pool.reschedule(); }
+    Json(serde_json::json!({ "ok": true }))
+}
+#[derive(Deserialize)] struct ImportQ { name: String, data: String }
+async fn api_import(State(app): State<Arc<App>>, Json(q): Json<ImportQ>) -> Response {
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(q.data) else { return (StatusCode::BAD_REQUEST, "bad base64").into_response() };
+    let file_id = q.name.trim_end_matches(".puzzle").to_string();
+    match om_core::files::parse_puzzle(&bytes, &file_id) {
+        Ok(mut p) => { if p.name.is_empty() { p.name = file_id.clone(); } let id = p.id.clone(); app.pool.add_puzzles("imported", vec![p]); Json(serde_json::json!({ "id": id })).into_response() }
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+#[derive(Deserialize)] struct SolQ { rid: String, pid: String }
+async fn api_solution(State(app): State<Arc<App>>, Query(q): Query<SolQ>) -> Response {
+    let pool = &app.pool;
+    let best = pool.results.lock().unwrap().get(&(q.rid.clone(), q.pid.clone())).and_then(|r| r.best.clone());
+    let p = pool.puzzles.read().unwrap().get(&q.pid).cloned();
+    match (best, p) {
+        (Some(b), Some(p)) => {
+            let bytes = om_core::files::write_solution(&p, &b.sol, &format!("Opus Lab {}", b.score.sum), Some(&b.score));
+            let fname = format!("{}-{}.solution", p.file_id.clone().unwrap_or_else(|| "puzzle".into()), b.score.sum);
+            ([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}\""))], bytes).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------- CLI benchmarks
+fn bench(args: &[String]) {
+    let solver = arg(args, "--solver").unwrap_or_else(|| "planner@3".into());
+    let ms: f64 = arg(args, "--ms").and_then(|s| s.parse().ok()).unwrap_or(5000.0);
+    let set = arg(args, "--set").unwrap_or_else(|| "gen".into());
+    let seed: u32 = arg(args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(7);
+    let limit: usize = arg(args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+    let threads: usize = arg(args, "--threads").and_then(|s| s.parse().ok()).unwrap_or_else(detected_cores);
+    let puzzles: Vec<Puzzle> = if set == "lb" { leaderboard().0.into_iter().filter(|p| om_core::analyze_cached(p).supported).take(limit).collect() } else { om_core::gen::generate_puzzles(seed, 24).into_iter().take(limit).collect() };
+    if make_solver(&solver, &puzzles[0], 1).is_none() { eprintln!("unknown solver {solver}"); std::process::exit(2); }
+    println!("bench: {solver}, {} puzzles, {ms} ms each, {threads} threads ({} cores detected)", puzzles.len(), detected_cores());
+    let t0 = Instant::now();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, String)>> = Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= puzzles.len() { break; }
+                let p = &puzzles[i];
+                let mut sv = make_solver(&solver, p, 12345).unwrap();
+                let st = Instant::now();
+                while (st.elapsed().as_secs_f64() * 1000.0) < ms { sv.iterate(50.0); }
+                let line = match &sv.base().best {
+                    Some(b) => format!("{:<28} sum {:>4} (g{} c{} a{} i{})  evals {}", p.name, b.score.sum, b.score.cost, b.score.cycles, b.score.area, b.score.instr, sv.base().evals),
+                    None => format!("{:<28} unsolved  evals {}", p.name, sv.base().evals),
+                };
+                results.lock().unwrap().push((i, line));
+            });
+        }
+    });
+    let mut r = results.into_inner().unwrap(); r.sort();
+    let solved = r.iter().filter(|x| x.1.contains(" sum ")).count();
+    for (_, l) in &r { println!("{l}"); }
+    println!("{solver} solved {solved} / {} in {:.1} s wall", r.len(), t0.elapsed().as_secs_f64());
+}
+
+/// Raw simulator throughput: full evaluations per second of planner-found solutions, 1 thread vs all.
+fn simbench() {
+    let puzzles = om_core::gen::generate_puzzles(7, 24);
+    let mut sols = vec![];
+    for p in puzzles.iter().take(14) {
+        let mut sv = make_solver("planner@2", p, 1).unwrap();
+        let st = Instant::now();
+        while sv.base().best.is_none() && st.elapsed().as_secs_f64() < 3.0 { sv.iterate(50.0); }
+        if let Some(b) = &sv.base().best { sols.push((p.clone(), b.sol.clone())); }
+    }
+    println!("simbench: {} solved puzzles as workload", sols.len());
+    let run = |n: usize| { let mut c = 0u64; for _ in 0..n { for (p, s) in &sols { let r = om_core::evaluate(p, s, Default::default()); c += r.cycles as u64; } } c };
+    let t = Instant::now(); let cycles = run(20); let dt = t.elapsed().as_secs_f64();
+    let evals = 20 * sols.len();
+    println!("1 thread : {:>9.0} evaluations/s, {:>10.0} simulated cycles/s", evals as f64 / dt, cycles as f64 / dt);
+    let threads = detected_cores();
+    let t = Instant::now();
+    std::thread::scope(|s| { for _ in 0..threads { s.spawn(|| run(20)); } });
+    let dt = t.elapsed().as_secs_f64();
+    println!("{threads} threads: {:>9.0} evaluations/s, {:>10.0} simulated cycles/s", (evals * threads) as f64 / dt, (cycles as usize * threads) as f64 / dt);
+}
