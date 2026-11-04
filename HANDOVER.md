@@ -52,6 +52,10 @@ After changing Rust code under `om-core/` or `om-py/`:
 
 ## Checking on a run
 
+The first panel of the Training tab, **Real progress**, is the number to follow: held-out puzzles solved against
+the classical solver, with a projection that says when a change is within evaluation noise. Learning curves
+show how training is going, not how good the solver is.
+
 `local-sim/tools/trainctl.py` is the quick way in, for people and agents (`./start.sh --status` calls it):
 
 ```bash
@@ -113,9 +117,13 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
 
 ## Open problems and next steps (in priority order)
 
+Start with `local-sim/docs/RL_REVIEW.md`: most sampled layouts at difficulty 5 cannot reach both cells of a
+two-cell glyph. Its ranked changes are not applied yet, and they should come before more teacher work or
+look-aheads. It disagrees with item 1 below on the cause of the wall; it has the better evidence.
+
 1. **The chemistry wall.** Self-play solves 85 % at difficulty 2 and ~60 % at 4, but ~1 % at 5, where Split
    pair and Project start (first use of the unbonder and of quicksilver). The ceiling bounces between 4 and 5.
-   Held-out evaluation is flat at 7–9 of 48 (classical: 24, measured before `width@1` existed), and
+   Held-out evaluation sat at 7–9 of 48 early on and at 10–13 of 48 over steps 36 000–78 000 (classical: 24, measured before `width@1` existed), and
    leaderboard puzzles are ~2 %.
    - Failed attempts do close their loops (75 % at some point, 30 % at the end) and END is predicted well
      (`end_recall` 0.98). They just make no product: progress is ~0.15. So the gap is chemistry, not END.
