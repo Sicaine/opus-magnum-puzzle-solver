@@ -16,8 +16,8 @@ both cells of a two-cell glyph, and most sampled layouts cannot reach both cells
   placement anchors only one glyph cell (`layout.rs:172-181`; `layout.rs:111` asks for two cells only for bonders).
   For Project and Split pair, 0 of 269 such layouts passed [M]. 64 % of Split pair and 65 % of Project training
   puzzles have no reachable layout at all, because each puzzle gets two fixed layouts (`train.py:1118`) [M].
-- **Cost [M].** About 48 % of generated attempts run on provably unsolvable layouts. They also stall the curriculum
-  and pushed look-aheads from 16 to 24 on a false "stall".
+- **Cost.** About 48 % of generated attempts run on provably unsolvable layouts [M]. That probably also stalls the
+  curriculum, and the look-ahead rise from 16 to 24 may have been a false "stall" [G: inferred, not tested].
 - **The model can do the chemistry [M].** In all 8 evaluations, g7-5 (Split pair) and g7-8 (Bond 2) were solved 8/8,
   and g7-3 (Project) and g7-4 (Split pair) 5/8, although none of their sampled evaluation layouts is reachable. Those
   wins must come from the classical layout; the evaluation does not record which layout won.
