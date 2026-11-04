@@ -358,7 +358,7 @@ impl SelfPlay {
     fn stats(&self) -> String {
         let g = self.inner.lock().unwrap();
         let best: serde_json::Map<String, Value> = g.best.iter().map(|(k, (s, _))| (k.clone(), json!(s))).collect();
-        json!({ "decisions": g.decisions, "leaf_evals": g.leaf_evals, "active": g.active(), "slots": g.slots.len(), "best": best }).to_string()
+        json!({ "decisions": g.decisions, "leaf_evals": g.leaf_evals, "relabelled": g.relabelled, "active": g.active(), "slots": g.slots.len(), "best": best }).to_string()
     }
     /// Best solution found per puzzle: {puzzle: {"sum", "solution"}}.
     fn best_json(&self) -> String {
@@ -367,6 +367,10 @@ impl SelfPlay {
         Value::Object(m).to_string()
     }
 }
+
+/// Turn the teacher's direction token on or off in every observation of this process.
+#[pyfunction]
+fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ordering::Relaxed); }
 
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
@@ -381,6 +385,7 @@ fn om(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Replay>()?;
     m.add_class::<SelfPlay>()?;
     m.add_function(wrap_pyfunction!(constants, m)?)?;
+    m.add_function(wrap_pyfunction!(set_teacher, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

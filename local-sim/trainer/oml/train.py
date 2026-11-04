@@ -38,8 +38,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
-    "selfplay": {"lookaheads": 16, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1},
-    "common": {"model": "small (7M)", "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000},
+    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1},
+    "common": {"model": "small (7M)", "teacher": False, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
 PROFILES = {
@@ -53,6 +53,8 @@ PROFILES = {
 EVAL_GEN_SEED = 7  # the generated set shown in the Race tab is held out for evaluation
 SELFPLAY_SHARE = 0.7  # of a training batch
 FULL_SOURCE = 200_000  # decisions a data source must hold to get its full share of a batch
+LOOKAHEAD_WINDOW = 2000  # self-play attempts on generated puzzles between auto look-ahead decisions
+LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
 LENGTH_BUCKETS = 4  # a batch is split by token count: attention cost grows with the square of the padded length
 
 
@@ -159,6 +161,9 @@ class Trainer:
         self.micro = 0
         self.cur_hi = None
         self.cur_window: list[bool] = []
+        self.auto_sims = None  # look-aheads chosen by the auto schedule (None: the setting)
+        self.la_window: list[bool] = []
+        self.la_best = None
         self.tests_wanted: dict[str, dict] = {}
         self.tests_started: set[str] = set()
         self.crashes: dict[str, int] = {}
@@ -172,6 +177,7 @@ class Trainer:
         self.batch_shape = {}
         self.src_acc = {}
         self.episodes = collections.deque(maxlen=3000)
+        self.relabelled = 0
         if a.server:  # restart-only settings (replay size) must be right before the data is loaded
             st = self.client.state()
             run = next((r for r in (st or {}).get("runs", []) if r["id"] == st.get("active")), None)
@@ -189,6 +195,7 @@ class Trainer:
 
     def build_data(self):
         a, prof = self.a, self.prof
+        om.set_teacher(bool(self.settings["common"].get("teacher", False)))
         lib = self.lib = om.Library()
         lb_json = Path(a.leaderboard_json or REPO / "src" / "leaderboard.json")
         n_lb = lib.load_leaderboard(str(lb_json)) if lb_json.exists() else 0
@@ -294,7 +301,8 @@ class Trainer:
         p.parent.mkdir(parents=True, exist_ok=True)
         with self.lock:
             sd = {k: v.detach().cpu() for k, v in self.model.state_dict().items()}
-        torch.save({"model": sd, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok}, p)
+        torch.save({"model": sd, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
+                    "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best}}, p)
         metrics = {k: round(v, 5) for k, v in self.metrics().items()}
         self.outbox["checkpoint"] = {"id": cid, "step": self.step, "stage": self.stage, "metrics": metrics}
         self.log(f"checkpoint {cid} at step {self.step}")
@@ -317,6 +325,8 @@ class Trainer:
             self.weights_version += 1
         self.step = int(d.get("step", 0))
         self.stage_step0 = self.step
+        auto = d.get("auto") or {}
+        self.cur_hi, self.auto_sims, self.la_best = auto.get("ceiling"), auto.get("lookaheads"), auto.get("progress")
         self.log(f"loaded {run}/{cid} (step {self.step})")
         return True
 
@@ -417,7 +427,7 @@ class Trainer:
                 self.opt.zero_grad(set_to_none=True)
                 pls, vls, accs = [], [], []
                 src = torch.from_numpy(b["source"]).to(self.dev_learn)[order]
-                hit_demo = n_demo = hit_sp = n_sp = 0
+                hit_demo = n_demo = hit_sp = n_sp = hit_end = n_end = 0
                 by_src = [[0, 0, 0.0] for _ in range(4)]  # hits, n, summed |value error|
                 for i in range(0, b["b"], micro):
                     sl = slice(i, i + micro)
@@ -435,6 +445,8 @@ class Trainer:
                         is_sp = src[sl] == 3
                         hit_demo += int((hit & ~is_sp).sum()); n_demo += int((~is_sp).sum())
                         hit_sp += int((hit & is_sp).sum()); n_sp += int(is_sp.sum())
+                        is_end = (b["policy"][sl].argmax(-1) == self.C["end"]) & ~is_sp
+                        hit_end += int((hit & is_end).sum()); n_end += int(is_end.sum())
                         verr = (value.float() - b["value"][sl]).abs()
                         for k in range(4):
                             of = src[sl] == k
@@ -453,6 +465,8 @@ class Trainer:
                     self.ema.add(f"acc_{name}", by_src[k][0] / by_src[k][1])
                     self.ema.add(f"value_err_{name}", by_src[k][2] / by_src[k][1])
                 self.src_acc[name] = by_src[k][1]
+            if n_end:
+                self.ema.add("end_recall", hit_end / n_end)
             self.ema.add("policy_loss", pl.item())
             self.ema.add("value_loss", vl.item())
             # "accuracy": top move = the demonstrated (expert/solver/hindsight) move;
@@ -524,16 +538,24 @@ class Trainer:
     def build_selfplay(self):
         sp = self.settings["selfplay"]
         n_envs = self.a.n_envs or self.prof.get("n_envs", 256)
-        self.sp = om.SelfPlay(self.lib, self.sp_tasks, n_envs, sims=int(sp["lookaheads"]), max_k=8, max_len=self.a.selfplay_max_len, seed=random.randint(1, 1 << 30), threads=self.threads)
+        self.sp = om.SelfPlay(self.lib, self.sp_tasks, n_envs, sims=self.lookaheads(), max_k=8, max_len=self.a.selfplay_max_len, seed=random.randint(1, 1 << 30), threads=self.threads)
         self.apply_selfplay_settings()
         self.sp_dirty = False
         self.log(f"self-play: {n_envs} parallel searches over {len(self.sp_tasks)} layouts")
+
+    def lookaheads(self):
+        """Look-aheads in use: the setting, or what the auto schedule raised it to."""
+        sp = self.settings["selfplay"]
+        n = int(sp["lookaheads"])
+        if sp.get("auto_lookaheads", True) and self.auto_sims:
+            n = max(n, min(self.auto_sims, int(sp.get("lookaheads_max", 64))))
+        return n
 
     def apply_selfplay_settings(self):
         if not self.sp:
             return
         sp = self.settings["selfplay"]
-        self.sp.set_sims(int(sp["lookaheads"]))
+        self.sp.set_sims(self.lookaheads())
         self.sp.set_alpha(float(sp["reward_percentile"]))
         self.sp.set_objective(float(sp["w_cost"]), float(sp["w_cycles"]), float(sp["w_area"]))
         self.sp.set_weights(self.task_weights())
@@ -568,6 +590,7 @@ class Trainer:
             if now() - last_drain > 0.5:
                 last_drain = now()
                 self.handle_finished(json.loads(self.sp.drain(self.replay, True)), "selfplay")
+                self.relabelled = json.loads(self.sp.stats())["relabelled"]
                 self.tick("actor.drain", t)
 
     def curriculum_ceiling(self):
@@ -600,9 +623,31 @@ class Trainer:
             if self.sp:
                 self.sp.set_weights(self.task_weights())
 
+    def adapt_lookaheads(self, fin):
+        """Auto look-aheads: search harder when progress stalls. The curriculum holds the solve rate in
+        its band, so progress is the difficulty ceiling plus the solve rate at it."""
+        sp = self.settings["selfplay"]
+        if not sp.get("auto_lookaheads", True):
+            return
+        self.la_window += [f["outcome"]["ok"] for f in fin if not f["task"].startswith("lb:")]
+        if len(self.la_window) < LOOKAHEAD_WINDOW:
+            return
+        rate = sum(self.la_window) / len(self.la_window)
+        self.la_window = []
+        progress = self.curriculum_ceiling() + rate
+        best, self.la_best = self.la_best, max(progress, self.la_best or 0.0)
+        old, top = self.lookaheads(), int(sp.get("lookaheads_max", 64))
+        if best is None or progress > best + LOOKAHEAD_MIN_GAIN or old >= top:
+            return
+        self.auto_sims = min(top, (old * 3 // 2 + 3) // 4 * 4)  # about 1.5x, in steps of 4
+        self.log(f"auto look-aheads: progress {progress:.2f} after {best:.2f} -> {old} -> {self.auto_sims} look-aheads per move")
+        if self.sp:
+            self.sp.set_sims(self.lookaheads())
+
     def handle_finished(self, fin, where):
         if where == "selfplay":
             self.adapt_curriculum(fin)
+            self.adapt_lookaheads(fin)
         for f in fin:
             o = f["outcome"]
             pid = f["task"]
@@ -612,7 +657,7 @@ class Trainer:
             self.recent = self.recent[-500:]
             if where == "selfplay":
                 vals = [v for v in f["values"] if v != 0.0]  # forced moves have no network value
-                self.episodes.append((pid.startswith("lb:"), self.puzzles.get(pid, {}).get("difficulty"), o["ok"], o.get("err"), o["period"], f["decisions"], f["reward"], o.get("progress", 0.0), sum(vals) / len(vals) if vals else None))
+                self.episodes.append((pid.startswith("lb:"), self.puzzles.get(pid, {}).get("difficulty"), o["ok"], o.get("err"), o["period"], f["decisions"], f["reward"], o.get("progress", 0.0), sum(vals) / len(vals) if vals else None, o.get("last_closed", 0)))
             if o["ok"] and (pid not in self.best_sums or o["sum"] < self.best_sums[pid]):
                 self.best_sums[pid] = o["sum"]
                 rec = self.puzzles.get(pid, {}).get("record_sum")
@@ -786,7 +831,7 @@ class Trainer:
         with self.lock:
             self.eval_model.load_state_dict(self.model.state_dict())
         t0 = now()
-        sims = int(self.settings["selfplay"]["lookaheads"])
+        sims = self.lookaheads()
         sp = om.SelfPlay(self.lib, self.eval_tasks, min(256, len(self.eval_tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
         best: dict[str, dict] = {}
         while not self.quit:
@@ -844,6 +889,7 @@ class Trainer:
         time.sleep(0.5)  # let the worker loops park
         try:
             old_size, old_cap = self.size, json.loads(self.replay.stats())["capacity"]
+            om.set_teacher(bool(self.settings["common"].get("teacher", False)))
             cap = int(self.settings["common"]["replay_buffer"])
             with self.lock:
                 self.build_model(keep_weights=True)
@@ -871,6 +917,7 @@ class Trainer:
         if ans["run"] != self.run:
             self.log(f"run {ans['run']} ({ans.get('name')})")
             self.run, self.run_name = ans["run"], ans.get("name")
+            om.set_teacher(bool((ans.get("settings") or self.settings)["common"].get("teacher", False)))
             self.ckpt_n = 0
             self.step = 0
             self.restart_seen = ans.get("restart_requested")
@@ -915,6 +962,8 @@ class Trainer:
     def metrics(self):
         m = {k: v for k, v in self.ema.v.items() if v is not None and math.isfinite(v)}
         m["lr"] = self.lr()
+        if self.stage == "selfplay":
+            m["lookaheads"] = float(self.lookaheads())
         if self.stage == "selfplay" and self.settings["selfplay"].get("auto_curriculum", True):
             m["curriculum_ceiling"] = float(self.curriculum_ceiling())
         if self.recent:
@@ -948,6 +997,7 @@ class Trainer:
             return {"n": n, "solved": round(1 - len(fail) / n, 3), "reached_max_len": round(sum(1 for r in rows if r[4] >= self.a.selfplay_max_len) / n, 3),
                     "mean_period": mean([r[4] for r in rows]), "mean_decisions": mean([r[5] for r in rows]), "mean_progress_failed": mean([r[7] for r in fail]),
                     "predicted_value_solved": mean([r[8] for r in rows if r[2] and r[8] is not None]), "predicted_value_failed": mean([r[8] for r in fail if r[8] is not None]),
+                    "failed_closed_once": mean([1.0 if r[9] else 0.0 for r in fail]), "failed_ended_closed": mean([1.0 if r[9] == r[4] else 0.0 for r in fail]), "chose_end": round(sum(1 for r in rows if r[4] < self.a.selfplay_max_len) / n, 3),
                     "reward_solved": mean([r[6] for r in rows if r[2]]), "failures": errs.most_common(5)}
         by_diff = {}
         for r in eps:
@@ -956,7 +1006,7 @@ class Trainer:
         with open("/proc/self/statm") as f:
             rss = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
         return {"phase_share": self.phase_share, "batch": self.batch_shape, "learner_state": self.learner_state, "crashes": self.crashes,
-                "seconds_since_step": round(t - self.last_step_t, 1), "micro_batch": self.micro, "replay": st, "last_batch_by_source": self.src_acc, "rss_gb": round(rss / 2**30, 2),
+                "seconds_since_step": round(t - self.last_step_t, 1), "micro_batch": self.micro, "replay": st, "last_batch_by_source": self.src_acc, "relabelled_failures": self.relabelled, "rss_gb": round(rss / 2**30, 2),
                 "episodes": {"window": len(eps), "generated": group([r for r in eps if not r[0]]), "leaderboard": group([r for r in eps if r[0]]),
                              "generated_by_difficulty": {k: {"n": len(v), "solved": round(sum(1 for r in v if r[2]) / len(v), 3)} for k, v in sorted(by_diff.items())}}}
 

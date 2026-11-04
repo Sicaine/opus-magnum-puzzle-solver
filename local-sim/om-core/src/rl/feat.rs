@@ -5,6 +5,7 @@
 //! rotation-invariant, so the targets do not change).
 
 use super::env::*;
+use crate::chem::GlyphType;
 use crate::geom::*;
 use crate::sim::*;
 
@@ -21,6 +22,15 @@ pub const T_OUTPUT: u8 = 5;
 pub const T_ARM: u8 = 6;
 pub const T_GRIP: u8 = 7;
 pub const T_TRACK: u8 = 8;
+/// The teacher's direction: a token on the hex the arm being decided should head for.
+pub const T_DIRECTION: u8 = 9;
+pub const DIR_INPUT: u8 = 1;
+pub const DIR_TRANSMUTE: u8 = 2;
+pub const DIR_BOND: u8 = 3;
+pub const DIR_OUTPUT: u8 = 4;
+
+/// Teacher on/off for the whole process (a setting of the run): observations carry the direction token.
+pub static TEACHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const F_GRABBING: u8 = 1;
 const F_QUERY: u8 = 2;
@@ -44,6 +54,38 @@ impl Out<'_> {
 }
 
 impl Env {
+    /// The teacher reads the puzzle and what arm `q` holds, and names the next place to go: an input
+    /// while the arm is empty; with a molecule in hand, a transmutation glyph while it has elements the
+    /// product lacks, a bonding glyph while bonds are missing, and the output once it is the product.
+    pub fn direction(&self, q: usize) -> Option<(u8, i32, i32)> {
+        let rt = &self.task.rt;
+        let (arm, s) = (rt.arms.get(q)?, self.st.arms.get(q)?);
+        let (gu, gv) = State::grip_pos(arm, s, 0);
+        let nearest = |cells: &mut dyn Iterator<Item = (i32, i32)>| cells.min_by_key(|&(u, v)| hex_dist(u - gu, v - gv));
+        let Some(&slot) = s.held.iter().find(|&&h| h != NO_ATOM) else {
+            let (u, v) = nearest(&mut rt.inputs.iter().flatten().map(|c| (c.u, c.v)))?;
+            return Some((DIR_INPUT, u, v));
+        };
+        let out = rt.outputs.iter().enumerate().find(|(i, _)| self.st.out_count[*i] < rt.target).or(rt.outputs.first().map(|o| (0, o)))?.1;
+        let comp = self.st.component(slot);
+        let mut have: Vec<u8> = comp.iter().map(|&a| self.st.atoms[a as usize].el).collect();
+        let mut want: Vec<u8> = out.cells.iter().map(|c| c.el).collect();
+        have.sort(); want.sort();
+        let bonds = |m: &mut dyn Iterator<Item = u8>| m.map(|b| b.count_ones()).sum::<u32>() / 2;
+        let bonded = bonds(&mut comp.iter().map(|&a| self.st.atoms[a as usize].b));
+        if have == want && bonded >= bonds(&mut out.cells.iter().map(|c| c.b)) {
+            let c = out.cells.first()?;
+            return Some((DIR_OUTPUT, c.u, c.v));
+        }
+        let glyph = |kinds: &[GlyphType]| nearest(&mut rt.glyphs.iter().filter(|g| kinds.contains(&g.kind)).flat_map(|g| g.cells.iter().copied()));
+        use GlyphType as G;
+        if have.iter().any(|e| !want.contains(e)) {
+            if let Some((u, v)) = glyph(&[G::Calc, G::Proj, G::Purif, G::Anim, G::Disp, G::Dup, G::Unif]) { return Some((DIR_TRANSMUTE, u, v)); }
+        }
+        let (u, v) = glyph(&[G::Bonder, G::Multi, G::Triplex])?;
+        Some((DIR_BOND, u, v))
+    }
+
     /// Writes up to `max_tok` tokens (`toks`: max_tok × N_SLOTS, `pos`: max_tok × 2) and returns how
     /// many were written. Token 0 is the global token; the arm being decided carries `F_QUERY`.
     pub fn observe(&self, rot: i32, toks: &mut [u8], pos: &mut [i16], max_tok: usize) -> usize {
@@ -58,6 +100,7 @@ impl Env {
         if let Some(s) = o.push(T_CLS, qu, qv) {
             s[8] = c(1 + rt.outputs.len(), 16);
             s[9] = c(1 + rt.target as usize, 16);
+            s[10] = c(1 + self.open_arms(), 16);
             s[12] = c(1 + n_arms, 16);
             s[13] = c(1 + self.t as usize, 128);
             s[14] = c(1 + made as usize, 128);
@@ -95,6 +138,11 @@ impl Env {
                 for (j, &(u, v)) in tr.hexes.iter().enumerate() {
                     if let Some(t) = o.push(T_TRACK, u, v) { t[6] = c(1 + j, 24); t[7] = query; t[15] = c(1 + i, 16); }
                 }
+            }
+        }
+        if TEACHER.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some((kind, u, v)) = self.direction(q) {
+                if let Some(t) = o.push(T_DIRECTION, u, v) { t[6] = kind; t[15] = c(1 + q, 16); }
             }
         }
         for g in &rt.glyphs {

@@ -205,6 +205,15 @@ target the other leaderboard categories.
 Training batches aim for 70 % self-play and 30 % demonstrations, in the imitation mix, so priors are not
 forgotten. Each source's share is scaled by how much it holds, up to 200 000 decisions. The actor's inference copy of the weights is refreshed every 10 s.
 
+**Failed attempts as demonstrations.** A failed program that closed its loop (every arm back at its start
+pose, empty grippers) is cut there and relabelled like a random machine (§3.2): what it left lying free
+becomes the product of a new puzzle, with END as the last decision. The observation also carries the
+number of arms still open, on the global token.
+
+**Teacher.** An optional direction token marks the next place for the decided arm (input, transmutation
+glyph, bonding glyph, output), from what it holds compared with the product. Attention only sees relative
+positions, so one token works as a pointer. It is a rule, not a model.
+
 **Curriculum.** Generated puzzles are sampled within [difficulty_min, difficulty_max] and leaderboard
 puzzles with `leaderboard_share`. Both are live settings.
 

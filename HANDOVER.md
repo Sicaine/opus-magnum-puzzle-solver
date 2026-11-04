@@ -133,8 +133,8 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
    - the PASS_THROUGH_ALLOY tournament puzzle, whose rules we don't reproduce.
 
    Any candidate record must be confirmed with omsim (`local-sim/data/omsim`) before it counts.
-6. **Look-ahead tuning.** It's manual (see the trainer README). An automatic schedule (raise when the solve
-   rate plateaus) or population-based training would be the next step.
+6. **Look-ahead tuning.** Automatic now (trainer README, *Auto look-aheads*). Population-based training
+   would be the next step.
 
 ## Repository conventions
 

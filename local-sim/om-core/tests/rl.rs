@@ -131,3 +131,49 @@ fn replay_keeps_demonstrations_when_full() {
     assert!(c[SRC_SELFPLAY as usize] > 0);
     assert_eq!(c.iter().sum::<usize>(), rep.decisions);
 }
+
+#[test]
+fn replay_keeps_leaderboard_demonstrations() {
+    let cases = valid_cases();
+    let (p, sol, _) = cases.iter().find(|c| demo_from_solution("t", &c.0, &c.1, 400, 0.0, SRC_LEADERBOARD).is_ok()).expect("a demonstration");
+    let demo = |src| demo_from_solution("t", p, sol, 400, 0.0, src).unwrap();
+    let n = demo(SRC_LEADERBOARD).exec.len();
+    let mut r = Replay::new(10 * n);
+    for _ in 0..5 { r.push(demo(SRC_LEADERBOARD)); }
+    for i in 0..50 { r.push(demo(if i % 2 == 0 { SRC_HINDSIGHT } else { SRC_SELFPLAY })); }
+    assert_eq!(r.counts()[SRC_LEADERBOARD as usize], 5 * n);
+    assert!(r.decisions <= 10 * n);
+}
+
+#[test]
+fn teacher_points_at_real_parts() {
+    use std::sync::atomic::Ordering;
+    let (mut seen, mut toks, mut pos) = ([0usize; 5], vec![0u8; 160 * N_SLOTS], vec![0i16; 320]);
+    for (p, sol, _) in valid_cases().iter().take(100) {
+        let Ok(ep) = demo_from_solution("t", p, sol, 200, 0.0, SRC_SOLVER) else { continue };
+        let mut env = Env::new(ep.task.clone(), ep.max_len);
+        for &c in &ep.exec {
+            if c == b'!' || env.done { break; }
+            if let Some((kind, u, v)) = env.direction(env.k) {
+                seen[kind as usize] += 1;
+                let rt = &env.task.rt;
+                let hit = match kind {
+                    DIR_INPUT => rt.inputs.iter().flatten().any(|x| (x.u, x.v) == (u, v)),
+                    DIR_OUTPUT => rt.outputs.iter().flat_map(|o| &o.cells).any(|x| (x.u, x.v) == (u, v)),
+                    _ => rt.glyphs.iter().any(|g| g.cells.contains(&(u, v))),
+                };
+                assert!(hit, "direction {kind} at {u},{v} is not on a part");
+            }
+            env.exec(c);
+        }
+    }
+    assert!(seen[DIR_INPUT as usize] > 0 && seen[DIR_OUTPUT as usize] + seen[DIR_BOND as usize] + seen[DIR_TRANSMUTE as usize] > 0, "{seen:?}");
+    let (p, sol, _) = valid_cases().into_iter().next().unwrap();
+    let task = Task::new("t", p, sol).unwrap();
+    let env = Env::new(task, 16);
+    let without = env.observe(0, &mut toks, &mut pos, 160);
+    TEACHER.store(true, Ordering::Relaxed);
+    let with = env.observe(0, &mut toks, &mut pos, 160);
+    TEACHER.store(false, Ordering::Relaxed);
+    assert_eq!(with, without + 1);
+}

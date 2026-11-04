@@ -10,6 +10,7 @@
 //! then evaluated with the normal simulator, so a finished episode has a real score.
 
 use crate::chem::*;
+use crate::geom::mod6;
 use crate::sim::*;
 use std::sync::Arc;
 
@@ -29,6 +30,8 @@ pub struct Outcome {
     pub progress: f32,
     pub err: Option<String>,
     pub period: u32,
+    /// last cycle count at which every arm was back at its start pose holding nothing (0 = never)
+    pub last_closed: u32,
 }
 
 /// Compiled layout shared by every env of one task.
@@ -64,6 +67,8 @@ pub struct Env {
     pub done: bool,
     pub outcome: Option<Outcome>,
     pub arm0: Vec<ArmState>,
+    /// see `Outcome::last_closed`
+    pub last_closed: u32,
 }
 
 impl Env {
@@ -71,9 +76,14 @@ impl Env {
         let st = State::new(&task.rt, false, false);
         let arm0 = st.arms.clone();
         let n = task.rt.arms.len();
-        Env { st, grid: vec![vec![]; n], pending: vec![], k: 0, t: 0, max_len: max_len.max(1), done: false, outcome: None, arm0, task }
+        Env { st, grid: vec![vec![]; n], pending: vec![], k: 0, t: 0, max_len: max_len.max(1), done: false, outcome: None, arm0, last_closed: 0, task }
     }
     pub fn n_arms(&self) -> usize { self.task.rt.arms.len() }
+
+    /// Arms not yet back at their start pose with empty grippers: 0 means the loop can close here.
+    pub fn open_arms(&self) -> usize {
+        self.st.arms.iter().zip(&self.arm0).filter(|(s, s0)| s.grabbing || mod6(s.rot - s0.rot) != 0 || s.len != s0.len || s.track_idx != s0.track_idx).count()
+    }
 
     /// Legal without simulating: excludes instructions that would do nothing.
     pub fn useful(&self, a: usize) -> bool {
@@ -133,19 +143,24 @@ impl Env {
             self.pending.clear();
             self.k = 0;
             self.t += 1;
+            if self.st.err.is_none() && self.open_arms() == 0 && self.grid.iter().any(|r| r.iter().any(|&c| c != b'O')) { self.last_closed = self.t; }
             if self.st.err.is_some() {
                 self.done = true;
-                self.outcome = Some(Outcome { ok: false, err: self.st.err.clone(), period: self.t, ..Default::default() });
+                self.outcome = Some(Outcome { ok: false, err: self.st.err.clone(), period: self.t, last_closed: self.last_closed, ..Default::default() });
             } else if self.t >= self.max_len { self.finish(); }
         }
     }
 
     /// The written program as a solution (period = cycles written).
-    pub fn solution(&self) -> Solution {
+    pub fn solution(&self) -> Solution { self.solution_until(self.t as usize) }
+
+    /// The program of the first `t` cycles as a solution.
+    pub fn solution_until(&self, t: usize) -> Solution {
         let mut sol = self.task.layout.clone();
         for (i, row) in self.grid.iter().enumerate() {
+            let row = &row[..t.min(row.len())];
             if row.iter().all(|&c| c == b'O') { sol.arms[i].tape.clear(); continue; }
-            let mut r = row.clone();
+            let mut r = row.to_vec();
             // trailing no-ops still belong to the loop: keep them as blanks so the period stays
             for c in r.iter_mut().rev() { if *c == b'O' { *c = b' '; } else { break; } }
             sol.arms[i].tape = String::from_utf8(r).unwrap();
@@ -161,8 +176,8 @@ impl Env {
         let r = evaluate(&self.task.puzzle, &sol, EvalOpts { max_cycles, progress: true, early_stop: 0, area: true });
         let progress = (0.6 * r.out_frac + 0.25 * r.best_out + 0.15 * r.best_asm) as f32;
         self.outcome = Some(match r.score {
-            Some(s) => Outcome { ok: true, sum: s.sum, cost: s.cost, cycles: s.cycles, area: s.area, instr: s.instr, progress: 1.0, err: None, period: self.t },
-            None => Outcome { ok: false, progress, err: r.err, period: self.t, ..Default::default() },
+            Some(s) => Outcome { ok: true, sum: s.sum, cost: s.cost, cycles: s.cycles, area: s.area, instr: s.instr, progress: 1.0, err: None, period: self.t, last_closed: self.last_closed },
+            None => Outcome { ok: false, progress, err: r.err, period: self.t, last_closed: self.last_closed, ..Default::default() },
         });
     }
 }

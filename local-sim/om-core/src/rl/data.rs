@@ -128,7 +128,14 @@ fn mol_key(m: &Molecule, at: (i32, i32)) -> String {
 
 fn hindsight_once(base: &Puzzle, seed: u32, rng: &mut Rng, minimise_evals: usize) -> Option<(Puzzle, Solution, Score)> {
     let mut evo = Evo::new(base, seed, EvoOpts::v2());
-    let mut sol = evo.random_solution()?;
+    let sol = evo.random_solution()?;
+    relabel(base, sol, seed, rng, minimise_evals)
+}
+
+/// Any machine, relabelled: the molecule it leaves lying free becomes the product of a new puzzle.
+/// Failed self-play programs that closed their loop go through here too, which turns them into
+/// correct demonstrations that end with END.
+pub fn relabel(base: &Puzzle, mut sol: Solution, seed: u32, rng: &mut Rng, minimise_evals: usize) -> Option<(Puzzle, Solution, Score)> {
     sol.outputs.clear();
     let rt = compile(base, &sol, CompileOpts { allow_empty: false, partial: true }).ok()?;
     let blocked: std::collections::HashSet<u32> = rt.footprint.iter().copied().collect();

@@ -229,6 +229,13 @@ pub struct Finished {
     pub top: Vec<Vec<(String, f32)>>, pub values: Vec<f32>, pub n_arms: usize,
 }
 
+/// A failed attempt up to the last cycle its loop was closed, as a demonstration of whatever it made.
+fn relabelled_demo(env: &Env, t: u32, rng: &mut Rng) -> Option<Episode> {
+    let seed = rng.int(1 << 30) as u32 + 1;
+    let (p, sol, _) = relabel(&env.task.puzzle, env.solution_until(t as usize), seed, rng, 60)?;
+    demo_from_solution(&p.id, &p, &sol, env.max_len, 0.0, SRC_HINDSIGHT).ok()
+}
+
 pub struct SelfPlay {
     pub tasks: Vec<Arc<Task>>,
     pub weights: Vec<f64>,
@@ -249,13 +256,15 @@ pub struct SelfPlay {
     /// stop starting new episodes (evaluation mode: one pass over the tasks)
     pub one_pass: bool,
     next_task: usize,
+    /// failed attempts turned into demonstrations (`relabel`)
+    pub relabelled: u64,
 }
 
 impl SelfPlay {
     pub fn new(tasks: Vec<Arc<Task>>, n_envs: usize, cfg: SearchCfg, max_len: u32, seed: u32, threads: usize) -> SelfPlay {
         let weights = vec![1.0; tasks.len()];
         let mut sp = SelfPlay { tasks, weights, cfg, max_len, slots: vec![], history: HashMap::new(), alpha: 0.75, best: HashMap::new(), episodes: vec![], finished: vec![],
-                                order: vec![], rng: Rng::new(seed.max(1)), threads: threads.max(1), decisions: 0, leaf_evals: 0, one_pass: false, next_task: 0 };
+                                order: vec![], rng: Rng::new(seed.max(1)), threads: threads.max(1), decisions: 0, leaf_evals: 0, one_pass: false, next_task: 0, relabelled: 0 };
         for i in 0..n_envs { if let Some(s) = sp.new_slot(seed.wrapping_add(i as u32 * 7919)) { sp.slots.push(s); } }
         sp
     }
@@ -299,7 +308,8 @@ impl SelfPlay {
         let threads = self.threads.min(self.slots.len().max(1));
         let chunk = self.slots.len().div_ceil(threads.max(1)).max(1);
         // advance searches in parallel; finished decisions are applied here too
-        let results: Vec<Vec<(usize, Vec<f32>, Option<Episode>)>> = std::thread::scope(|sc| {
+        let one_pass = self.one_pass;
+        let results: Vec<Vec<(usize, Vec<f32>, Option<Episode>, Option<Episode>)>> = std::thread::scope(|sc| {
             let hs: Vec<_> = self.slots.chunks_mut(chunk).enumerate().map(|(ci, ch)| {
                 let cfg = &cfg; let thr = &thr;
                 sc.spawn(move || {
@@ -321,7 +331,8 @@ impl SelfPlay {
                                 let o = s.env.outcome.clone().unwrap_or_default();
                                 let z = reward(&o, thr[s.task], cfg.obj);
                                 let vals = std::mem::take(&mut s.vals);
-                                done.push((ci * chunk + k, vals, Some(Episode { task: s.env.task.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o) })));
+                                let demo = if !o.ok && o.last_closed > 0 && !one_pass { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
+                                done.push((ci * chunk + k, vals, Some(Episode { task: s.env.task.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o) }), demo));
                                 break;
                             }
                         }
@@ -333,8 +344,9 @@ impl SelfPlay {
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let mut restart = vec![];
-        for (si, vals, ep) in results.into_iter().flatten() {
+        for (si, vals, ep, demo) in results.into_iter().flatten() {
             let Some(ep) = ep else { continue };
+            if let Some(d) = demo { self.relabelled += 1; self.episodes.push(d); }
             let top: Vec<Vec<(String, f32)>> = ep.policy.chunks(N_ACT).map(|p| {
                 let mut ix: Vec<usize> = (0..N_ACT).collect();
                 ix.sort_by(|&a, &b| p[b].total_cmp(&p[a]));

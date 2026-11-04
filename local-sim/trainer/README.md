@@ -145,6 +145,13 @@ held-out puzzles within 3 minutes.
   - 16 is a good default with Gumbel search; 8 is still a policy improvement.
   - Raise it (32–64) once self-play solves a fair share of its attempts and progress flattens.
   - The Test button usually wants more look-aheads than training, since there speed matters less.
+- **Teacher** (`common.teacher`, off by default, applies on restart or in a new branch). A rule-based reader
+  of the puzzle: each observation gets a direction token on the hex the decided arm should head for: an input
+  while it is empty, then a transmutation glyph, a bonding glyph or the output, depending on what it holds
+  compared with the product (`Env::direction`). Checkpoints stay compatible with it on or off.
+- **Auto look-aheads** (on by default). Every 2000 self-play attempts on generated puzzles, progress is the
+  difficulty ceiling plus the solve rate. If it rose by less than 0.03 over its best, look-aheads go up about
+  1.5×, up to `lookaheads_max`. They never go down, and the setting is the floor. `lookaheads` is plotted.
 - **Auto curriculum** (on by default). Every 100 self-play attempts on generated puzzles, the difficulty
   ceiling moves one step to keep 20–50 % of attempts solved, within your difficulty min/max.
   - Too hard: almost every episode ends at −1, and the network learns little.
