@@ -525,15 +525,9 @@ class Trainer:
         share = float(sp["leaderboard_share"])
         is_lb = [self.task_pid[n].startswith("lb:") for n in self.sp_tasks]
         n_lb = max(1, sum(is_lb))
-        n_gen = max(1, len(is_lb) - sum(is_lb))
-        w = []
-        for n, lb in zip(self.sp_tasks, is_lb):
-            if lb:
-                w.append(share / n_lb)
-            else:
-                d = self.puzzles[self.task_pid[n]].get("difficulty") or 0
-                w.append((1 - share) / n_gen if lo <= d <= hi else 1e-6)
-        return w
+        in_range = [not lb and lo <= (self.puzzles[self.task_pid[n]].get("difficulty") or 0) <= hi for n, lb in zip(self.sp_tasks, is_lb)]
+        n_gen = max(1, sum(in_range))  # the whole generated share goes to the curriculum's range
+        return [share / n_lb if lb else (1 - share) / n_gen if ok else 1e-6 / n_gen for lb, ok in zip(is_lb, in_range)]
 
     def build_selfplay(self):
         sp = self.settings["selfplay"]

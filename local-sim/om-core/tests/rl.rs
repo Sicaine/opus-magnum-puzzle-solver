@@ -148,7 +148,7 @@ fn replay_keeps_leaderboard_demonstrations() {
 #[test]
 fn teacher_points_at_real_parts() {
     use std::sync::atomic::Ordering;
-    let (mut seen, mut toks, mut pos) = ([0usize; 5], vec![0u8; 160 * N_SLOTS], vec![0i16; 320]);
+    let (mut seen, mut toks, mut pos) = ([0usize; 6], vec![0u8; 160 * N_SLOTS], vec![0i16; 320]);
     for (p, sol, _) in valid_cases().iter().take(100) {
         let Ok(ep) = demo_from_solution("t", p, sol, 200, 0.0, SRC_SOLVER) else { continue };
         let mut env = Env::new(ep.task.clone(), ep.max_len);

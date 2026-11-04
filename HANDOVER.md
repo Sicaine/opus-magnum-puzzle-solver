@@ -111,14 +111,15 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
 
 ## Open problems and next steps (in priority order)
 
-1. **Self-play success rate.** It was 2–8 % on the first GPU run, so the network learns little.
-   - The auto curriculum, just added, moves the difficulty ceiling to keep 20–50 % solved.
-   - Watch the `selfplay_solved` / `curriculum_ceiling` curves and the per-checkpoint solve rate in Results.
-   - If the solve rate stays low:
-     - more demonstrations in the mix;
-     - lower `leaderboard_share`;
-     - a higher `max_len`, so more leaderboard records keep an END label;
-     - start self-play only once held-out accuracy is higher.
+1. **The chemistry wall.** Self-play solves 85 % at difficulty 2 and ~60 % at 4, but ~1 % at 5, where Split
+   pair and Project start (first use of the unbonder and of quicksilver). The ceiling bounces between 4 and 5.
+   Held-out evaluation is flat at 7–9 of 48 (classical: 24), and leaderboard puzzles are ~2 %.
+   - Failed attempts do close their loops (75 % at some point, 30 % at the end) and END is predicted well
+     (`end_recall` 0.98). They just make no product: progress is ~0.15. So the gap is chemistry, not END.
+   - Failures relabelled into demonstrations are rare for the same reason (~100 in 45 minutes).
+   - The teacher (`common.teacher`) showed no effect over 6 000 steps in its first version (run-4 vs run-3),
+     but had no unbonder rule. Compare `generated_by_difficulty` at 5 before judging it.
+   - Ideas: more demonstrations of those puzzle families, a curriculum per family rather than one ceiling.
 2. **Held-out accuracy**: solved once demonstrations stayed in the buffer (above 80 %). Reflection
    augmentation (a↔d, q↔e) is still not implemented.
 3. **Layouts are not learned.** Self-play only writes programs for layouts from samplers, records and the

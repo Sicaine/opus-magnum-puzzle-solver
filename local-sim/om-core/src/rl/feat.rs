@@ -28,6 +28,7 @@ pub const DIR_INPUT: u8 = 1;
 pub const DIR_TRANSMUTE: u8 = 2;
 pub const DIR_BOND: u8 = 3;
 pub const DIR_OUTPUT: u8 = 4;
+pub const DIR_UNBOND: u8 = 5;
 
 /// Teacher on/off for the whole process (a setting of the run): observations carry the direction token.
 pub static TEACHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -55,7 +56,7 @@ impl Out<'_> {
 
 impl Env {
     /// The teacher reads the puzzle and what arm `q` holds, and names the next place to go: an input
-    /// while the arm is empty; with a molecule in hand, a transmutation glyph while it has elements the
+    /// while the arm is empty; with a molecule in hand, the unbonder while it is too big, a transmutation glyph while it has elements the
     /// product lacks, a bonding glyph while bonds are missing, and the output once it is the product.
     pub fn direction(&self, q: usize) -> Option<(u8, i32, i32)> {
         let rt = &self.task.rt;
@@ -73,12 +74,16 @@ impl Env {
         have.sort(); want.sort();
         let bonds = |m: &mut dyn Iterator<Item = u8>| m.map(|b| b.count_ones()).sum::<u32>() / 2;
         let bonded = bonds(&mut comp.iter().map(|&a| self.st.atoms[a as usize].b));
-        if have == want && bonded >= bonds(&mut out.cells.iter().map(|c| c.b)) {
+        let wanted = bonds(&mut out.cells.iter().map(|c| c.b));
+        if have == want && bonded >= wanted {
             let c = out.cells.first()?;
             return Some((DIR_OUTPUT, c.u, c.v));
         }
         let glyph = |kinds: &[GlyphType]| nearest(&mut rt.glyphs.iter().filter(|g| kinds.contains(&g.kind)).flat_map(|g| g.cells.iter().copied()));
         use GlyphType as G;
+        if have.len() > want.len() || bonded > wanted {
+            if let Some((u, v)) = glyph(&[G::Unbonder]) { return Some((DIR_UNBOND, u, v)); }
+        }
         if have.iter().any(|e| !want.contains(e)) {
             if let Some((u, v)) = glyph(&[G::Calc, G::Proj, G::Purif, G::Anim, G::Disp, G::Dup, G::Unif]) { return Some((DIR_TRANSMUTE, u, v)); }
         }

@@ -147,7 +147,7 @@ held-out puzzles within 3 minutes.
   - The Test button usually wants more look-aheads than training, since there speed matters less.
 - **Teacher** (`common.teacher`, off by default, applies on restart or in a new branch). A rule-based reader
   of the puzzle: each observation gets a direction token on the hex the decided arm should head for: an input
-  while it is empty, then a transmutation glyph, a bonding glyph or the output, depending on what it holds
+  while it is empty, then the unbonder, a transmutation glyph, a bonding glyph or the output, depending on what it holds
   compared with the product (`Env::direction`). Checkpoints stay compatible with it on or off.
 - **Auto look-aheads** (on by default). Every 2000 self-play attempts on generated puzzles, progress is the
   difficulty ceiling plus the solve rate. If it rose by less than 0.03 over its best, look-aheads go up about
