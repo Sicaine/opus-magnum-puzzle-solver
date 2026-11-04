@@ -149,10 +149,10 @@ held-out puzzles within 3 minutes.
   of the puzzle: each observation gets a direction token on the hex the decided arm should head for: an input
   while it is empty, then the unbonder, a transmutation glyph, a bonding glyph or the output, depending on what it holds
   compared with the product (`Env::direction`). Checkpoints stay compatible with it on or off.
-- **Auto look-aheads** (on by default). Every 2000 self-play attempts on generated puzzles, progress is the
-  difficulty ceiling plus the solve rate. If it rose by less than 0.03 over its best, look-aheads go up about
+- **Auto look-aheads** (on by default). Every 4000 training steps, progress is the difficulty ceiling plus
+  the solve rate of the last 2000 attempts on generated puzzles. If it rose by less than 0.03 over its best, look-aheads go up about
   1.5×, up to `lookaheads_max`. They never go down, and the setting is the floor. `lookaheads` is plotted.
-- **Auto curriculum** (on by default). Every 100 self-play attempts on generated puzzles, the difficulty
+- **Auto curriculum** (on by default). Every 1500 self-play attempts on generated puzzles, the difficulty
   ceiling moves one step to keep 20–50 % of attempts solved, within your difficulty min/max.
   - Too hard: almost every episode ends at −1, and the network learns little.
   - Too easy: nothing to improve.

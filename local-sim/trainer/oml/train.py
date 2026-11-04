@@ -53,7 +53,9 @@ PROFILES = {
 EVAL_GEN_SEED = 7  # the generated set shown in the Race tab is held out for evaluation
 SELFPLAY_SHARE = 0.7  # of a training batch
 FULL_SOURCE = 200_000  # decisions a data source must hold to get its full share of a batch
-LOOKAHEAD_WINDOW = 2000  # self-play attempts on generated puzzles between auto look-ahead decisions
+CURRICULUM_WINDOW = 1500  # attempts per curriculum decision: more than are in flight, so a change has taken effect
+LOOKAHEAD_WINDOW = 2000  # recent attempts on generated puzzles that an auto look-ahead decision looks at
+LOOKAHEAD_STEPS = 4000  # training steps between decisions: the network must have learned from the last change
 LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
 LENGTH_BUCKETS = 4  # a batch is split by token count: attention cost grows with the square of the padded length
 
@@ -164,6 +166,7 @@ class Trainer:
         self.auto_sims = None  # look-aheads chosen by the auto schedule (None: the setting)
         self.la_window: list[bool] = []
         self.la_best = None
+        self.la_step = None
         self.tests_wanted: dict[str, dict] = {}
         self.tests_started: set[str] = set()
         self.crashes: dict[str, int] = {}
@@ -598,11 +601,11 @@ class Trainer:
 
     def adapt_curriculum(self, fin):
         """Auto curriculum: keep 20-50 % of self-play attempts on generated puzzles solved by moving the
-        difficulty ceiling one step at a time (every 100 attempts)."""
+        difficulty ceiling one step at a time."""
         if not self.settings["selfplay"].get("auto_curriculum", True):
             return
         self.cur_window += [f["outcome"]["ok"] for f in fin if not f["task"].startswith("lb:")]
-        if len(self.cur_window) < 100:
+        if len(self.cur_window) < CURRICULUM_WINDOW:
             return
         rate = sum(self.cur_window) / len(self.cur_window)
         self.cur_window = []
@@ -623,11 +626,13 @@ class Trainer:
         sp = self.settings["selfplay"]
         if not sp.get("auto_lookaheads", True):
             return
-        self.la_window += [f["outcome"]["ok"] for f in fin if not f["task"].startswith("lb:")]
-        if len(self.la_window) < LOOKAHEAD_WINDOW:
+        self.la_window = (self.la_window + [f["outcome"]["ok"] for f in fin if not f["task"].startswith("lb:")])[-LOOKAHEAD_WINDOW:]
+        if self.la_step is None:
+            self.la_step = self.step
+        if len(self.la_window) < LOOKAHEAD_WINDOW or self.step - self.la_step < LOOKAHEAD_STEPS:
             return
+        self.la_step = self.step
         rate = sum(self.la_window) / len(self.la_window)
-        self.la_window = []
         progress = self.curriculum_ceiling() + rate
         best, self.la_best = self.la_best, max(progress, self.la_best or 0.0)
         old, top = self.lookaheads(), int(sp.get("lookaheads_max", 64))
