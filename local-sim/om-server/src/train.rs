@@ -26,9 +26,13 @@ pub fn settings_schema() -> Value {
       { "group": "imitation", "key": "target_accuracy", "label": "Finish at instruction accuracy", "type": "number", "min": 0.1, "max": 0.99, "step": 0.01, "live": true },
       { "group": "imitation", "key": "auto_advance", "label": "Advance to self-play when finished", "type": "bool", "live": true },
       { "group": "selfplay", "key": "lookaheads", "label": "Look-aheads per move", "type": "integer", "min": 4, "max": 256, "step": 4, "live": true },
+      { "group": "selfplay", "key": "auto_lookaheads", "label": "Auto look-aheads", "type": "bool", "live": true },
+      { "group": "selfplay", "key": "lookaheads_min", "label": "Auto look-aheads: min", "type": "integer", "min": 2, "max": 256, "step": 2, "live": true },
+      { "group": "selfplay", "key": "lookaheads_max", "label": "Auto look-aheads: max", "type": "integer", "min": 4, "max": 512, "step": 4, "live": true },
+      { "group": "selfplay", "key": "probe_minutes", "label": "Look-ahead probe every (min)", "type": "integer", "min": 1, "max": 240, "step": 1, "live": true },
       { "group": "selfplay", "key": "difficulty_min", "label": "Curriculum: min difficulty", "type": "integer", "min": 1, "max": 40, "step": 1, "live": true },
       { "group": "selfplay", "key": "difficulty_max", "label": "Curriculum: max difficulty", "type": "integer", "min": 1, "max": 40, "step": 1, "live": true },
-      { "group": "selfplay", "key": "auto_curriculum", "label": "Auto curriculum: move the difficulty ceiling to keep 20–50 % of attempts solved", "type": "bool", "live": true },
+      { "group": "selfplay", "key": "auto_curriculum", "label": "Auto curriculum (20–50 % solved)", "type": "bool", "live": true },
       { "group": "selfplay", "key": "leaderboard_share", "label": "Share of leaderboard puzzles", "type": "number", "min": 0, "max": 1, "step": 0.05, "live": true },
       { "group": "selfplay", "key": "reward_percentile", "label": "Reward: beat this percentile of recent attempts", "type": "number", "min": 0.5, "max": 0.99, "step": 0.01, "live": true },
       { "group": "selfplay", "key": "w_cost", "label": "Objective weight: cost", "type": "number", "min": 0, "max": 5, "step": 0.1, "live": true },
@@ -48,7 +52,7 @@ pub fn settings_schema() -> Value {
 pub fn default_settings() -> Value {
     json!({
       "imitation": { "mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": true },
-      "selfplay": { "lookaheads": 16, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1 },
+      "selfplay": { "lookaheads": 16, "auto_lookaheads": true, "lookaheads_min": 8, "lookaheads_max": 64, "probe_minutes": 15, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1 },
       "common": { "model": "small (7M)", "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 2000000 },
       "jobs": { "hindsight_job": true, "eval_job": true }
     })

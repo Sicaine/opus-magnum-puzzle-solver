@@ -74,7 +74,7 @@ function renderPipeline(run) {
     const prog = i < cur ? 1 : i === cur ? run.stage_progress || 0 : 0;
     const kv = s === 'imitation'
       ? `<span>accuracy <b>${pct(last(run, 'accuracy'), 1)}</b></span><span>held-out <b>${pct(last(run, 'heldout_accuracy'), 1)}</b></span><span>target <b>${pct(run.settings.imitation.target_accuracy)}</b></span>`
-      : `<span>solve rate <b>${pct(last(run, 'solve_rate'))}</b></span><span>vs classical <b>${signedPct(last(run, 'gap_vs_classical'))}</b></span><span>look-aheads <b>${run.settings.selfplay.lookaheads}</b></span>`;
+      : `<span>solve rate <b>${pct(last(run, 'eval_solve_rate') ?? last(run, 'solve_rate'))}</b></span><span>vs classical <b>${signedPct(last(run, 'gap_vs_classical'))}</b></span><span>look-aheads <b>${run.settings.selfplay.auto_lookaheads ? (last(run, 'lookaheads') ?? run.settings.selfplay.lookaheads) + ' (auto)' : run.settings.selfplay.lookaheads}</b></span>`;
     const btns = [`<button class="chip ghost" data-act="group" data-g="${s}" aria-pressed="${T.group === s}">Settings</button>`];
     if (i === cur && i + 1 < stages.length) btns.push(`<button class="chip" data-act="advance">Advance to ${STAGE[stages[i + 1]].label.toLowerCase()}</button>`);
     if (i === cur) btns.push(`<button class="chip ghost" data-act="restart_stage">Restart stage</button>`);
@@ -195,7 +195,7 @@ function renderCurves(run) {
       markers.push({ x: best.step, label: `${r.name} · ${clock(l.t)} ${l.msg}` });
     }
   }
-  const isFrac = /accuracy|agreement|rate|gap|share/.test(T.series);
+  const isFrac = /accuracy|agreement|rate|gap|share|solved/.test(T.series);
   setHTML($('t-curves'), series.length ? lineChart(series, markers, (v) => isFrac ? (100 * v).toFixed(0) + '%' : (+v).toFixed(2)) : '<div class="t-empty">No data for this metric on the selected runs.</div>');
 }
 

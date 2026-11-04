@@ -139,10 +139,19 @@ held-out puzzles within 3 minutes.
 ## Self-play settings: what to tune
 
 - **Look-aheads per move** (search simulations). Every look-ahead costs one network evaluation, so time
-  per move grows about linearly with it. More look-aheads give better training targets.
-  - 16 is a good default with Gumbel search; 8 is still a policy improvement.
-  - Raise it (32–64) once self-play solves a fair share of its attempts and progress flattens.
-  - The Test button usually wants more look-aheads than training, since there speed matters less.
+  per move grows about linearly with it. More look-aheads give better training targets. With **Auto
+  look-aheads** (on by default), the trainer measures what they buy instead of guessing:
+  - Every *probe interval* (15 min) it takes up to 48 layouts from the current curriculum.
+  - It runs the current network on them greedily (deterministic) at S/2, S and 2S look-aheads.
+  - **Up** to 2S when 2S solves at least 2 more puzzles (or 5 %), or finds Sums at least 2 % lower on
+    3+ puzzles solved by all three settings.
+  - **Down** to S/2 when it solves as many and is no worse on Sums, and only if S solves anything and 2S
+    shows no gain. Without evidence nothing changes.
+  - The value stays within *min/max*. *Look-aheads per move* is the start value.
+  - Each probe is logged in the change log with its numbers. `lookaheads` and `probe_solved_<S>` are
+    plotted.
+  - Turn it off to set the value by hand (16 is a good default; 8 is still a policy improvement).
+  - The Test button has its own look-ahead field, which usually wants more than training.
 - **Auto curriculum** (on by default). Every 100 self-play attempts on generated puzzles, the difficulty
   ceiling moves one step to keep 20–50 % of attempts solved, within your difficulty min/max.
   - Too hard: almost every episode ends at −1, and the network learns little.

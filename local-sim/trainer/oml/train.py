@@ -37,7 +37,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
-    "selfplay": {"lookaheads": 16, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1},
+    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_min": 8, "lookaheads_max": 64, "probe_minutes": 15, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1},
     "common": {"model": "small (7M)", "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 2000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
@@ -154,6 +154,9 @@ class Trainer:
         self.weights_version = 0
         self.micro = 0
         self.cur_hi = None
+        self.la_auto = None
+        self.last_probe = now()  # first probe one interval after start: let self-play warm up
+        self.probe_log = None
         self.cur_window: list[bool] = []
         self.tests_wanted: dict[str, dict] = {}
         self.tests_started: set[str] = set()
@@ -485,10 +488,100 @@ class Trainer:
         if not self.sp:
             return
         sp = self.settings["selfplay"]
-        self.sp.set_sims(int(sp["lookaheads"]))
+        self.sp.set_sims(self.lookaheads())
         self.sp.set_alpha(float(sp["reward_percentile"]))
         self.sp.set_objective(float(sp["w_cost"]), float(sp["w_cycles"]), float(sp["w_area"]))
         self.sp.set_weights(self.task_weights())
+
+    # ------------------------------------------------------------------ auto look-aheads
+    def lookaheads(self):
+        """Look-aheads used by self-play and evaluation: the setting, or the auto value within its bounds."""
+        sp = self.settings["selfplay"]
+        if not sp.get("auto_lookaheads", True):
+            return int(sp["lookaheads"])
+        lo = int(sp.get("lookaheads_min", 8))
+        hi = max(lo, int(sp.get("lookaheads_max", 64)))
+        if self.la_auto is None:
+            self.la_auto = int(sp["lookaheads"])
+        self.la_auto = max(lo, min(hi, self.la_auto))
+        return self.la_auto
+
+    def greedy_pass(self, model, tasks, sims):
+        """One deterministic (greedy) episode per task; best Sum per puzzle, plus time and network calls."""
+        t0, evals = now(), 0
+        sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
+        best: dict[str, int] = {}
+        while not self.quit:
+            n = sp.advance()
+            if n:
+                logits, values = self.infer(model, self.dev_inf, sp.pending(self.max_tok))
+                sp.feed(logits.tobytes(), values.tobytes())
+                evals += n
+            for f in json.loads(sp.drain(None, False)):
+                if f["outcome"]["ok"]:
+                    best[f["task"]] = min(best.get(f["task"], 1 << 30), f["outcome"]["sum"])
+            if n == 0 and json.loads(sp.stats())["active"] == 0:
+                break
+        return best, now() - t0, evals
+
+    def run_probe(self):
+        """Measure what look-aheads buy: the same curriculum tasks, current weights, greedy search at S/2,
+        S and 2S. More look-aheads must solve clearly more puzzles (2+, or 5 %) or find clearly lower Sums
+        (-2 % median on 3+ puzzles all settings solve); fewer are taken only when they are no worse and the
+        current setting solves something (no evidence, no change)."""
+        sp = self.settings["selfplay"]
+        S = self.lookaheads()
+        lo, hi = int(sp.get("lookaheads_min", 8)), max(int(sp.get("lookaheads_min", 8)), int(sp.get("lookaheads_max", 64)))
+        cands = sorted({max(lo, S // 2), S, min(hi, S * 2)})
+        w = self.task_weights()
+        pool = [t for t, x in zip(self.sp_tasks, w) if x > 1e-5]
+        rng = random.Random(self.step)
+        tasks = rng.sample(pool, min(len(pool), self.a.probe_tasks))
+        if len(tasks) < 8 or len(cands) < 2:
+            return
+        with self.lock:
+            self.eval_model.load_state_dict(self.model.state_dict())
+        res = {s: self.greedy_pass(self.eval_model, tasks, s) for s in cands}
+        if self.quit:
+            return
+        puzzles = {self.task_pid[t] for t in tasks}
+        solve = {s: len(res[s][0]) / len(puzzles) for s in cands}
+        common = set.intersection(*(set(res[s][0]) for s in cands))
+
+        def med_sum(s):
+            return statistics.median(res[s][0][p] for p in common) if common else None
+
+        n_sol = {s: len(res[s][0]) for s in cands}
+        need = max(2, round(0.05 * len(puzzles)))  # one puzzle is noise
+
+        def better(a, b):  # does a beat b clearly?
+            if n_sol[a] >= n_sol[b] + need:
+                return True
+            ma, mb = med_sum(a), med_sum(b)
+            return n_sol[a] >= n_sol[b] and len(common) >= 3 and ma <= mb * 0.98
+
+        def no_worse(a, b):  # only with evidence: b must solve something
+            if n_sol[b] == 0 or n_sol[a] < n_sol[b]:
+                return False
+            ma, mb = med_sum(a), med_sum(b)
+            return len(common) >= 1 and ma <= mb * 1.01
+
+        new = S
+        up, down = max(cands), min(cands)
+        if up > S and better(up, S):
+            new = up
+        elif down < S and no_worse(down, S) and n_sol[up] <= n_sol[S]:  # hold when more look-aheads hint at gains
+            new = down
+        summary = ", ".join(f"{s}: {solve[s]:.0%} solved" + (f", median Sum {med_sum(s):.0f}" if common else "") + f" ({res[s][1]:.0f}s)" for s in cands)
+        self.probe_log = {"t": now(), "lookaheads": cands, "solve": [solve[s] for s in cands], "seconds": [res[s][1] for s in cands]}
+        for s in cands:
+            self.ema.v[f"probe_solved_{s}"] = solve[s]
+        if new != S:
+            self.la_auto = new
+            self.apply_selfplay_settings()
+            self.log(f"auto look-aheads {S} -> {new} (probe on {len(puzzles)} puzzles: {summary})")
+        else:
+            self.log(f"auto look-aheads stay at {S} (probe on {len(puzzles)} puzzles: {summary})")
 
     def actor(self):
         last_drain, last_sync = now(), 0.0
@@ -632,6 +725,13 @@ class Trainer:
                 self.tests_started.add(todo[0]["id"])
                 self.run_test(todo[0])
                 continue
+            # an overdue look-ahead probe goes before the (frequent) automatic evaluation
+            sp = self.settings["selfplay"]
+            if (sp.get("auto_lookaheads", True) and self.stage == "selfplay" and self.status == "running"
+                    and now() - self.last_probe > 60 * float(sp.get("probe_minutes", 15))):
+                self.last_probe = now()
+                self.run_probe()
+                continue
             cid = self.eval_due
             if cid:
                 self.eval_due = False
@@ -722,7 +822,7 @@ class Trainer:
         with self.lock:
             self.eval_model.load_state_dict(self.model.state_dict())
         t0 = now()
-        sims = int(self.settings["selfplay"]["lookaheads"])
+        sims = self.lookaheads()
         sp = om.SelfPlay(self.lib, self.eval_tasks, min(256, len(self.eval_tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
         best: dict[str, dict] = {}
         while not self.quit:
@@ -851,6 +951,8 @@ class Trainer:
     def metrics(self):
         m = {k: v for k, v in self.ema.v.items() if v is not None and math.isfinite(v)}
         m["lr"] = self.lr()
+        if self.stage == "selfplay":
+            m["lookaheads"] = float(self.lookaheads())
         if self.stage == "selfplay" and self.settings["selfplay"].get("auto_curriculum", True):
             m["curriculum_ceiling"] = float(self.curriculum_ceiling())
         if self.recent:
@@ -969,6 +1071,7 @@ def main(argv=None):
     p.add_argument("--eval-layouts", type=int, default=0)
     p.add_argument("--eval-lb", type=int, default=24, help="held-out leaderboard puzzles in the evaluation")
     p.add_argument("--classical-ms", type=int, default=0)
+    p.add_argument("--probe-tasks", type=int, default=48, help="layouts in each auto look-ahead probe")
     p.add_argument("--sync-every", type=float, default=10.0, help="seconds between weight copies to the inference model")
     p.add_argument("--report-every", type=float, default=2.0)
     p.add_argument("--duration", type=float, default=0, help="stop after this many seconds (0 = run until interrupted)")

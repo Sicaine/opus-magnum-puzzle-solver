@@ -95,8 +95,11 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
    - the PASS_THROUGH_ALLOY tournament puzzle, whose rules we don't reproduce.
 
    Any candidate record must be confirmed with omsim (`local-sim/data/omsim`) before it counts.
-6. **Look-ahead tuning.** It's manual (see the trainer README). An automatic schedule (raise when the solve
-   rate plateaus) or population-based training would be the next step.
+6. **Look-ahead tuning.** Auto look-aheads (periodic greedy probes at S/2, S, 2S on curriculum tasks; see the
+   trainer README) is implemented. It was tested on CPU only, with a tiny model, so it has not yet been
+   seen moving the value on a strong network. Check the probe lines in the change log on the GPU box. If
+   the probes are too noisy, raise `--probe-tasks` (default 48). The next step would be population-based
+   training over lr, reward percentile and look-aheads.
 
 ## Repository conventions
 

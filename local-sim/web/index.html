@@ -175,7 +175,7 @@ footer.about b { color: var(--ink); font-weight: 600; }
 .t-field input, .t-field select { font: inherit; color: var(--ink); padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 .t-field input[type=checkbox] { align-self: flex-start; accent-color: var(--accent); width: 18px; height: 18px; }
 .t-field.changed input, .t-field.changed select { border-color: var(--brass); }
-.tag { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; border-radius: 99px; padding: 0 6px; border: 1px solid var(--line); }
+.tag { flex-shrink: 0; white-space: nowrap; align-self: flex-start; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; border-radius: 99px; padding: 0 6px; border: 1px solid var(--line); }
 .tag.live { color: var(--good); border-color: var(--good); }
 .tag.restart { color: var(--warn); border-color: var(--warn); }
 .t-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
