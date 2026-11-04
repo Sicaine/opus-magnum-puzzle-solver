@@ -144,12 +144,95 @@ section.panel { background: var(--panel); border: 1px solid var(--line); border-
 footer.about { margin-top: 16px; color: var(--muted); font-size: 12.5px; max-width: 900px; }
 footer.about b { color: var(--ink); font-weight: 600; }
 .toast { position: fixed; right: max(16px, env(safe-area-inset-right, 0px)); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); background: var(--ink); color: var(--bg); padding: 8px 14px; border-radius: 6px; font-size: 13px; }
+
+/* ---------- tabs + training */
+.tabs { margin-right: auto; }
+#training { display: flex; flex-direction: column; gap: 14px; }
+#training[hidden] { display: none !important; }
+.t-status { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.t-status select { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; border: 1px solid var(--line); border-radius: 99px; padding: 3px 10px; background: var(--panel); }
+.badge.ok { border-color: var(--good); color: var(--good); }
+.badge.bad { border-color: var(--bad); color: var(--bad); }
+.badge.warn { border-color: var(--warn); color: var(--warn); }
+.t-pipeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; align-items: stretch; }
+.stage { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; text-align: left; position: relative; }
+.stage[aria-current="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.stage .st-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.stage .st-name { font-weight: 600; }
+.stage .st-num { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.stage .st-kv { display: flex; flex-wrap: wrap; gap: 4px 14px; font-family: var(--font-mono); font-size: 12px; }
+.stage .st-kv b { font-weight: 500; color: var(--ink); }
+.stage .st-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; }
+.bar { height: 6px; background: var(--grid); border-radius: 99px; overflow: hidden; }
+.bar > i { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
+.stage.jobs .job { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; }
+.t-settings { padding: 12px; }
+.t-settings h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+.t-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px 18px; }
+.t-field { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; color: var(--muted); }
+.t-field .lbl { display: flex; justify-content: space-between; gap: 8px; }
+.t-field input, .t-field select { font: inherit; color: var(--ink); padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.t-field input[type=checkbox] { align-self: flex-start; accent-color: var(--accent); width: 18px; height: 18px; }
+.t-field.changed input, .t-field.changed select { border-color: var(--brass); }
+.tag { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; border-radius: 99px; padding: 0 6px; border: 1px solid var(--line); }
+.tag.live { color: var(--good); border-color: var(--good); }
+.tag.restart { color: var(--warn); border-color: var(--warn); }
+.t-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.t-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 1000px) { .t-grid { grid-template-columns: minmax(0, 1fr); } }
+.t-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.t-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.t-runs { padding: 0 12px 12px; }
+.t-chart { padding: 6px 12px 8px; }
+.t-chart svg { width: 100%; height: auto; display: block; }
+.gpu { padding: 10px 12px; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
+.gpu:last-child { border-bottom: 0; }
+.gpu .g-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gpu .g-role { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.gpu .g-kv { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 14px; font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.gpu .g-kv b { color: var(--ink); font-weight: 500; }
+.gpu svg, .tile svg { grid-column: 1 / -1; width: 100%; height: 34px; display: block; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+.tile { padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); }
+.t-records { list-style: none; margin: 0; padding: 8px 12px 12px; font-size: 12.5px; display: flex; flex-direction: column; gap: 4px; }
+.tile small { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.tile b { font-family: var(--font-mono); font-size: 17px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.t-table-wrap { overflow-x: auto; }
+table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.t-table th, .t-table td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.t-table th { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
+.t-table td.num { font-family: var(--font-mono); text-align: right; }
+.t-table tr[aria-selected="true"] td { background: var(--bg); }
+.t-table button { font-size: 12px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 5px; background: transparent; }
+.t-sample { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 10px; padding: 10px 12px; align-items: start; }
+@media (max-width: 720px) { .t-sample { grid-template-columns: minmax(0, 1fr); } }
+#t-cv { width: 100%; aspect-ratio: 4 / 3; display: block; }
+.top3 { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+.top3 .row { display: grid; grid-template-columns: 26px minmax(0, 1fr) 44px; gap: 6px; align-items: center; }
+.top3 .ins { font-family: var(--font-mono); text-align: center; border: 1px solid var(--line); border-radius: 4px; }
+.top3 .row.taken .ins { background: var(--ink); color: var(--bg); }
+.mix { display: flex; height: 14px; border-radius: 4px; overflow: hidden; margin: 10px 12px 6px; }
+.mix i { display: block; height: 100%; }
+.t-kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; padding: 4px 12px 12px; font-size: 12.5px; }
+.t-kv dt { color: var(--muted); }
+.t-kv dd { margin: 0; font-family: var(--font-mono); }
+.t-log { list-style: none; margin: 0; padding: 4px 0; max-height: 320px; overflow-y: auto; font-size: 12.5px; }
+.t-log li { padding: 5px 12px; display: grid; grid-template-columns: 62px 64px minmax(0, 1fr); gap: 8px; border-bottom: 1px solid var(--line); }
+.t-log li:last-child { border-bottom: 0; }
+.t-log time { font-family: var(--font-mono); color: var(--muted); }
+.t-log .k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.t-empty { padding: 14px 12px; color: var(--muted); font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 
 <header class="top">
   <div class="brand"><h1>Opus Lab</h1><span>local · solvers on every core of this machine</span></div>
-  <div class="controls">
+  <div class="seg tabs" role="tablist" aria-label="View">
+    <button id="tab-race" role="tab" aria-pressed="true">Race</button>
+    <button id="tab-train" role="tab" aria-pressed="false">Training</button>
+  </div>
+  <div class="controls race-only">
     <button class="btn primary" id="run">Start</button>
     <div class="seg" role="group" aria-label="What the solvers work on">
       <button id="mode-focus" aria-pressed="true">This puzzle</button>
@@ -163,9 +246,9 @@ footer.about b { color: var(--ink); font-weight: 600; }
   </div>
 </header>
 
-<section class="ctrl" id="panel" aria-label="Control panel"></section>
+<section class="ctrl race-only" id="panel" aria-label="Control panel"></section>
 
-<main class="bench">
+<main class="bench race-only">
   <section class="panel shelf" aria-label="Puzzles">
     <div class="panel-head"><h2>Puzzles</h2><div class="tally" id="tally"></div></div>
     <div class="setbar"><span class="note" id="setnote"></span><label class="note"><input type="checkbox" id="unsup"> show puzzles that can't be simulated yet</label></div>
@@ -197,9 +280,29 @@ footer.about b { color: var(--ink); font-weight: 600; }
   </section>
 </main>
 
-<footer class="about">
+<section id="training" hidden aria-label="Training">
+  <div class="t-status" id="t-status"></div>
+  <div class="t-pipeline" id="t-pipeline"></div>
+  <div class="t-settings panel" id="t-settings"></div>
+  <div class="t-grid">
+    <div class="t-col">
+      <section class="panel"><div class="panel-head"><h2>Learning curves</h2><div class="t-chips" id="t-series"></div></div><div class="t-chart" id="t-curves"></div><div class="t-chips t-runs" id="t-runs"></div></section>
+      <section class="panel"><div class="panel-head"><h2>Results</h2><span class="note" id="t-results-note"></span></div><div id="t-results"></div></section>
+      <section class="panel"><div class="panel-head"><h2>Live look inside</h2><span class="note" id="t-sample-note"></span></div><div class="t-sample"><canvas id="t-cv"></canvas><div id="t-top"></div></div></section>
+    </div>
+    <div class="t-col">
+      <section class="panel"><div class="panel-head"><h2>Hardware</h2><span class="note" id="t-hw-note"></span></div><div id="t-hw"></div></section>
+      <section class="panel"><div class="panel-head"><h2>Throughput</h2></div><div id="t-tp"></div></section>
+      <section class="panel"><div class="panel-head"><h2>Data</h2></div><div id="t-data"></div></section>
+      <section class="panel"><div class="panel-head"><h2>Change log</h2></div><ol class="t-log" id="t-log"></ol></section>
+    </div>
+  </div>
+</section>
+
+<footer class="about race-only">
   <p><b>Local mode.</b> The Rust server (<span class="mono">opus-lab serve</span>) runs every enabled solver on a pool of worker threads sized to the cores this process may use; several threads of one solver search independently with different seeds, and toggling solvers never resets their progress. Results are saved next to the server (<span class="mono">opus-lab-results.json</span>) and handed back to the solvers on restart. This page only replays solutions (with the same engine as the browser version) and sends control changes. <b>Download .solution</b> gives a file the game can load.</p>
 </footer>
 
 <script src="/engine.js"></script>
 <script src="/app.js"></script>
+<script src="/train.js"></script>

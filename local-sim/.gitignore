@@ -1,3 +1,4 @@
 target/
 opus-lab-results.json
 *.tmp
+opus-lab-training.json

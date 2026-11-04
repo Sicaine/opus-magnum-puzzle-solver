@@ -32,6 +32,34 @@ replicas start from the best known result.
 `opus-lab-results.json` every 5 s and on Ctrl-C, and handed back to the solvers on the next start
 (only onto an identical puzzle). *Download .solution* gives a file the game can load.
 
+## Training tab
+The page has two tabs: **Race** (the solvers) and **Training** (the learned solver from
+[docs/RL_DESIGN.md](docs/RL_DESIGN.md)). The Training tab shows:
+
+* the **pipeline**: *Imitation* (warm start) → *Self-play* (AlphaZero-style), each with status, progress
+  toward its finish criterion and key numbers, plus the background jobs (hindsight data, evaluation);
+* **editable settings** per stage and for both stages — *live* ones reach the trainer at its next check-in,
+  *on restart* ones (model size, GPU roles, batch, replay buffer) wait for "Restart stage";
+* run controls: start / pause / stop, advance to the next stage, **branch** a new run from any checkpoint,
+  and **use a checkpoint for the neural solver**;
+* **hardware**: each GPU (NVML: utilisation, memory, temperature, power, 10-minute history) and CPU/RAM;
+* **throughput** (network evaluations, self-play attempts, training steps, samples, hindsight examples);
+* **learning curves** per run (training solid, held-out dashed) with markers for every setting or stage change;
+* **results** per checkpoint on held-out puzzles (solve rate, Sum gap to the classical solvers and to the
+  leaderboard record) and new records (only after omsim confirms them);
+* a **live look inside**: a sample attempt replayed on the board with the network's top-3 next
+  instructions and value estimate each cycle; the data mix; and a change log.
+
+The server keeps the desired state and the trainer checks in every few seconds
+([docs/TRAINER_PROTOCOL.md](docs/TRAINER_PROTOCOL.md)); training state is saved to
+`opus-lab-training.json` (`--training-data` to change). Until the real trainer exists, try the tab with
+the simulated one (all its numbers are synthetic and labelled as such):
+```bash
+python3 tools/fake-trainer.py --server http://127.0.0.1:8080 --speed 20
+```
+GPU monitoring loads NVIDIA's NVML at runtime: on a machine without NVIDIA drivers the tab says
+"no GPU detected" and shows GPUs only if a trainer reports them.
+
 ## Benchmarks
 ```bash
 cargo run --release -- simbench                                   # raw simulator speed, 1 thread vs all

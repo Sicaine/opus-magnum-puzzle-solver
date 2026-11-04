@@ -8,7 +8,9 @@
 //! serves the web UI; `bench` solves a puzzle set in parallel (one puzzle per core) and prints the
 //! results; `simbench` measures raw simulator speed.
 
+mod gpu;
 mod pool;
+mod train;
 
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
@@ -26,10 +28,11 @@ use std::time::Instant;
 
 const INDEX_HTML: &str = include_str!("../../web/index.html");
 const APP_JS: &str = include_str!("../../web/app.js");
+const TRAIN_JS: &str = include_str!("../../web/train.js");
 const ENGINE_JS: &str = include_str!("../../../src/engine.js");
 const LEADERBOARD_JSON: &str = include_str!("../../../src/leaderboard.json");
 
-struct App { pool: Arc<Pool>, meta: HashMap<String, serde_json::Value>, rate: Mutex<(Instant, u64, f64)> }
+struct App { pool: Arc<Pool>, meta: HashMap<String, serde_json::Value>, rate: Mutex<(Instant, u64, f64)>, training: Arc<train::Training>, hw: Arc<gpu::HwMon> }
 
 fn arg(args: &[String], name: &str) -> Option<String> { args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned()) }
 
@@ -82,10 +85,18 @@ async fn serve(args: &[String]) {
     }
     pool.reschedule();
     pool.start_workers();
-    let app = Arc::new(App { pool: pool.clone(), meta, rate: Mutex::new((Instant::now(), 0, 0.0)) });
+    let tdata = arg(args, "--training-data").unwrap_or_else(|| "opus-lab-training.json".into());
+    let training = Arc::new(train::Training::new(Some(tdata.clone().into())));
+    { let t = training.clone(); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(5)); t.save(); }); }
+    let hw = gpu::HwMon::start();
+    let app = Arc::new(App { pool: pool.clone(), meta, rate: Mutex::new((Instant::now(), 0, 0.0)), training: training.clone(), hw });
     let router = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
         .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], APP_JS) }))
+        .route("/train.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], TRAIN_JS) }))
+        .route("/api/train/state", get(api_train_state))
+        .route("/api/train/control", post(api_train_control))
+        .route("/api/train/report", post(api_train_report))
         .route("/engine.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], ENGINE_JS) }))
         .route("/api/info", get(api_info))
         .route("/api/puzzle", get(api_puzzle))
@@ -101,7 +112,8 @@ async fn serve(args: &[String]) {
     println!("opus-lab: {} cores detected, {} worker threads, {} saved results restored from {data}", pool.cores, pool.threads_in_use(), restored);
     println!("open http://{addr}");
     let p2 = pool.clone();
-    axum::serve(listener, router).with_graceful_shutdown(async move { let _ = tokio::signal::ctrl_c().await; p2.stop(); println!("saved; bye"); }).await.unwrap();
+    let t2 = training.clone();
+    axum::serve(listener, router).with_graceful_shutdown(async move { let _ = tokio::signal::ctrl_c().await; p2.stop(); t2.mark(); t2.save(); println!("saved; bye"); }).await.unwrap();
 }
 
 // ---------------------------------------------------------------- API
@@ -202,6 +214,19 @@ async fn api_solution(State(app): State<Arc<App>>, Query(q): Query<SolQ>) -> Res
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
+
+// ---------------------------------------------------------------- training
+async fn api_train_state(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    let (gpus, sys) = app.hw.view();
+    let mut v = app.training.view(gpus);
+    v["system"] = sys;
+    v["cores"] = app.pool.cores.into();
+    Json(v)
+}
+async fn api_train_control(State(app): State<Arc<App>>, Json(a): Json<serde_json::Value>) -> Response {
+    match app.training.control(&a) { Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(), Err(e) => (StatusCode::BAD_REQUEST, e).into_response() }
+}
+async fn api_train_report(State(app): State<Arc<App>>, Json(r): Json<serde_json::Value>) -> Json<serde_json::Value> { Json(app.training.report(&r)) }
 
 // ---------------------------------------------------------------- CLI benchmarks
 fn bench(args: &[String]) {

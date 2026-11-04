@@ -9,7 +9,7 @@ const store = { get(k, d) { try { const v = localStorage.getItem(k); return v ==
 const FAM_NAMES = { planner: 'Planner', evolution: 'Evolution', hybrid: 'Hybrid', nrpa: 'Monte Carlo' };
 let RUNNERS = {}, FAMILIES = [];
 const S = {
-  info: null, sets: {}, set: 'lb', sel: store.get('opuslab.local.sel', null), full: {}, results: {}, stats: {}, listSums: {},
+  tab: 'race', info: null, sets: {}, set: 'lb', sel: store.get('opuslab.local.sel', null), full: {}, results: {}, stats: {}, listSums: {},
   running: true, mode: 'focus', enabled: {}, lineupIds: [], compare: null, view: 'best', threads: 0, threadsInUse: 0, cores: 0,
   rate: 0, busy: 0, uptime: 0, saved: 0, showUnsupported: store.get('opuslab.local.unsup', false),
   play: { frames: null, rt: null, t: 0, playing: true, last: 0, key: null, sol: null, score: null, via: '' },
@@ -280,7 +280,7 @@ function highlightTape(cycle) {
 }
 
 // ---------------------------------------------------------------- canvas board
-const cv = $('cv'), ctx = cv.getContext('2d');
+const mainCv = $('cv'); let cv = mainCv, ctx = cv.getContext('2d');
 function computeBounds(rt, frames, sol) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   const add = (u, v) => { const [x, y] = OM.toXY(u, v); minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); };
@@ -400,10 +400,22 @@ function draw() {
     ctx.fillStyle = c.text; ctx.font = `500 ${Math.max(8, ar * 0.8)}px IBM Plex Mono, monospace`; ctx.fillText(OM.EL_INFO[a.el].sym, x, y + 0.5);
   }
   ctx.textBaseline = 'alphabetic';
-  $('cyc').textContent = `cycle ${f.cycle} / ${P.score ? P.score.cycles : total} · outputs ${f.out.reduce((s, x) => s + x, 0)}`;
-  highlightTape(f.cycle);
+  if (cv === mainCv) {
+    $('cyc').textContent = `cycle ${f.cycle} / ${P.score ? P.score.cycles : total} · outputs ${f.out.reduce((s, x) => s + x, 0)}`;
+    highlightTape(f.cycle);
+  }
 }
 function hexPath(x, y, r) { ctx.beginPath(); for (let i = 0; i < 6; i++) { const a = Math.PI / 6 + i * Math.PI / 3; const px = x + r * Math.cos(a), py = y + r * Math.sin(a); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); } ctx.closePath(); }
+// draw a replay onto another canvas (used by the Training tab)
+function drawOn(canvas, play) {
+  const sc = cv, sx = ctx, sp = S.play;
+  cv = canvas; ctx = canvas.getContext('2d'); S.play = play;
+  try { draw(); } finally { cv = sc; ctx = sx; S.play = sp; }
+}
+function makePlay(p, sol) {
+  const ev = OM.evaluate(p, sol, { record: true });
+  return { frames: ev.rec, rt: ev.rt, sol, score: ev.ok ? ev.score : null, t: 0, playing: true, last: 0, bounds: computeBounds(ev.rt, ev.rec, sol) };
+}
 function frameLoop(ts) {
   const P = S.play; const dt = P.last ? Math.min(0.1, (ts - P.last) / 1000) : 0; P.last = ts;
   if (P.frames && P.playing) { P.t += dt * (+$('speed').value); if (P.t >= P.frames.length + 0.6) P.t = 0; }
@@ -451,6 +463,21 @@ function renderPanel() {
 }
 function renderAll() { renderPanel(); renderList(); renderRecipe(); renderRace(); refreshPlayback(true); }
 
+// ---------------------------------------------------------------- tabs
+function setTab(t) {
+  S.tab = t;
+  $('tab-race').setAttribute('aria-pressed', t === 'race'); $('tab-train').setAttribute('aria-pressed', t === 'training');
+  for (const el of document.querySelectorAll('.race-only')) el.hidden = t !== 'race';
+  $('training').hidden = t !== 'training';
+  if (location.hash !== (t === 'training' ? '#training' : '')) history.replaceState(null, '', t === 'training' ? '#training' : location.pathname);
+  if (window.OLTrain) window.OLTrain.visible(t === 'training');
+  if (t === 'race') { poll(); draw(); }
+}
+$('tab-race').onclick = () => setTab('race');
+$('tab-train').onclick = () => setTab('training');
+window.addEventListener('hashchange', () => setTab(location.hash === '#training' ? 'training' : 'race'));
+window.OL = { drawOn, makePlay, api, esc, fmt, toast, css, molSVG, TAPE_GLYPH, summaryOf, loadFull, full: S.full, state: S };
+
 // ---------------------------------------------------------------- controls
 $('run').onclick = () => control({ running: !S.running });
 $('mode-focus').onclick = () => control({ mode: 'focus' });
@@ -497,6 +524,7 @@ window.addEventListener('resize', () => draw());
   if (S.sel) { await loadFull(S.sel); const st = await api('/api/state'); if (S.sel !== st.config.focus) control({ focus: S.sel }); }
   renderAll();
   requestAnimationFrame(frameLoop);
-  setInterval(poll, 700);
+  setInterval(() => { if (S.tab === 'race') poll(); }, 700);
+  setTab(location.hash === '#training' ? 'training' : 'race');
 })();
 })();
