@@ -119,6 +119,16 @@ impl Library {
         }
         Ok(names)
     }
+    /// Run a classical solver on one puzzle for `ms`; its best solution as JSON {"sum", "solution"}, or None.
+    fn solve(&self, py: Python<'_>, puzzle_id: &str, runner: &str, ms: f64, seed: u32) -> PyResult<Option<String>> {
+        let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let Some(mut s) = om_core::solvers::make_solver(runner, &p, seed) else { return Err(err(format!("unknown runner {runner}"))) };
+        Ok(py.allow_threads(|| {
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs_f64() * 1000.0 < ms { s.iterate(50.0); }
+            s.base().best.as_ref().map(|b| json!({ "sum": b.score.sum, "solution": b.sol }).to_string())
+        }))
+    }
     /// Reachability of a task's layout: [inputs, outputs, bonder, unbonder, projection].
     fn task_reach(&self, name: &str) -> PyResult<Vec<bool>> {
         let g = self.inner.read().unwrap();
@@ -283,6 +293,37 @@ impl Replay {
             }
         }
         Ok(json!({ "added": added, "skipped": skipped }).to_string())
+    }
+
+    /// Solutions from `oml.demos` (one JSON object per line: pid, rid, sum, solution) as solver
+    /// demonstrations. Value target: rank by Sum among the puzzle's solutions, as for leaderboard
+    /// records. Each layout becomes a task `solver:<puzzle>:<runner>`. Puzzles in `holdout` are skipped.
+    fn add_solver_file(&self, lib: &Library, path: &str, holdout: Vec<String>, max_len: u32) -> PyResult<String> {
+        let text = std::fs::read_to_string(path).map_err(err)?;
+        let rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let mut sums: HashMap<String, Vec<f64>> = HashMap::new();
+        for r in &rows { if let (Some(p), Some(s)) = (r["pid"].as_str(), r["sum"].as_f64()) { sums.entry(p.to_string()).or_default().push(s); } }
+        for v in sums.values_mut() { v.sort_by(|a, b| a.total_cmp(b)); }
+        let (mut added, mut skipped, mut with_end) = (0, 0, 0);
+        let mut g = lib.inner.write().unwrap();
+        let mut replay = self.inner.lock().unwrap();
+        for r in &rows {
+            let (pid, rid, sum) = (r["pid"].as_str().unwrap_or_default(), r["rid"].as_str().unwrap_or("?"), r["sum"].as_f64().unwrap_or(0.0));
+            let Some(p) = g.puzzles.get(pid).cloned() else { skipped += 1; continue };
+            if holdout.iter().any(|h| h == pid) { skipped += 1; continue; }
+            let Ok(sol) = serde_json::from_value::<Solution>(r["solution"].clone()) else { skipped += 1; continue };
+            let v = &sums[pid];
+            let value = if v.len() <= 1 { 1.0 } else { 1.0 - 1.5 * v.partition_point(|&x| x < sum) as f32 / (v.len() - 1) as f32 };
+            match demo_from_solution(&p.id, &p, &sol, max_len, value, SRC_SOLVER) {
+                Ok(ep) => {
+                    g.tasks.insert(format!("solver:{pid}:{rid}"), ep.task.clone());
+                    if ep.exec.last() == Some(&b'!') { with_end += 1; }
+                    replay.push(ep); added += 1;
+                }
+                Err(_) => skipped += 1,
+            }
+        }
+        Ok(json!({ "added": added, "skipped": skipped, "with_end": with_end, "puzzles": sums.len() }).to_string())
     }
 
     /// One solution (JSON) as a demonstration with the given value target and source

@@ -117,6 +117,9 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
 
 ## Open problems and next steps (in priority order)
 
+Sampled layouts are now filtered for reach (run-5), and `oml.demos` builds solver demonstrations for all
+training puzzles; a trainer restart picks up `runs/solver-demos.jsonl`.
+
 Start with `local-sim/docs/RL_REVIEW.md`: most sampled layouts at difficulty 5 cannot reach both cells of a
 two-cell glyph. Its ranked changes are not applied yet, and they should come before more teacher work or
 look-aheads. It disagrees with item 1 below on the cause of the wall; it has the better evidence.

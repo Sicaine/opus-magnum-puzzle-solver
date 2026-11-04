@@ -109,6 +109,13 @@ Held out from all training:
 - every 5th leaderboard puzzle (stable split by id);
 - the generated set with seed 7, the one shown in the Race tab.
 
+## Solver demonstrations
+
+`python -m oml.demos --threads 12` (from `trainer/`, after `source ../env.sh`) runs Width, Planner, Hybrid and
+Evolution on every training puzzle and appends each machine to `runs/solver-demos.jsonl`. Stopping is safe:
+the next run skips finished work. Held-out puzzles are never solved. The trainer loads the file when it
+starts, ranks each puzzle's machines by Sum for the value target, and adds every layout as a self-play task.
+
 ## Profiles
 
 | | `cpu-smoke` | `2x4090` |

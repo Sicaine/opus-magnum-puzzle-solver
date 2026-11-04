@@ -31,7 +31,7 @@ import torch
 import om
 
 from .client import Client
-from .data import batch_tensors, obs_tensors
+from .data import batch_tensors, is_holdout_lb, obs_tensors
 from .model import SIZES, Net, losses, n_params
 
 HERE = Path(__file__).resolve().parent
@@ -208,8 +208,7 @@ class Trainer:
             lib.add_generated(s, 24)
         self.puzzles = {p["id"]: p for p in json.loads(lib.puzzles_json())}
         lb_ids = sorted(i for i in self.puzzles if i.startswith("lb:"))
-        # 20 % of the leaderboard puzzles never appear in training (stable split by id)
-        self.holdout_lb = [i for i in lb_ids if sum(map(ord, i)) % 5 == 0]
+        self.holdout_lb = [i for i in lb_ids if is_holdout_lb(i)]
         self.train_lb = [i for i in lb_ids if i not in self.holdout_lb]
         eval_gen = [f"g{EVAL_GEN_SEED}-{i}" for i in range(1, 25)][: prof.get("eval_gen", 24)]
         self.eval_gen = [i for i in eval_gen if i in self.puzzles]
@@ -236,6 +235,9 @@ class Trainer:
                 self.log(f"solver results: {self.replay.add_results(lib, str(tmp), a.max_len)}")
             except Exception as e:
                 self.log(f"could not read {results}: {e}")
+        demos = Path(a.solver_demos or self.out / "solver-demos.jsonl")
+        if demos.exists():
+            self.log(f"solver demonstrations: {self.replay.add_solver_file(lib, str(demos), self.holdout_lb + self.holdout_gen, a.max_len)}")
         n0 = a.hindsight_init if a.hindsight_init is not None else prof.get("hindsight_init", 20000)
         if n0:
             t = now()
@@ -1121,6 +1123,7 @@ def main(argv=None):
     p.add_argument("--leaderboard-repo", default=None, help="clone of github.com/zachtronics-leaderboards/om-leaderboard")
     p.add_argument("--leaderboard-json", default=None, help="default: <repo>/src/leaderboard.json")
     p.add_argument("--results", default=None, help="opus-lab-results.json from the server (classical solutions)")
+    p.add_argument("--solver-demos", default=None, help="solutions from oml.demos (default: <out>/solver-demos.jsonl when it exists)")
     p.add_argument("--out", default=os.environ.get("OML_RUNS") or str(REPO / "local-sim" / "runs"), help="checkpoints, exports, solutions (default: local-sim/runs)")
     p.add_argument("--stage", default="imitation", choices=["imitation", "selfplay"], help="offline start stage")
     p.add_argument("--set", action="append", help="offline setting override, e.g. imitation.lr=0.001")

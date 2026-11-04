@@ -5,6 +5,11 @@ import numpy as np
 import torch
 
 
+def is_holdout_lb(pid: str) -> bool:
+    """20 % of the leaderboard puzzles never appear in training (stable split by id)."""
+    return sum(map(ord, pid)) % 5 == 0
+
+
 def obs_tensors(n, toks, pos, ntok, mask, max_tok: int, n_slots: int, n_act: int, device):
     """Observation part of a batch -> (toks long [n,T,S], pos float [n,T,2], ntok long [n], mask bool [n,A]).
     T is cut to the longest observation in the batch."""
