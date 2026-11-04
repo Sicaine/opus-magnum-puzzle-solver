@@ -125,8 +125,9 @@ impl Tree {
         let Some((path, leaf)) = self.waiting.take() else { return };
         {
             let n = &mut self.nodes[leaf as usize];
-            for a in 0..N_ACT { n.logits[a] = if n.mask[a] { logits[a] } else { f32::NEG_INFINITY }; }
-            n.v = value.clamp(-1.0, 1.0);
+            // a broken network (NaN/inf) must not break the search: treat it as uninformative
+            for a in 0..N_ACT { n.logits[a] = if !n.mask[a] { f32::NEG_INFINITY } else if logits[a].is_finite() { logits[a].clamp(-1e4, 1e4) } else { 0.0 }; }
+            n.v = if value.is_finite() { value.clamp(-1.0, 1.0) } else { 0.0 };
             n.expanded = true;
         }
         if leaf == 0 {
@@ -134,13 +135,13 @@ impl Tree {
             let legal: Vec<usize> = (0..N_ACT).filter(|&a| r.mask[a]).collect();
             for &a in &legal { self.g[a] = if cfg.greedy { 0.0 } else { -(-(rng.next_f64().max(1e-12)).ln()).ln() as f32 }; }
             let mut order = legal.clone();
-            order.sort_by(|&a, &b| (self.g[b] + r.logits[b]).partial_cmp(&(self.g[a] + r.logits[a])).unwrap());
+            order.sort_by(|&a, &b| (self.g[b] + r.logits[b]).total_cmp(&(self.g[a] + r.logits[a])));
             order.truncate(cfg.max_k.max(1));
             self.remaining = order;
             if self.remaining.len() <= 1 || cfg.sims == 0 { self.finished = true; return; }
             self.schedule(cfg);
         } else {
-            self.backup(&path, value.clamp(-1.0, 1.0));
+            self.backup(&path, if value.is_finite() { value.clamp(-1.0, 1.0) } else { 0.0 });
         }
     }
     fn backup(&mut self, path: &[(u32, usize)], v: f32) {
@@ -155,7 +156,7 @@ impl Tree {
             if self.queue.is_empty() {
                 // halve
                 let mut rem = self.remaining.clone();
-                rem.sort_by(|&a, &b| self.root_score(b, cfg).partial_cmp(&self.root_score(a, cfg)).unwrap());
+                rem.sort_by(|&a, &b| self.root_score(b, cfg).total_cmp(&self.root_score(a, cfg)));
                 rem.truncate(rem.len().div_ceil(2).max(1));
                 self.remaining = rem;
                 if self.remaining.len() <= 1 { self.finished = true; break; }
@@ -202,7 +203,7 @@ impl Tree {
     fn decision(&self, cfg: &SearchCfg) -> Decision {
         let r = &self.nodes[0];
         let action = if self.remaining.is_empty() { (0..N_ACT).find(|&a| r.mask[a]).unwrap_or(0) }
-                     else { *self.remaining.iter().max_by(|&&a, &&b| self.root_score(a, cfg).partial_cmp(&self.root_score(b, cfg)).unwrap()).unwrap() };
+                     else { *self.remaining.iter().max_by(|&&a, &&b| self.root_score(a, cfg).total_cmp(&self.root_score(b, cfg))).unwrap() };
         let policy = if r.expanded { r.improved_policy(cfg) } else { let mut p = [0.0; N_ACT]; p[action] = 1.0; p };
         Decision { action, policy, root_value: r.v }
     }
@@ -280,7 +281,7 @@ impl SelfPlay {
     pub fn threshold(&self, key: &str) -> f32 {
         match self.history.get(key) {
             Some(h) if h.len() >= 4 => {
-                let mut v: Vec<f32> = h.iter().copied().collect(); v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let mut v: Vec<f32> = h.iter().copied().collect(); v.sort_by(|a, b| a.total_cmp(b));
                 v[((v.len() - 1) as f32 * (1.0 - self.alpha)).round() as usize]
             }
             Some(h) if !h.is_empty() => h.iter().copied().fold(f32::INFINITY, f32::min) + 0.5,
@@ -334,7 +335,7 @@ impl SelfPlay {
             let Some(ep) = ep else { continue };
             let top: Vec<Vec<(String, f32)>> = ep.policy.chunks(N_ACT).map(|p| {
                 let mut ix: Vec<usize> = (0..N_ACT).collect();
-                ix.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap());
+                ix.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
                 ix.into_iter().take(3).filter(|&a| p[a] > 0.0).map(|a| (if a == END { "END".to_string() } else { (ACTIONS[a] as char).to_string() }, p[a])).collect()
             }).collect();
             let n_arms = ep.task.rt.arms.len();

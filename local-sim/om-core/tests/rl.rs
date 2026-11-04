@@ -115,3 +115,19 @@ fn search_with_uniform_net_finishes() {
     assert_eq!(b.b, 32);
     for i in 0..32 { let m = &b.mask[i * N_ACT..(i + 1) * N_ACT]; assert!(m.iter().any(|&x| x)); }
 }
+
+#[test]
+fn replay_keeps_demonstrations_when_full() {
+    let cases = valid_cases();
+    let (p, sol, _) = &cases[0];
+    let demo = demo_from_solution("t", p, sol, 400, 0.0, SRC_LEADERBOARD).unwrap();
+    let n = demo.exec.len();
+    let mut rep = Replay::new(n * 20);
+    for _ in 0..10 { rep.push(demo.clone()); }
+    for _ in 0..200 { let mut e = demo.clone(); e.source = SRC_SELFPLAY; rep.push(e); }
+    let c = rep.counts();
+    assert!(rep.decisions <= n * 20);
+    assert!(c[SRC_LEADERBOARD as usize] >= n * 5, "demonstrations evicted: {c:?}");
+    assert!(c[SRC_SELFPLAY as usize] > 0);
+    assert_eq!(c.iter().sum::<usize>(), rep.decisions);
+}

@@ -152,6 +152,10 @@ class Trainer:
         self.eval_due = False
         self.last_eval_ckpt = None
         self.weights_version = 0
+        self.micro = 0
+        self.crashes: dict[str, int] = {}
+        self.learner_state = "starting"
+        self.last_step_t = now()
         self.infer_version = -1
         t0 = now()
         self.build_data()
@@ -350,32 +354,47 @@ class Trainer:
         seed = 1
         while not self.quit:
             if self.status != "running" or self.stage not in ("imitation", "selfplay") or self.restarting:
+                self.learner_state = f"idle ({'restarting' if self.restarting else self.status})"
                 time.sleep(0.2)
                 continue
             batch = int(self.settings["imitation"]["batch"])
             if len(self.replay) < max(256, batch // 4):
+                self.learner_state = f"waiting for data ({len(self.replay)} decisions)"
                 time.sleep(0.5)
                 continue
             seed += 1
+            self.learner_state = "sampling"
             w = self.source_weights()
             s = self.replay.sample(batch, self.max_tok, seed, True, self.threads, w)
             if s[0] == 0:
+                self.learner_state = f"empty sample (source weights {[round(x, 3) for x in w]})"
                 time.sleep(0.2)
                 continue
             b = batch_tensors(s, self.max_tok, self.S, self.A, self.dev_learn)
             for g in self.opt.param_groups:
                 g["lr"] = self.lr()
+            self.learner_state = "training"
+            micro = min(self.micro or b["b"], b["b"])
             with self.lock:
                 self.model.train()
-                with torch.autocast(self.dev_learn.type, dtype=torch.bfloat16, enabled=self.dev_learn.type == "cuda"):
-                    logits, value = self.model_c(b["toks"], b["pos"], b["ntok"], b["mask"])
-                loss, pl, vl, acc = losses(logits, value, b["policy"], b["value"])
                 self.opt.zero_grad(set_to_none=True)
-                loss.backward()
+                pls, vls, accs = [], [], []
+                for i in range(0, b["b"], micro):
+                    sl = slice(i, i + micro)
+                    frac = (min(i + micro, b["b"]) - i) / b["b"]
+                    with torch.autocast(self.dev_learn.type, dtype=torch.bfloat16, enabled=self.dev_learn.type == "cuda"):
+                        logits, value = self.model_c(b["toks"][sl], b["pos"][sl], b["ntok"][sl], b["mask"][sl])
+                    loss, pl, vl, acc = losses(logits, value, b["policy"][sl], b["value"][sl])
+                    if not torch.isfinite(loss):
+                        raise FloatingPointError(f"non-finite loss {loss.item()} at step {self.step}")
+                    (loss * frac).backward()
+                    pls.append(pl * frac); vls.append(vl * frac); accs.append(acc * frac)
+                pl, vl, acc = sum(pls), sum(vls), sum(accs)
                 gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
                 self.step += 1
                 self.weights_version += 1
+                self.last_step_t = now()
             self.ema.add("policy_loss", pl.item())
             self.ema.add("value_loss", vl.item())
             self.ema.add("accuracy", acc.item())
@@ -677,6 +696,7 @@ class Trainer:
         if ans.get("status") and ans["status"] != self.status:
             self.log(f"status {self.status} -> {ans['status']}")
             self.status = ans["status"]
+            self.last_step_t = now()
         if ans.get("settings_version") != self.settings_version:
             self.settings = ans.get("settings") or self.settings
             self.settings_version = ans.get("settings_version")
@@ -723,8 +743,31 @@ class Trainer:
         return rep, out
 
     # ------------------------------------------------------------------ main
+    def guard(self, fn):
+        """Run a worker loop; if it raises (including Rust panics, which are BaseExceptions), report it
+        to the change log and restart the loop. CUDA out-of-memory halves the learner's micro-batch."""
+        name = fn.__name__
+        while not self.quit:
+            try:
+                fn()
+                return
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as e:  # noqa: BLE001 - keep training alive, but loudly
+                traceback.print_exc()
+                self.crashes[name] = self.crashes.get(name, 0) + 1
+                msg = f"{name} crashed ({type(e).__name__}: {str(e)[:200]}); restarting it in 5 s [crash #{self.crashes[name]}]"
+                if name == "learner" and "out of memory" in str(e).lower():
+                    batch = int(self.settings["imitation"]["batch"])
+                    self.micro = max(16, (self.micro or batch) // 2)
+                    msg += f"; micro-batch now {self.micro} (gradients accumulated up to batch {batch})"
+                    if self.dev_learn.type == "cuda":
+                        torch.cuda.empty_cache()
+                self.log(msg)
+                time.sleep(5)
+
     def main(self):
-        workers = [threading.Thread(target=f, daemon=True, name=f.__name__) for f in (self.learner, self.actor, self.data_job, self.eval_job)]
+        workers = [threading.Thread(target=self.guard, args=(f,), daemon=True, name=f.__name__) for f in (self.learner, self.actor, self.data_job, self.eval_job)]
         for w in workers:
             w.start()
         t_end = now() + self.a.duration if self.a.duration else None
@@ -743,7 +786,10 @@ class Trainer:
                 if now() - last_print > 15:
                     last_print = now()
                     m = self.metrics()
-                    print(f"[{self.stage} {self.status}] step {self.step} loss {m.get('policy_loss', float('nan')):.3f} acc {m.get('accuracy', float('nan')):.3f} "
+                    stalled = self.status == "running" and now() - self.last_step_t > 120
+                    if stalled:
+                        self.log(f"learner has not stepped for {now() - self.last_step_t:.0f} s (state: {self.learner_state}; crashes: {self.crashes or 'none'})")
+                    print(f"[{self.stage} {self.status}] learner: {self.learner_state} · step {self.step} loss {m.get('policy_loss', float('nan')):.3f} acc {m.get('accuracy', float('nan')):.3f} "
                           f"held-out {m.get('heldout_accuracy', float('nan')):.3f} replay {len(self.replay)} " +
                           (f"self-play solved {m.get('selfplay_solved', 0):.2f} evals/s {self.rates['evals'].rate():.0f}" if self.stage == "selfplay" else ""), flush=True)
                 if t_end and now() > t_end:

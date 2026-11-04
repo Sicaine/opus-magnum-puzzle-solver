@@ -248,28 +248,36 @@ pub struct Replay {
     prefix: Vec<usize>,
     dirty: bool,
     pub added: [u64; 4],
+    by_src: [usize; 4],
+    /// largest share of the buffer self-play may take before it evicts its own oldest episodes
+    pub selfplay_share: f64,
 }
 
 impl Replay {
     pub fn new(capacity_decisions: usize) -> Replay {
-        Replay { eps: Default::default(), capacity: capacity_decisions, decisions: 0, prefix: vec![], dirty: true, added: [0; 4] }
+        Replay { eps: Default::default(), capacity: capacity_decisions, decisions: 0, prefix: vec![], dirty: true, added: [0; 4], by_src: [0; 4], selfplay_share: 0.7 }
     }
     pub fn push(&mut self, ep: Episode) {
         if ep.exec.is_empty() { return; }
         self.decisions += ep.exec.len();
         self.added[ep.source.min(3) as usize] += 1;
+        self.by_src[ep.source.min(3) as usize] += ep.exec.len();
         self.eps.push_back(Arc::new(ep));
+        // When full, evict the oldest self-play episode while self-play holds more than
+        // `selfplay_share` of the buffer; otherwise the oldest episode. Demonstrations
+        // (leaderboard, solver, hindsight) are never all pushed out by self-play.
         while self.decisions > self.capacity && self.eps.len() > 1 {
-            let old = self.eps.pop_front().unwrap();
+            let sp = self.by_src[SRC_SELFPLAY as usize] as f64;
+            let idx = if sp > self.selfplay_share * self.capacity as f64 {
+                self.eps.iter().position(|e| e.source == SRC_SELFPLAY).unwrap_or(0)
+            } else { 0 };
+            let old = self.eps.remove(idx).unwrap();
             self.decisions -= old.exec.len();
+            self.by_src[old.source.min(3) as usize] -= old.exec.len();
         }
         self.dirty = true;
     }
-    pub fn counts(&self) -> [usize; 4] {
-        let mut c = [0; 4];
-        for e in &self.eps { c[e.source.min(3) as usize] += e.exec.len(); }
-        c
-    }
+    pub fn counts(&self) -> [usize; 4] { self.by_src }
     fn rebuild(&mut self) {
         self.prefix.clear();
         let mut s = 0;
