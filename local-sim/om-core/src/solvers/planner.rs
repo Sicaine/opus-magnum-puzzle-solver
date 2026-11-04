@@ -59,24 +59,7 @@ impl CycleCtx {
         }
         h
     }
-    pub fn acts(&self, st: &State) -> Vec<u8> {
-        let arm = &self.rt.arms[0];
-        let s = &st.arms[0];
-        let mut out = vec![b'a', b'd'];
-        if !s.grabbing {
-            if (0..arm.grips.len()).any(|gi| { let (u, v) = State::grip_pos(arm, s, gi); st.at(u, v).is_some() }) { out.push(b'f'); }
-        } else {
-            out.push(b'r');
-            if s.held.iter().any(|&h| h != NO_ATOM && (st.atoms[h as usize].b != 0 || st.atoms[h as usize].t != 0 || arm.grips.len() > 1)) { out.push(b'q'); out.push(b'e'); }
-        }
-        if arm.piston { if s.len < 3 { out.push(b'w'); } if s.len > 1 { out.push(b's'); } }
-        if let Some(t) = &arm.track {
-            let n = t.hexes.len() as i32;
-            if t.looped || s.track_idx < n - 1 { out.push(b'g'); }
-            if t.looped || s.track_idx > 0 { out.push(b't'); }
-        }
-        out
-    }
+    pub fn acts(&self, st: &State) -> Vec<u8> { arm_acts(&self.rt, st, 0) }
     pub fn apply(&self, st: &State, act: u8) -> State {
         let mut n = st.search_clone();
         let mut ov = vec![b'O'; self.rt.arms.len()];
@@ -84,6 +67,25 @@ impl CycleCtx {
         n.step(&self.rt, Some(&ov));
         n
     }
+}
+/// Instructions worth trying for arm `i`: grab only over an atom, pivot only a molecule or with several grippers.
+pub fn arm_acts(rt: &Runtime, st: &State, i: usize) -> Vec<u8> {
+    let arm = &rt.arms[i];
+    let s = &st.arms[i];
+    let mut out = vec![b'a', b'd'];
+    if !s.grabbing {
+        if (0..arm.grips.len()).any(|gi| { let (u, v) = State::grip_pos(arm, s, gi); st.at(u, v).is_some() }) { out.push(b'f'); }
+    } else {
+        out.push(b'r');
+        if s.held.iter().any(|&h| h != NO_ATOM && (st.atoms[h as usize].b != 0 || st.atoms[h as usize].t != 0 || arm.grips.len() > 1)) { out.push(b'q'); out.push(b'e'); }
+    }
+    if arm.piston { if s.len < 3 { out.push(b'w'); } if s.len > 1 { out.push(b's'); } }
+    if let Some(t) = &arm.track {
+        let n = t.hexes.len() as i32;
+        if t.looped || s.track_idx < n - 1 { out.push(b'g'); }
+        if t.looped || s.track_idx > 0 { out.push(b't'); }
+    }
+    out
 }
 #[inline]
 fn atom_code(u: i32, v: i32, el: u8, b: u8, t: u32) -> u64 { (hex_key(u, v) as u64) << 32 | (el as u64) << 26 | (b as u64) << 20 | (t & 0x7FFFF) as u64 }

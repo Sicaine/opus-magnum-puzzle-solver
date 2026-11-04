@@ -8,6 +8,7 @@ running locally on the GPU machine.
 | Part | Where | Status |
 |---|---|---|
 | Browser simulator + 4 classical solvers (Planner v1–3, Evolution v1–2, Hybrid, NRPA) | `src/`, `build.js` → `dist/opus-lab.html` | done |
+| Width solver (`width@1`): best-first width search, Rust only | `local-sim/om-core/src/solvers/width.rs` | done, in the race; 18 of the first 40 leaderboard puzzles at 5 s (A\*: 8), see RESEARCH.md |
 | Rust port: simulator, solvers, server with Race and Training tabs | `local-sim/om-core`, `local-sim/om-server`, `local-sim/web` | done |
 | Simulator fidelity vs omsim | `opus-lab verify --repo <om-leaderboard>` | 99.0 % of 9 020 simulable leaderboard records exact |
 | RL: environment, Gumbel AlphaZero search, replay, hindsight data | `local-sim/om-core/src/rl` | done, tested |
@@ -113,7 +114,8 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
 
 1. **The chemistry wall.** Self-play solves 85 % at difficulty 2 and ~60 % at 4, but ~1 % at 5, where Split
    pair and Project start (first use of the unbonder and of quicksilver). The ceiling bounces between 4 and 5.
-   Held-out evaluation is flat at 7–9 of 48 (classical: 24), and leaderboard puzzles are ~2 %.
+   Held-out evaluation is flat at 7–9 of 48 (classical: 24, measured before `width@1` existed), and
+   leaderboard puzzles are ~2 %.
    - Failed attempts do close their loops (75 % at some point, 30 % at the end) and END is predicted well
      (`end_recall` 0.98). They just make no product: progress is ~0.15. So the gap is chemistry, not END.
    - Failures relabelled into demonstrations are rare for the same reason (~100 in 45 minutes).

@@ -39,7 +39,7 @@ pub fn version(rid: &str) -> u32 { rid.split('@').nth(1).and_then(|v| v.parse().
 pub fn default_lineup() -> Vec<String> {
     let mut best: BTreeMap<&str, &str> = BTreeMap::new();
     for (rid, _) in RUNNERS { let f = family(rid); if best.get(f).map_or(true, |b| version(b) < version(rid)) { best.insert(f, rid); } }
-    let order = ["planner", "evolution", "hybrid", "nrpa"];
+    let order = ["planner", "evolution", "hybrid", "nrpa", "width"];
     order.iter().filter_map(|f| best.get(f).map(|s| s.to_string())).collect()
 }
 pub fn family_lineup(fam: &str) -> Vec<String> {

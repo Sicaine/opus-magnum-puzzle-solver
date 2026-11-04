@@ -1,4 +1,5 @@
-//! Solvers (port of `src/solvers.js`): Planner v1-v3, Evolution v1-v2, Hybrid, Monte Carlo (NRPA).
+//! Solvers (port of `src/solvers.js`): Planner v1-v3, Evolution v1-v2, Hybrid, Monte Carlo (NRPA),
+//! plus the Rust-only Width solver (not in the browser version).
 //! Every solver is a resumable state machine: `iterate(ms)` does a slice of work, so a scheduler can
 //! time-share any number of (solver, puzzle) jobs over a pool of threads.
 
@@ -7,6 +8,7 @@ pub mod planner;
 pub mod evo;
 pub mod nrpa;
 pub mod hybrid;
+pub mod width;
 
 use crate::chem::*;
 use crate::sim::*;
@@ -84,7 +86,7 @@ macro_rules! slice_loop {
     }};
 }
 
-/// Solver registry: keys like the web page ("planner@3", "evolution@2", "hybrid@1", "nrpa@1").
+/// Solver registry: keys like the web page ("planner@3", "evolution@2", "hybrid@1", "nrpa@1", "width@1").
 pub const RUNNERS: &[(&str, &str)] = &[
     ("planner@1", "Planner v1: uniform random hub layouts + A* over cyclic programs"),
     ("planner@2", "Planner v2: learned hub layouts + A*"),
@@ -93,6 +95,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("evolution@2", "Evolution v2: islands, route tapes, tracks, reaction-progress fitness, memetic polish"),
     ("hybrid@1", "Hybrid: planner seeds -> neighbourhood descent + GA polish"),
     ("nrpa@1", "Monte Carlo: nested rollout policy adaptation, planner warm start"),
+    ("width@1", "Width: best-first width search over recipe landmarks, spine layouts, multi-arm pipelining"),
 ];
 pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> {
     Some(match key {
@@ -103,6 +106,7 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "evolution@2" | "evolution" => Box::new(evo::Evo::new(p, seed, evo::EvoOpts::v2())),
         "hybrid@1" | "hybrid" => Box::new(hybrid::Hybrid::new(p, seed)),
         "nrpa@1" | "nrpa" => Box::new(nrpa::Nrpa::new(p, seed)),
+        "width@1" | "width" => Box::new(width::Width::new(p, seed)),
         _ => return None,
     })
 }

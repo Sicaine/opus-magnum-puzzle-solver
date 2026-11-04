@@ -95,6 +95,14 @@ Measured in the 4-vCPU development container:
 | simulated cycles/s, 4 threads | – | 2.5 M |
 | generated mix solved, 5 s/puzzle: Planner v3 / Evolution v2 / Monte Carlo / Hybrid | 17 / 12 / 9 / 20 | 21 / 14 / 16 / 21 |
 
+**Width** (`width@1`, Rust only, see `../RESEARCH.md`), measured on the 24-core GPU box with 6 threads, 5 s/puzzle:
+
+| | Planner v3 | Hybrid | Width |
+|---|---|---|---|
+| generated mix solved | 21 / 24 | 23 / 24 | 24 / 24 |
+| first 40 leaderboard puzzles solved | 8 | 8 | 18 |
+| median Sum on puzzles all three solve (generated / leaderboard) | 116 / 183 | 122 / 189.5 | 118 / 198.5 |
+
 ## Same behaviour as the browser engine
 `om-core/tests/diff.rs` compares the Rust engine with the JS engine on fixtures exported by
 `node tools/export-fixtures.js`: the generated puzzle mix (bit-identical for three seeds), recipe

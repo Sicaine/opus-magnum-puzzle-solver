@@ -66,3 +66,44 @@ every random point collides in the first few cycles, so the fitness signal is ve
 - A single hub arm reaches only 6 stations; puzzles needing more (e.g. generated #23, "Project + bond") need tracks or several arms, and then programs of 30+ steps. One A\* over the whole loop does not reach them in 90 s; the next step is sub-goal planning (OpusSolver's approach: one short A\* per "move atom X to station Y").
 - NRPA beats the planner by 15–35 % on mid-size bond/mix puzzles it can solve, but needs a warm start on long ones.
 - Recipe search: identical reagents are grouped, totals searched in increasing atom count, unequal product counts allowed, and recipes pay for each glyph type weighted by its size (otherwise purification ties with projection and makes plans much harder).
+
+## Non-ML approaches, reviewed 2026-11
+The classical solvers stop at about half the held-out puzzles, and the same A\* stops at 8 of the first 40 leaderboard puzzles. What was left to try, and why **width-based planning** won:
+
+| Approach | What I read | Fit here |
+|---|---|---|
+| **Width-based planning** (IW, SIW, BFWS) | Lipovetzky & Geffner, [ECAI 2012](https://gwern.net/doc/reinforcement-learning/model/2012-lipovetzky.pdf); [AAAI 2017](https://ojs.aaai.org/index.php/AAAI/article/view/11027) (via a [summary](https://liner.com/review/bestfirst-width-search-exploration-and-exploitation-in-classical-planning), the PDF was blocked); Lipovetzky et al., [IJCAI 2015](https://www-i6.informatik.rwth-aachen.de/~hector.geffner/www.dtic.upf.edu/~hgeffner/nir-ijcai-2015.pdf); Francès et al., [IJCAI 2017](https://ijcai.org/proceedings/2017/600) | **Chosen.** It needs only a simulator that returns successor states (we have one), its effort does not grow with plan length, and it ignores a heuristic that gets worse first, which is exactly what an unbonder does. SIW's weakness, committing to dead ends, is what the landmark level in BFWS avoids. |
+| LaCAM, PIBT, LaCAM\* | [Okumura, AAAI 2023](https://ar5iv.labs.arxiv.org/html/2211.13432), [IJCAI 2023](https://ijcai.org/proceedings/2023/28) | Rejected. Built for many agents with given goal vertices on a graph. Our agents are few, they swing arcs, and the hard part is which atom goes where, not traffic. |
+| Periodic MAPF | Tang et al., [Streaming MAPF, IJCAI 2025](https://arxiv.org/abs/2505.09472v1); Kasaura et al., [Periodic MAPP, AAAI 2023](https://arxiv.org/html/2301.10910v2) | Right shape (cyclic constraints), wrong input: both need the task assignment and routes first. The idea of one stream repeated at a period is what the scheduling pass below does. |
+| MAPF-LNS | [Li et al., IJCAI 2021](https://ijcai.org/proceedings/2021/568) | Taken as the improvement loop: destroy one or two parts of a good layout and replan. It needs an initial solution, so on its own it does not raise coverage. |
+| SAT planning | [Rintanen, Madagascar](https://users.aalto.fi/~rintanj1/satplan.html) | Rejected for now. Needs a compact encoding per horizon; continuous arm sweeps and 100-step horizons make that large, and every layout would need its own solve. |
+| Cyclic hoist scheduling (CP, MIP) | [Horváth 2026](https://arxiv.org/abs/2603.24316) | Solves timing for a fixed sequence of moves. Promising later for tightening a plan's schedule, not for finding one. |
+| Stochastic superoptimisation | [STOKE, Schkufza et al.](https://arxiv.org/abs/1211.0557) | Close to what `Polisher` and Evolution already do, and it needs a program to start from. |
+| Newer NRPA | [Stabilized NRPA](https://arxiv.org/pdf/2101.03563) | Would improve an existing solver at the margin. NRPA's playouts already reach only what the planner does. |
+| Plan post-optimisation | [Nakhost & Müller, ICAPS 2010, extended report](https://ualberta.scholaris.ca/handle/123456789/31212) | Taken: BFWS plans are long, and Plan Neighbourhood Graph Search shortens them. |
+| Opus Magnum itself | [OpusSolver](https://github.com/gtw123/OpusSolver): its low-cost solver (one arm on a track with glyphs around it) solves about 75 % of 24-hour puzzles, 95 % with `--optimize`. Player blog [biggieblog: Optimizing Cost](https://biggieblog.com/?p=1272): start from the minimum parts, one arm is the base of nearly all low-cost solutions. | I found no paper on Opus Magnum. The layout idea (stations along a track) comes from here. |
+
+**Width solver (`width@1`, `om-core/src/solvers/width.rs`).**
+- *Search*: BFWS(⟨w, #g⟩) on the simulator. Novelty 1 is a new atom fact (hex, element, bonds, held) or arm pose; novelty 2 a new (arm, atom) pair; both are counted per landmark level, and anything above 2 is pruned. A level counts deliveries, reactions the recipe asks for, and atoms matching the best partial product.
+- *Dead ends*: pruned when reactions or spawned atoms exceed the recipe, when a released molecule is out of reach, or when a bonder made something no product contains.
+- *Layouts*: spines, meaning arms on straight tracks (or hubs) with every working cell of a glyph reachable. Atoms travel along the track instead of past other stations, which is what a hub arm cannot do. The shape is drawn from a policy that learns from solved layouts.
+- *Loops*: arms move one at a time and the plan returns the board to its start, so the loop is periodic and collision-free by construction. A scheduling pass then slides each arm's work earlier wherever `evaluate` accepts it, and trailing and leading blanks give the shared period, so a hand-over chain overlaps its loops.
+- *Improvement*: Plan Neighbourhood Graph Search, LNS over the layouts, then the existing `Polisher`.
+
+**Result** (`opus-lab bench`, 6 threads, solver seed fixed; Sum medians over solved puzzles differ in which puzzles they include, so "shared" is the fair one):
+
+| Set | planner@3 | hybrid@1 | width@1 |
+|---|---|---|---|
+| Generated, 24 puzzles, 5 s: solved | 21 | 23 | **24** |
+| median Sum of all solved | 116 | 122 | 132 |
+| median Sum on the 21 all three solve | **116** | 122 | 118 |
+| Leaderboard, first 40, 5 s: solved | 8 | 8 | **18** |
+| median Sum of all solved | 183 | 189.5 | 297 |
+| median Sum on the 8 all three solve | **183** | 189.5 | 198.5 |
+| Leaderboard, first 40, 30 s: solved | 9 | not run | **23** |
+
+- Coverage is the gain: width@1 more than doubles the leaderboard puzzles solved, including products of 19 atoms (Resonant Crystal, Flake Salt) and triplex bonds (Explosive Victrite). It does not beat the planner on Sum where both succeed; its all-solved median is higher because it finishes harder puzzles.
+- Multi-arm results are uneven. Most best solutions use one arm. When two arms do come through the gain is large (Waterproof Sealant 119 against the planner's 159), but which seeds find them varies. Forcing more two-arm layouts after a first solution made generated Sum worse (shared median 134 against 120), so that was dropped.
+- Timing noise is real: the search uses wall-clock deadlines, so reruns with one seed differ by 10–20 % on single puzzles.
+- All 24 solutions exported in a spot check (18 one-arm, 6 two-arm with overlapping loops) match real omsim on cost, cycles and area.
+- Unsolved at 30 s: a mix of large products and recipes with many glyph types. My guess, not tested, is that spines give the five-cell unification and dispersion glyphs poor access.
