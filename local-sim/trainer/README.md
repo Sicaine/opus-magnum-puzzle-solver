@@ -47,8 +47,21 @@ The setup script does the following:
 ## Running
 
 ```bash
+./start.sh                          # from the repository root: server on 0.0.0.0:8765 + trainer
+```
+
+`start.sh` sources `env.sh`, rebuilds what changed, starts the server, waits for it and starts the trainer
+(profile `2x4090`, leaderboard data from `local-sim/data`). **Ctrl-C stops both**: the trainer saves a
+checkpoint, then the server saves its state. Variants:
+
+- `./start.sh --no-trainer` starts the web UI only.
+- `PORT=9000 ./start.sh --profile cpu-smoke` changes the port; other arguments go to the trainer.
+
+By hand:
+
+```bash
 source local-sim/env.sh                                          # every shell, before anything else
-cd local-sim && ./target/release/opus-lab serve --port 8765 &    # open http://<host>:8765/#training
+cd local-sim && ./target/release/opus-lab serve --host 0.0.0.0 --port 8765 &
 cd trainer && python -m oml.train --server http://localhost:8765 \
     --profile 2x4090 --leaderboard-repo $OML_DATA/om-leaderboard
 ```
@@ -107,6 +120,36 @@ Held out from all training:
 On this repository's 4-core CI box, `cpu-smoke` gets through imitation (60 % held-out instruction
 accuracy) in about 40 s. It is in self-play a minute later, and its greedy search solves a few
 held-out puzzles within 3 minutes.
+
+## Using a trained checkpoint
+
+- **Test button** (Results table, every checkpoint). Runs that checkpoint on puzzles you pick: the
+  held-out set, the generated set, all leaderboard puzzles, or one puzzle. You choose the look-aheads and
+  the number of layouts per puzzle.
+  - The trainer runs tests before its automatic evaluation and reports progress. **Stop** ends a test early.
+  - Each solved puzzle gets **Replay** (on the board, with cost, cycles and area) and a **.solution**
+    download that the game can load.
+  - More look-aheads and more layouts give better results, but take proportionally longer.
+- **Use for solver** promotes a checkpoint and exports it to `runs/exports/<run>-<ckpt>.onnx`, with a
+  `.json` describing the inputs. A neural runner in the Race tab that loads this export is the planned
+  next step and does not exist yet.
+- Checkpoints are plain PyTorch files in `runs/checkpoints/<run>/ckpt-NNNN.pt`, containing `model`,
+  `size`, `constants` and `step`. Load one with `oml.model.Net(constants["slot_vocab"], constants["n_act"], size)`.
+
+## Self-play settings: what to tune
+
+- **Look-aheads per move** (search simulations). Every look-ahead costs one network evaluation, so time
+  per move grows about linearly with it. More look-aheads give better training targets.
+  - 16 is a good default with Gumbel search; 8 is still a policy improvement.
+  - Raise it (32–64) once self-play solves a fair share of its attempts and progress flattens.
+  - The Test button usually wants more look-aheads than training, since there speed matters less.
+- **Auto curriculum** (on by default). Every 100 self-play attempts on generated puzzles, the difficulty
+  ceiling moves one step to keep 20–50 % of attempts solved, within your difficulty min/max.
+  - Too hard: almost every episode ends at −1, and the network learns little.
+  - Too easy: nothing to improve.
+  - The data panel shows the current range, and the ceiling is plotted as `curriculum_ceiling`.
+- **Reward percentile**: how hard it is to earn +1, relative to the puzzle's recent attempts. **Leaderboard
+  share**: the real puzzles are hard, so keep the share low until generated puzzles go well.
 
 ## New records
 

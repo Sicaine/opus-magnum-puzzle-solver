@@ -28,6 +28,7 @@ pub fn settings_schema() -> Value {
       { "group": "selfplay", "key": "lookaheads", "label": "Look-aheads per move", "type": "integer", "min": 4, "max": 256, "step": 4, "live": true },
       { "group": "selfplay", "key": "difficulty_min", "label": "Curriculum: min difficulty", "type": "integer", "min": 1, "max": 40, "step": 1, "live": true },
       { "group": "selfplay", "key": "difficulty_max", "label": "Curriculum: max difficulty", "type": "integer", "min": 1, "max": 40, "step": 1, "live": true },
+      { "group": "selfplay", "key": "auto_curriculum", "label": "Auto curriculum: move the difficulty ceiling to keep 20–50 % of attempts solved", "type": "bool", "live": true },
       { "group": "selfplay", "key": "leaderboard_share", "label": "Share of leaderboard puzzles", "type": "number", "min": 0, "max": 1, "step": 0.05, "live": true },
       { "group": "selfplay", "key": "reward_percentile", "label": "Reward: beat this percentile of recent attempts", "type": "number", "min": 0.5, "max": 0.99, "step": 0.01, "live": true },
       { "group": "selfplay", "key": "w_cost", "label": "Objective weight: cost", "type": "number", "min": 0, "max": 5, "step": 0.1, "live": true },
@@ -47,7 +48,7 @@ pub fn settings_schema() -> Value {
 pub fn default_settings() -> Value {
     json!({
       "imitation": { "mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": true },
-      "selfplay": { "lookaheads": 16, "difficulty_min": 2, "difficulty_max": 12, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1 },
+      "selfplay": { "lookaheads": 16, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1 },
       "common": { "model": "small (7M)", "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 2000000 },
       "jobs": { "hindsight_job": true, "eval_job": true }
     })
@@ -92,12 +93,32 @@ pub struct Run {
     #[serde(default)] pub data: Value,
     #[serde(default)] pub sample: Value,
     #[serde(default)] pub records: Vec<Value>,
+    #[serde(default)] pub tests: Vec<TestJob>,
+}
+
+/// "Test this checkpoint on these puzzles": queued from the UI, run by the trainer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestJob {
+    pub id: String,
+    pub checkpoint: String,
+    /// puzzle ids, or one of "heldout" | "leaderboard" | "generated"
+    pub puzzles: Value,
+    pub label: String,
+    pub lookaheads: u64,
+    pub layouts: u64,
+    /// queued | running | stopping | stopped | done | failed
+    pub status: String,
+    pub created: f64,
+    #[serde(default)] pub done: u64,
+    #[serde(default)] pub total: u64,
+    #[serde(default)] pub results: Vec<Value>,
+    #[serde(default)] pub message: String,
 }
 impl Run {
     fn new(id: String, name: String, parent: Option<(String, String)>, settings: Value, stage: &str) -> Run {
         Run { id, name, created: now_s(), parent, stage: stage.into(), status: "paused".into(), settings, settings_version: 1, restart_pending: vec![], restart_requested: 0,
               trainer_stage: None, trainer_status: None, step: 0.0, stage_progress: 0.0, stage_done: BTreeMap::new(), metrics: BTreeMap::new(), checkpoints: vec![], log: vec![],
-              throughput: Value::Null, data: Value::Null, sample: Value::Null, records: vec![] }
+              throughput: Value::Null, data: Value::Null, sample: Value::Null, records: vec![], tests: vec![] }
     }
     pub fn note(&mut self, kind: &str, msg: String) { self.log.push(LogEntry { t: now_s(), kind: kind.into(), msg }); if self.log.len() > 500 { self.log.drain(0..100); } }
 }
@@ -227,6 +248,33 @@ impl Training {
                 r.note("control", format!("checkpoint {ck} promoted to the neural solver"));
             }
             "rename" => { r.name = a["name"].as_str().unwrap_or(&r.name).to_string(); }
+            "test" => {
+                let ck = a["checkpoint"].as_str().ok_or("pick a checkpoint")?.to_string();
+                if !r.checkpoints.iter().any(|c| c.id == ck) { return Err("no such checkpoint".into()); }
+                let puzzles = a["puzzles"].clone();
+                let label = match &puzzles {
+                    Value::String(k) if ["heldout", "leaderboard", "generated"].contains(&k.as_str()) => k.clone(),
+                    Value::Array(v) if !v.is_empty() && v.iter().all(|x| x.is_string()) => if v.len() == 1 { v[0].as_str().unwrap().to_string() } else { format!("{} puzzles", v.len()) },
+                    _ => return Err("puzzles: a list of ids or heldout | leaderboard | generated".into()),
+                };
+                let n = r.tests.len() + 1;
+                let lookaheads = a["lookaheads"].as_u64().unwrap_or(32).clamp(1, 1024);
+                let layouts = a["layouts"].as_u64().unwrap_or(8).clamp(1, 256);
+                let id = format!("test-{n}");
+                r.note("control", format!("{id}: {ck} on {label} ({lookaheads} look-aheads, {layouts} layouts per puzzle)"));
+                r.tests.push(TestJob { id, checkpoint: ck, puzzles, label, lookaheads, layouts, status: "queued".into(), created: now_s(), done: 0, total: 0, results: vec![], message: String::new() });
+                let keep = r.tests.len().saturating_sub(30);
+                r.tests.drain(..keep);
+            }
+            "test_stop" => {
+                let id = a["test"].as_str().ok_or("which test?")?;
+                let t = r.tests.iter_mut().find(|t| t.id == id).ok_or("no such test")?;
+                t.status = if t.status == "queued" { "stopped".into() } else if t.status == "running" { "stopping".into() } else { t.status.clone() };
+            }
+            "test_delete" => {
+                let id = a["test"].as_str().ok_or("which test?")?;
+                r.tests.retain(|t| t.id != id || ["queued", "running", "stopping"].contains(&t.status.as_str()));
+            }
             _ => return Err(format!("unknown action {action}")),
         }
         self.mark();
@@ -280,6 +328,19 @@ impl Training {
                 if !rep["sample"].is_null() { r.sample = rep["sample"].clone(); }
                 if let Some(rs) = rep["records"].as_array() { for x in rs { r.records.push(x.clone()); } }
                 if let Some(msg) = rep["message"].as_str() { r.note("trainer", msg.to_string()); }
+                if let Some(tr) = rep["test"].as_object() {
+                    let id = tr.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(t) = r.tests.iter_mut().find(|t| t.id == id) {
+                        if let Some(st) = tr.get("status").and_then(|x| x.as_str()) {
+                            // a stop request wins over a late "running" report
+                            if !(t.status == "stopping" && st == "running") { t.status = st.to_string(); }
+                        }
+                        if let Some(x) = tr.get("done").and_then(|x| x.as_u64()) { t.done = x; }
+                        if let Some(x) = tr.get("total").and_then(|x| x.as_u64()) { t.total = x; }
+                        if let Some(x) = tr.get("results").and_then(|x| x.as_array()) { t.results = x.clone(); }
+                        if let Some(x) = tr.get("message").and_then(|x| x.as_str()) { t.message = x.to_string(); }
+                    }
+                }
             }
         }
         self.mark();
@@ -293,6 +354,8 @@ impl Training {
             "restart_requested": r.restart_requested, "restart_pending": r.restart_pending,
             "parent": parent_ckpt,
             "promoted": r.checkpoints.iter().find(|c| c.promoted).map(|c| c.id.clone()),
+            "tests": r.tests.iter().filter(|t| ["queued", "running", "stopping"].contains(&t.status.as_str()))
+                .map(|t| json!({ "id": t.id, "checkpoint": t.checkpoint, "puzzles": t.puzzles, "lookaheads": t.lookaheads, "layouts": t.layouts, "status": t.status })).collect::<Vec<_>>(),
         })
     }
 }
@@ -315,5 +378,16 @@ fn validate(def: &Value, v: &Value) -> Result<Value, String> {
         "bool" => v.as_bool().map(Value::Bool).ok_or(format!("{label}: expected on/off")),
         "choice" => { let s = v.as_str().ok_or(format!("{label}: expected a choice"))?; if def["choices"].as_array().map_or(false, |c| c.iter().any(|x| x == s)) { Ok(json!(s)) } else { Err(format!("{label}: unknown choice")) } }
         _ => Ok(json!(v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))),
+    }
+}
+
+impl Training {
+    /// A solution found by a test job (for the .solution download).
+    pub fn test_solution(&self, run: &str, test: &str, pid: &str) -> Option<(Value, u64)> {
+        let st = self.state.lock().unwrap();
+        let r = st.runs.iter().find(|r| r.id == run)?;
+        let t = r.tests.iter().find(|t| t.id == test)?;
+        let row = t.results.iter().find(|x| x["pid"] == pid)?;
+        Some((row["solution"].clone(), row["neural"].as_u64().unwrap_or(0)))
     }
 }

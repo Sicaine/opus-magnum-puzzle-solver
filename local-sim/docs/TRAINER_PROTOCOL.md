@@ -55,7 +55,9 @@ drawn as the held-out line of their series). Throughput keys are also stored as 
   "restart_requested": 1,                    // increments: restart the current stage
   "restart_pending": ["common.model"],       // restart-only keys changed since the last restart
   "parent": { "run": "run-1", "checkpoint": "ckpt-0007" },   // branched runs start from this checkpoint
-  "promoted": "ckpt-0012"                    // checkpoint chosen for the neural solver (export it)
+  "promoted": "ckpt-0012",                   // checkpoint chosen for the neural solver (export it)
+  "tests": [ { "id": "test-3", "checkpoint": "ckpt-0012", "puzzles": "heldout",   // or "leaderboard",
+               "lookaheads": 32, "layouts": 8, "status": "queued" } ]            // "generated", or [ids]
 }
 ```
 
@@ -69,6 +71,12 @@ Rules:
 * **Stage criterion met** → send `"stage_finished": "<stage>"` once; the server advances automatically
   when `auto_advance` is on.
 * **promoted** → export that checkpoint (ONNX) for the neural solver.
+* **tests** (Test button) → run each `queued` test (or a `running` one after a trainer restart) before
+  the automatic evaluation; report progress with
+  `"test": { "id", "status": "running" | "done" | "stopped" | "failed", "done", "total", "message",
+  "results": [ { "pid", "name", "neural", "classical", "record", "solution", "cost", "cycles", "area", "note" } ] }`.
+  A test whose status becomes `stopping` must stop and report `stopped`. `GET /api/train/solution?run=&test=&pid=`
+  serves a found solution as a `.solution` file.
 
 ## Other endpoints
 
@@ -76,7 +84,7 @@ Rules:
   log, throughput, data, sample), the settings schema, trainer connection, GPUs (NVML or trainer-reported)
   and CPU/RAM.
 * `POST /api/train/control` — UI actions: `{ "action": "start" | "pause" | "stop" | "advance" |
-  "restart_stage" | "select" | "promote" | "branch" | "settings" | "rename", "run": "run-1",
+  "restart_stage" | "select" | "promote" | "branch" | "settings" | "rename" | "test" | "test_stop" | "test_delete", "run": "run-1",
   "checkpoint": "ckpt-0007", "settings": { "selfplay": { "lookaheads": 32 } } }`.
 
 Training state is saved to `opus-lab-training.json` next to the server.

@@ -105,6 +105,7 @@ async fn serve(args: &[String]) {
         .route("/api/control", post(api_control))
         .route("/api/import", post(api_import))
         .route("/api/solution", get(api_solution))
+        .route("/api/train/solution", get(api_train_solution))
         .with_state(app);
     let host = arg(args, "--host").unwrap_or_else(|| "127.0.0.1".into());
     let port = arg(args, "--port").unwrap_or_else(|| "8080".into());
@@ -202,6 +203,16 @@ async fn api_import(State(app): State<Arc<App>>, Json(q): Json<ImportQ>) -> Resp
     }
 }
 #[derive(Deserialize)] struct SolQ { rid: String, pid: String }
+#[derive(Deserialize)] struct TestSolQ { run: String, test: String, pid: String }
+async fn api_train_solution(State(app): State<Arc<App>>, Query(q): Query<TestSolQ>) -> Response {
+    let Some((sol, sum)) = app.training.test_solution(&q.run, &q.test, &q.pid) else { return StatusCode::NOT_FOUND.into_response() };
+    let Ok(sol) = serde_json::from_value::<om_core::Solution>(sol) else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(p) = app.pool.puzzles.read().unwrap().get(&q.pid).cloned() else { return StatusCode::NOT_FOUND.into_response() };
+    let score = om_core::evaluate(&p, &sol, om_core::EvalOpts::default()).score;
+    let bytes = om_core::files::write_solution(&p, &sol, &format!("Opus Lab neural {sum}"), score.as_ref());
+    let fname = format!("{}-neural-{}.solution", p.file_id.clone().unwrap_or_else(|| "puzzle".into()), sum);
+    ([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}\""))], bytes).into_response()
+}
 async fn api_solution(State(app): State<Arc<App>>, Query(q): Query<SolQ>) -> Response {
     let pool = &app.pool;
     let best = pool.results.lock().unwrap().get(&(q.rid.clone(), q.pid.clone())).and_then(|r| r.best.clone());

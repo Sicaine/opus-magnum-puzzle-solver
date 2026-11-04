@@ -203,6 +203,26 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
 .t-table th, .t-table td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 .t-table th { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
 .t-table td.num { font-family: var(--font-mono); text-align: right; }
+.t-table th.num { text-align: right; }
+.t-table td.name { width: 100%; white-space: normal; }
+.t-table td.unsolved { color: var(--muted); font-family: inherit; font-style: italic; }
+.t-table td .pid { color: var(--muted); font-size: 11px; margin-left: 6px; }
+.t-howto { margin: 2px 0 10px; padding: 8px 12px; border-left: 3px solid var(--line); background: var(--bg); border-radius: 0 6px 6px 0;
+  font-size: 12px; line-height: 1.55; color: var(--muted); }
+.t-howto b { color: var(--ink); font-weight: 600; }
+.t-testform { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.t-testform label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.t-testform select, .t-testform input { font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); min-width: 0; }
+.t-testform input[type=number] { width: 90px; }
+.t-testform .grow { flex: 1 1 220px; } .t-testform .grow select { width: 100%; }
+.t-test { border-top: 1px solid var(--line); padding: 8px 0; }
+.t-test-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; }
+.t-test-head .grow { flex: 1; min-width: 0; }
+.t-test-head button, .t-table td button { font-size: 12px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 5px; background: transparent; color: inherit; cursor: pointer; }
+.t-prog { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 6px 0 2px; }
+.t-prog i { display: block; height: 100%; background: var(--accent, var(--good)); }
+.t-table td a { color: inherit; font-size: 12px; }
+.t-howto .worse { color: var(--bad); font-weight: 600; } .t-howto .better { color: var(--good); font-weight: 600; }
 .t-table tr[aria-selected="true"] td { background: var(--bg); }
 .t-table button { font-size: 12px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 5px; background: transparent; }
 .t-sample { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 10px; padding: 10px 12px; align-items: start; }
@@ -288,6 +308,7 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
     <div class="t-col">
       <section class="panel"><div class="panel-head"><h2>Learning curves</h2><div class="t-chips" id="t-series"></div></div><div class="t-chart" id="t-curves"></div><div class="t-chips t-runs" id="t-runs"></div></section>
       <section class="panel"><div class="panel-head"><h2>Results</h2><span class="note" id="t-results-note"></span></div><div id="t-results"></div></section>
+      <section class="panel"><div class="panel-head"><h2>Tests</h2><span class="note">run any checkpoint on any puzzles: press Test on a checkpoint</span></div><div id="t-testform"></div><div id="t-tests"></div></section>
       <section class="panel"><div class="panel-head"><h2>Live look inside</h2><span class="note" id="t-sample-note"></span></div><div class="t-sample"><canvas id="t-cv"></canvas><div id="t-top"></div></div></section>
     </div>
     <div class="t-col">

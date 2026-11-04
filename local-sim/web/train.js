@@ -47,7 +47,7 @@ function render() {
   const run = activeRun(); if (!run) return;
   if (!T.group) T.group = run.stage;
   renderStatus(run); renderPipeline(run); renderSettings(run); renderCurves(run); renderResults(run);
-  renderHardware(); renderThroughput(run); renderData(run); renderLog(run); renderSample(run);
+  renderHardware(); renderThroughput(run); renderData(run); renderLog(run); renderSample(run); renderTests(run);
 }
 
 // ---------------------------------------------------------------- status bar
@@ -195,7 +195,7 @@ function renderCurves(run) {
       markers.push({ x: best.step, label: `${r.name} · ${clock(l.t)} ${l.msg}` });
     }
   }
-  const isFrac = /accuracy|rate|gap|share/.test(T.series);
+  const isFrac = /accuracy|agreement|rate|gap|share/.test(T.series);
   setHTML($('t-curves'), series.length ? lineChart(series, markers, (v) => isFrac ? (100 * v).toFixed(0) + '%' : (+v).toFixed(2)) : '<div class="t-empty">No data for this metric on the selected runs.</div>');
 }
 
@@ -207,26 +207,30 @@ function renderResults(run) {
   const sim = cks.some((c) => c.eval && c.eval.simulated);
   setHTML($('t-results-note'), sim ? 'numbers from the simulated trainer' : '');
   if (!cks.length) { setHTML($('t-results'), '<div class="t-empty">No checkpoints yet.</div>'); return; }
-  const rows = cks.map((c) => {
+  const showAll = T.allCkpts || cks.length <= 12;
+  const shown = showAll ? cks : cks.filter((c, i) => i < 12 || c.id === T.selCkpt || c.promoted);
+  const more = showAll ? (cks.length > 12 ? `<tr><td colspan="7"><button data-act="ckpts-less">Show only the newest 12</button></td></tr>` : '')
+    : `<tr><td colspan="7"><button data-act="ckpts-all">Show all ${cks.length} checkpoints</button></td></tr>`;
+  const rows = shown.map((c) => {
     const e = c.eval || {};
     return `<tr aria-selected="${c.id === T.selCkpt}"><td>${esc(c.id)}${c.promoted ? ' <span class="tag live">neural solver</span>' : ''}</td><td>${esc(c.stage)}</td><td class="num">${fmtN(c.step)}</td>
       <td class="num">${pct(e.solve_rate)}</td><td class="num">${signedPct(e.median_gap_classical)}</td><td class="num">${signedPct(e.median_gap_record)}</td>
-      <td><button data-act="ckpt" data-id="${esc(c.id)}">Show</button> <button data-act="branch" data-id="${esc(c.id)}" title="start a new run from this checkpoint with the current settings">Branch</button> <button data-act="promote" data-id="${esc(c.id)}" ${c.promoted ? 'disabled' : ''}>Use for solver</button></td></tr>`;
-  }).join('');
+      <td><button data-act="ckpt" data-id="${esc(c.id)}">Show</button> <button data-act="branch" data-id="${esc(c.id)}" title="start a new run from this checkpoint with the current settings">Branch</button> <button data-act="promote" data-id="${esc(c.id)}" ${c.promoted ? 'disabled' : ''}>Use for solver</button> <button data-act="test-open" data-id="${esc(c.id)}" title="run this checkpoint on puzzles you choose">Test</button></td></tr>`;
+  }).join('') + more;
   const sel = run.checkpoints.find((c) => c.id === T.selCkpt);
   let detail = '';
   if (sel && sel.eval && sel.eval.puzzles) {
     const pr = sel.eval.puzzles.map((p) => {
       const rel = (a, b) => (a != null && b) ? (a - b) / b : null;
       const cell = (g) => `<td class="num" style="color:${g == null ? 'inherit' : g <= 0 ? 'var(--good)' : 'var(--bad)'}">${signedPct(g)}</td>`;
-      return `<tr><td>${esc(p.name)}</td><td class="num">${p.neural == null ? 'unsolved' : p.neural}</td><td class="num">${p.classical ?? '–'}</td><td class="num">${p.record ?? '–'}</td>${cell(rel(p.neural, p.classical))}${cell(rel(p.neural, p.record))}</tr>`;
+      return `<tr><td class="name">${esc(p.name)}<span class="pid">${esc(p.pid || '')}</span></td>${p.neural == null ? '<td class="num unsolved">unsolved</td>' : `<td class="num">${p.neural}</td>`}<td class="num">${p.classical ?? '–'}</td><td class="num">${p.record ?? '–'}</td>${cell(rel(p.neural, p.classical))}${cell(rel(p.neural, p.record))}</tr>`;
     }).join('');
     const ev = sel.eval;
-    const how = `Sum = cost + cycles + area, <b>lower is better</b>. <b>Neural</b>: this checkpoint's greedy search${ev.lookaheads ? ` (${ev.lookaheads} look-aheads per move)` : ''} on ${ev.layouts_per_puzzle ? ev.layouts_per_puzzle + ' sampled layouts + ' : 'sampled layouts and '}the classical solver's layout; best Sum found. <b>Classical</b>: ${esc(ev.classical_runner || 'Hybrid')} given ${ev.classical_ms ? (ev.classical_ms / 1000) + ' s' : 'a short budget'} per puzzle, run once. <b>vs</b> columns: (neural − other) / other; <span style="color:var(--bad)">+ = network worse</span>, <span style="color:var(--good)">− = network better</span>. None of these puzzles was used in training.`;
-    detail = `<div class="panel-head"><h2>${esc(sel.id)} on held-out puzzles</h2></div><p class="t-note" style="margin:0 0 8px;font-size:12.5px;color:var(--muted)">${how}</p><div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th>Neural Sum</th><th>Best classical</th><th>Record</th><th>vs classical</th><th>vs record</th></tr></thead><tbody>${pr}</tbody></table></div>`;
+    const how = `Sum = cost + cycles + area, <b>lower is better</b>. <b>Neural</b>: this checkpoint's greedy search${ev.lookaheads ? ` (${ev.lookaheads} look-aheads per move)` : ''} on ${ev.layouts_per_puzzle ? ev.layouts_per_puzzle + ' sampled layouts + ' : 'sampled layouts and '}the classical solver's layout; best Sum found. <b>Classical</b>: ${esc(ev.classical_runner || 'Hybrid')} given ${ev.classical_ms ? (ev.classical_ms / 1000) + ' s' : 'a short budget'} per puzzle, run once. <b>vs</b> columns: (neural − other) / other: <span class="worse">+ network worse</span>, <span class="better">− network better</span>. None of these puzzles was used in training.`;
+    detail = `<div class="panel-head"><h2>${esc(sel.id)} on held-out puzzles</h2></div><p class="t-howto">${how}</p><div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th class="num">Neural Sum</th><th class="num">Best classical</th><th class="num">Record</th><th class="num">vs classical</th><th class="num">vs record</th></tr></thead><tbody>${pr}</tbody></table></div>`;
   }
   const recs = run.records.length ? run.records.map((r) => `<li>${esc(r.pid)}: Sum ${esc(r.sum)} ${r.verified_by ? '(verified by ' + esc(r.verified_by) + ')' : ''}</li>`).join('') : '<li class="note">No new records yet. Records only count after omsim confirms them.</li>';
-  setHTML($('t-results'), `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Checkpoint</th><th>Stage</th><th>Step</th><th>Solve rate</th><th>vs classical</th><th>vs record</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${detail}<div class="panel-head"><h2>New records</h2></div><ul class="t-records">${recs}</ul>`);
+  setHTML($('t-results'), `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Checkpoint</th><th>Stage</th><th class="num">Step</th><th class="num">Solve rate</th><th class="num">vs classical</th><th class="num">vs record</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${detail}<div class="panel-head"><h2>New records</h2></div><ul class="t-records">${recs}</ul>`);
 }
 
 // ---------------------------------------------------------------- hardware, throughput, data, log
@@ -270,7 +274,7 @@ function renderData(run) {
   const parts = [['Leaderboard', m.mix_leaderboard, '--c-planner-3', d.leaderboard], ['Solver results', m.mix_solver, '--c-evolution-2', d.solver], ['Hindsight', m.mix_hindsight, '--c-nrpa-1', d.hindsight]];
   const bar = parts.map(([, w, c]) => `<i style="width:${(100 * w / tot).toFixed(1)}%;background:var(${c})"></i>`).join('');
   const rows = parts.map(([n, w, c, cnt]) => `<dt><i class="dot" style="background:var(${c})"></i>${n}</dt><dd>${pct(w / tot)} of samples · ${fmtN(cnt)} examples</dd>`).join('');
-  const cur = d.curriculum ? `<dt>Curriculum</dt><dd>difficulty ${d.curriculum[0]}–${d.curriculum[1]} · ${pct(run.settings.selfplay.leaderboard_share)} leaderboard puzzles</dd>` : '';
+  const cur = d.curriculum ? `<dt>Curriculum</dt><dd>difficulty ${d.curriculum[0]}–${d.curriculum[1]}${run.settings.selfplay.auto_curriculum ? " (auto)" : ""} · ${pct(run.settings.selfplay.leaderboard_share)} leaderboard puzzles</dd>` : '';
   const rep = d.replay_fill != null ? `<dt>Replay buffer</dt><dd>${pct(d.replay_fill)} of ${fmtN(run.settings.common.replay_buffer)} states</dd>` : '';
   setHTML($('t-data'), `<div class="mix" title="sampling mix used by the imitation stage">${bar}</div><dl class="t-kv">${rows}${cur}${rep}</dl>`);
 }
@@ -280,15 +284,57 @@ function renderLog(run) {
 }
 
 // ---------------------------------------------------------------- sample attempt
+// ---------------------------------------------------------------- tests (any checkpoint on any puzzles)
+function puzzleOptions() {
+  const sets = (OL().state && OL().state.sets) || {};
+  const opt = (p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.id)})${p.supported ? '' : ' – not simulated'}</option>`;
+  return `<optgroup label="Leaderboard">${(sets.lb || []).map(opt).join('')}</optgroup><optgroup label="Generated (Race tab)">${(sets.gen || []).map(opt).join('')}</optgroup>`;
+}
+function renderTests(run) {
+  const f = T.testFor && run.checkpoints.some((c) => c.id === T.testFor) ? T.testFor : null;
+  setHTML($('t-testform'), !f ? '' : `<div class="t-testform">
+    <label>Checkpoint<b style="font-size:13px;text-transform:none;letter-spacing:0;color:var(--ink)">${esc(f)}</b></label>
+    <label>Puzzles<select id="tt-set"><option value="heldout">held-out puzzles (as in evaluation)</option><option value="generated">generated set (Race tab)</option><option value="leaderboard">all leaderboard puzzles</option><option value="one">one puzzle…</option></select></label>
+    <label class="grow" id="tt-one-wrap" hidden>Puzzle<select id="tt-one">${puzzleOptions()}</select></label>
+    <label title="search simulations per move: more = better solutions, slower">Look-aheads<input id="tt-la" type="number" min="1" max="1024" value="${Math.max(32, run.settings.selfplay.lookaheads * 2)}"></label>
+    <label title="part layouts tried per puzzle; the network writes a program for each">Layouts / puzzle<input id="tt-lay" type="number" min="1" max="256" value="8"></label>
+    <button class="btn primary" data-act="test-run" data-id="${esc(f)}">Run test</button><button class="btn" data-act="test-close">Cancel</button></div>`);
+  const tests = (run.tests || []).slice().reverse();
+  if (!tests.length) { setHTML($('t-tests'), f ? '' : '<div class="t-empty">No tests yet.</div>'); return; }
+  const badge = (st) => `<span class="badge ${st === 'done' ? 'ok' : st === 'failed' ? 'bad' : st === 'running' || st === 'stopping' ? 'warn' : ''}">${esc(st)}</span>`;
+  setHTML($('t-tests'), tests.map((t) => {
+    const active = ['queued', 'running', 'stopping'].includes(t.status);
+    const solved = (t.results || []).filter((r) => r.neural != null).length;
+    const open = T.openTest === t.id;
+    const head = `<div class="t-test-head">${badge(t.status)}<b>${esc(t.id)}</b><span class="grow">${esc(t.checkpoint)} on ${esc(t.label)} · ${t.lookaheads} look-aheads · ${t.layouts} layouts${t.total ? ` · ${t.done}/${t.total} puzzles, ${solved} solved` : ''}${t.message ? ' · ' + esc(t.message) : ''}</span>
+      ${active ? `<button data-act="test-stop" data-id="${esc(t.id)}">Stop</button>` : `<button data-act="test-del" data-id="${esc(t.id)}">Remove</button>`}
+      ${(t.results || []).length ? `<button data-act="test-toggle" data-id="${esc(t.id)}">${open ? 'Hide' : 'Show'} results</button>` : ''}</div>`;
+    const prog = active && t.total ? `<div class="t-prog"><i style="width:${(100 * t.done / t.total).toFixed(1)}%"></i></div>` : '';
+    let table = '';
+    if (open && t.results && t.results.length) {
+      const rel = (a, b) => (a != null && b) ? (a - b) / b : null;
+      const cell = (g) => `<td class="num" style="color:${g == null ? 'inherit' : g <= 0 ? 'var(--good)' : 'var(--bad)'}">${signedPct(g)}</td>`;
+      const rows = t.results.map((r) => `<tr><td class="name">${esc(r.name)}<span class="pid">${esc(r.pid)}</span></td>${r.neural == null ? `<td class="num unsolved">${r.note ? esc(r.note) : 'unsolved'}</td>` : `<td class="num">${r.neural}</td>`}<td class="num">${r.classical ?? '–'}</td><td class="num">${r.record ?? '–'}</td>${cell(rel(r.neural, r.classical))}${cell(rel(r.neural, r.record))}
+        <td>${r.neural != null ? `<button data-act="test-replay" data-test="${esc(t.id)}" data-pid="${esc(r.pid)}">Replay</button> <a href="/api/train/solution?run=${encodeURIComponent(run.id)}&test=${encodeURIComponent(t.id)}&pid=${encodeURIComponent(r.pid)}">.solution</a>` : ''}</td></tr>`).join('');
+      table = `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th class="num">Neural Sum</th><th class="num">Best classical</th><th class="num">Record</th><th class="num">vs classical</th><th class="num">vs record</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    }
+    return `<div class="t-test">${head}${prog}${table}</div>`;
+  }).join(''));
+}
+
 async function renderSample(run) {
-  const s = run.sample;
+  const s = T.forced || run.sample;
+  if (T.forced) {
+    const f = T.forced;
+    setHTML($('t-top'), `<div class="top3"><span class="note">${esc(f.note)}</span><span class="note">cost <b class="mono">${f.cost ?? '–'}</b> · cycles <b class="mono">${f.cycles ?? '–'}</b> · area <b class="mono">${f.area ?? '–'}</b> · Sum <b class="mono">${f.sum}</b></span><button data-act="live">Back to the live sample</button></div>`);
+  }
   if (!s || !s.solution) {
     setHTML($('t-sample-note'), ''); setHTML($('t-top'), '<div class="t-empty">The trainer sends a sample attempt every few seconds while it runs.</div>');
     if (T.play) { T.play = null; T.playKey = null; const c = $('t-cv'); c.getContext('2d').clearRect(0, 0, c.width, c.height); }
     return;
   }
   const key = s.pid + ':' + JSON.stringify(s.solution);
-  setHTML($('t-sample-note'), esc(s.note || '') + ' · ' + esc(s.pid));
+  setHTML($('t-sample-note'), (T.forced ? 'replay · ' : '') + esc(s.note || '') + ' · ' + esc(s.pid));
   if (key !== T.playKey) {
     T.playKey = key;
     await OL().loadFull(s.pid);
@@ -330,12 +376,31 @@ document.addEventListener('click', (e) => {
   else if (a === 'ckpt') { T.selCkpt = el.dataset.id; render(); }
   else if (a === 'branch') control({ action: 'branch', run: run.id, checkpoint: el.dataset.id }).then((ok) => ok && OL().toast('New run started from ' + el.dataset.id));
   else if (a === 'promote') control({ action: 'promote', run: run.id, checkpoint: el.dataset.id });
+  else if (a === 'test-open') { T.testFor = el.dataset.id; render(); $('t-testform').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+  else if (a === 'test-close') { T.testFor = null; render(); }
+  else if (a === 'ckpts-all' || a === 'ckpts-less') { T.allCkpts = a === 'ckpts-all'; render(); }
+  else if (a === 'test-run') {
+    const set = $('tt-set').value;
+    const puzzles = set === 'one' ? [$('tt-one').value] : set;
+    control({ action: 'test', run: run.id, checkpoint: el.dataset.id, puzzles, lookaheads: +$('tt-la').value, layouts: +$('tt-lay').value })
+      .then((ok) => { if (ok) { T.testFor = null; render(); OL().toast('Test queued: the trainer runs it next (between training steps)'); } });
+  }
+  else if (a === 'test-stop') control({ action: 'test_stop', run: run.id, test: el.dataset.id });
+  else if (a === 'test-del') control({ action: 'test_delete', run: run.id, test: el.dataset.id });
+  else if (a === 'test-toggle') { T.openTest = T.openTest === el.dataset.id ? null : el.dataset.id; render(); }
+  else if (a === 'test-replay') {
+    const t = (run.tests || []).find((x) => x.id === el.dataset.test); const r = t && t.results.find((x) => x.pid === el.dataset.pid);
+    if (r && r.solution) { T.forced = { pid: r.pid, solution: r.solution, steps: [], note: `${t.id}: ${t.checkpoint} on ${r.name}`, sum: r.neural, cost: r.cost, cycles: r.cycles, area: r.area }; render(); $('t-cv').scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+  }
+  else if (a === 'live') { T.forced = null; T.playKey = null; render(); }
 });
 document.addEventListener('change', (e) => {
   const el = e.target;
   if (!el.closest || !el.closest('#training')) return;
   if (el.dataset.act === 'select-run') { T.formKey = ''; T.edits = {}; T.series = null; control({ action: 'select', run: el.value }); }
   else if (el.dataset.act === 'job') control({ action: 'settings', run: T.st.active, settings: { jobs: { [el.dataset.k]: el.checked } } });
+  else if (el.id === 'tt-set') $('tt-one-wrap').hidden = el.value !== 'one';
+  else if (el.closest('#t-testform')) return;
   else onInput(e);
 });
 document.addEventListener('input', (e) => { if (e.target.closest && e.target.closest('#t-settings')) onInput(e); });

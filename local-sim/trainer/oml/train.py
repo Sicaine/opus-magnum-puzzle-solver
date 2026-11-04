@@ -37,7 +37,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
-    "selfplay": {"lookaheads": 16, "difficulty_min": 2, "difficulty_max": 12, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1},
+    "selfplay": {"lookaheads": 16, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1},
     "common": {"model": "small (7M)", "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 2000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
@@ -153,6 +153,10 @@ class Trainer:
         self.last_eval_ckpt = None
         self.weights_version = 0
         self.micro = 0
+        self.cur_hi = None
+        self.cur_window: list[bool] = []
+        self.tests_wanted: dict[str, dict] = {}
+        self.tests_started: set[str] = set()
         self.crashes: dict[str, int] = {}
         self.learner_state = "starting"
         self.last_step_t = now()
@@ -379,6 +383,8 @@ class Trainer:
                 self.model.train()
                 self.opt.zero_grad(set_to_none=True)
                 pls, vls, accs = [], [], []
+                src = torch.from_numpy(b["source"]).to(self.dev_learn)
+                hit_demo = n_demo = hit_sp = n_sp = 0
                 for i in range(0, b["b"], micro):
                     sl = slice(i, i + micro)
                     frac = (min(i + micro, b["b"]) - i) / b["b"]
@@ -389,6 +395,11 @@ class Trainer:
                         raise FloatingPointError(f"non-finite loss {loss.item()} at step {self.step}")
                     (loss * frac).backward()
                     pls.append(pl * frac); vls.append(vl * frac); accs.append(acc * frac)
+                    with torch.no_grad():  # split: expert moves vs the search's choice
+                        hit = logits.argmax(-1) == b["policy"][sl].argmax(-1)
+                        is_sp = src[sl] == 3
+                        hit_demo += int((hit & ~is_sp).sum()); n_demo += int((~is_sp).sum())
+                        hit_sp += int((hit & is_sp).sum()); n_sp += int(is_sp.sum())
                 pl, vl, acc = sum(pls), sum(vls), sum(accs)
                 gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
@@ -397,7 +408,12 @@ class Trainer:
                 self.last_step_t = now()
             self.ema.add("policy_loss", pl.item())
             self.ema.add("value_loss", vl.item())
-            self.ema.add("accuracy", acc.item())
+            # "accuracy": top move = the demonstrated (expert/solver/hindsight) move;
+            # "search_agreement": top move = the self-play search's choice (a different target)
+            if n_demo:
+                self.ema.add("accuracy", hit_demo / n_demo)
+            if n_sp:
+                self.ema.add("search_agreement", hit_sp / n_sp)
             self.ema.add("grad_norm", float(gn))
             self.rates["train_steps"].add()
             self.rates["samples_consumed"].add(b["b"])
@@ -442,6 +458,8 @@ class Trainer:
     def task_weights(self):
         sp = self.settings["selfplay"]
         lo, hi = float(sp["difficulty_min"]), float(sp["difficulty_max"])
+        if sp.get("auto_curriculum", True):
+            hi = self.curriculum_ceiling()
         share = float(sp["leaderboard_share"])
         is_lb = [self.task_pid[n].startswith("lb:") for n in self.sp_tasks]
         n_lb = max(1, sum(is_lb))
@@ -495,7 +513,39 @@ class Trainer:
                 last_drain = now()
                 self.handle_finished(json.loads(self.sp.drain(self.replay, True)), "selfplay")
 
+    def curriculum_ceiling(self):
+        """Effective difficulty ceiling of the auto curriculum, inside [difficulty_min, difficulty_max]."""
+        sp = self.settings["selfplay"]
+        lo, hi = int(sp["difficulty_min"]), int(sp["difficulty_max"])
+        if self.cur_hi is None:
+            self.cur_hi = min(hi, lo + 4)  # start easy
+        self.cur_hi = max(min(lo + 1, hi), min(hi, self.cur_hi))
+        return self.cur_hi
+
+    def adapt_curriculum(self, fin):
+        """Auto curriculum: keep 20-50 % of self-play attempts on generated puzzles solved by moving the
+        difficulty ceiling one step at a time (every 100 attempts)."""
+        if not self.settings["selfplay"].get("auto_curriculum", True):
+            return
+        self.cur_window += [f["outcome"]["ok"] for f in fin if not f["task"].startswith("lb:")]
+        if len(self.cur_window) < 100:
+            return
+        rate = sum(self.cur_window) / len(self.cur_window)
+        self.cur_window = []
+        old = self.curriculum_ceiling()
+        if rate < 0.2:
+            self.cur_hi = old - 1
+        elif rate > 0.5:
+            self.cur_hi = old + 1
+        new = self.curriculum_ceiling()
+        if new != old:
+            self.log(f"auto curriculum: {rate:.0%} of attempts solved -> difficulty ceiling {old} -> {new}")
+            if self.sp:
+                self.sp.set_weights(self.task_weights())
+
     def handle_finished(self, fin, where):
+        if where == "selfplay":
+            self.adapt_curriculum(fin)
         for f in fin:
             o = f["outcome"]
             pid = f["task"]
@@ -573,14 +623,98 @@ class Trainer:
     def eval_job(self):
         while not self.quit:
             time.sleep(0.5)
-            cid = self.eval_due
-            if not cid or self.restarting:
+            if self.restarting:
                 continue
-            self.eval_due = False
-            try:
+            # tests someone asked for in the tab go before the automatic evaluation
+            todo = [t for t in self.tests_wanted.values() if t["status"] in ("queued", "running") and t["id"] not in self.tests_started]
+            if todo:
+                todo.sort(key=lambda t: int(t["id"].split("-")[-1]) if t["id"].split("-")[-1].isdigit() else 0)
+                self.tests_started.add(todo[0]["id"])
+                self.run_test(todo[0])
+                continue
+            cid = self.eval_due
+            if cid:
+                self.eval_due = False
                 self.run_eval(cid)
-            except Exception:
-                traceback.print_exc()
+
+    # ------------------------------------------------------------------ test jobs (Test button)
+    def test_puzzles(self, spec):
+        p = spec["puzzles"]
+        if p == "heldout":
+            ids = self.eval_gen + [i for i in self.holdout_lb]
+        elif p == "leaderboard":
+            ids = sorted(i for i in self.puzzles if i.startswith("lb:"))
+        elif p == "generated":
+            ids = sorted((i for i in self.puzzles if i.startswith(f"g{EVAL_GEN_SEED}-")), key=lambda x: int(x.split("-")[1]))
+        else:
+            ids = [i for i in p if i in self.puzzles]
+        return ids
+
+    def run_test(self, spec):
+        """A checkpoint on any puzzles: greedy search over sampled layouts (+ the classical layout when
+        known), best Sum per puzzle, with the solution so the tab can replay and download it."""
+        tid, cid = spec["id"], spec["checkpoint"]
+        path = self.ckpt_path(self.run, cid)
+        if not path.exists():
+            self.outbox["test"] = {"id": tid, "status": "failed", "message": f"{cid} is not on this machine ({path})"}
+            return
+        d = torch.load(path, map_location="cpu", weights_only=False)
+        model = Net(self.C["slot_vocab"], self.A, d["size"]).to(self.dev_inf).eval()
+        model.load_state_dict(d["model"])
+        ids = self.test_puzzles(spec)
+        sims, per = int(spec.get("lookaheads", 32)), int(spec.get("layouts", 8))
+        rows, t0 = [], now()
+        self.log(f"{tid}: {cid} on {len(ids)} puzzles ({sims} look-aheads, {per} layouts each)")
+        stopped = False
+        chunk = 16
+        for c0 in range(0, len(ids), chunk):
+            if self.quit or self.tests_wanted.get(tid, {}).get("status") == "stopping":
+                stopped = True
+                break
+            part = ids[c0:c0 + chunk]
+            tasks, unsupported = [], []
+            for k, pid in enumerate(part):
+                if not self.puzzles[pid]["supported"]:
+                    unsupported.append(pid)
+                    continue
+                tasks += self.lib.make_layouts(pid, per, 700_000 + c0 + k)
+                if f"solver:{pid}" in self.solver_tasks():
+                    tasks.append(f"solver:{pid}")
+            best: dict[str, dict] = {}
+            if tasks:
+                sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
+                while not self.quit:
+                    if self.tests_wanted.get(tid, {}).get("status") == "stopping":
+                        stopped = True
+                        break
+                    n = sp.advance()
+                    if n:
+                        logits, values = self.infer(model, self.dev_inf, sp.pending(self.max_tok))
+                        sp.feed(logits.tobytes(), values.tobytes())
+                    for f in json.loads(sp.drain(None, True)):
+                        if f["outcome"]["ok"] and (f["task"] not in best or f["outcome"]["sum"] < best[f["task"]]["outcome"]["sum"]):
+                            best[f["task"]] = f
+                    if n == 0 and json.loads(sp.stats())["active"] == 0:
+                        break
+            for pid in part:
+                f = best.get(pid)
+                rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": f["outcome"]["sum"] if f else None,
+                             "classical": self.classical.get(pid), "record": self.puzzles[pid].get("record_sum"),
+                             "solution": f["solution"] if f else None, "note": "not simulated" if pid in unsupported else None,
+                             "cost": f["outcome"]["cost"] if f else None, "cycles": f["outcome"]["cycles"] if f else None, "area": f["outcome"]["area"] if f else None})
+            self.outbox["test"] = {"id": tid, "status": "running", "done": len(rows), "total": len(ids), "results": rows}
+            if stopped:
+                break
+        solved = sum(1 for r in rows if r["neural"])
+        msg = f"solved {solved}/{len(rows)} in {now() - t0:.0f}s" + (" (stopped)" if stopped else "")
+        self.outbox["test"] = {"id": tid, "status": "stopped" if stopped else "done", "done": len(rows), "total": len(ids), "results": rows, "message": msg}
+        self.log(f"{tid}: {msg}")
+
+    def solver_tasks(self):
+        if getattr(self, "_solver_tasks_n", -1) != len(self.lib.task_names("solver:")):
+            self._solver_tasks = set(self.lib.task_names("solver:"))
+            self._solver_tasks_n = len(self._solver_tasks)
+        return self._solver_tasks
 
     def run_eval(self, cid):
         if self.eval_tasks is None:
@@ -709,6 +843,7 @@ class Trainer:
             self.restart_seen = rr
             self.restart_done_for = self.settings_version
             self.restart_stage()
+        self.tests_wanted = {t["id"]: t for t in ans.get("tests") or []}
         if ans.get("promoted") and ans["promoted"] != self.promoted:
             self.promoted = ans["promoted"]
             threading.Thread(target=self.export, args=(self.promoted,), daemon=True).start()
@@ -716,6 +851,8 @@ class Trainer:
     def metrics(self):
         m = {k: v for k, v in self.ema.v.items() if v is not None and math.isfinite(v)}
         m["lr"] = self.lr()
+        if self.stage == "selfplay" and self.settings["selfplay"].get("auto_curriculum", True):
+            m["curriculum_ceiling"] = float(self.curriculum_ceiling())
         if self.recent:
             m["selfplay_solved"] = sum(1 for ok, _ in self.recent if ok) / len(self.recent)
             m["selfplay_reward"] = sum(r for _, r in self.recent) / len(self.recent)
@@ -734,7 +871,7 @@ class Trainer:
             "metrics": {k: round(v, 6) for k, v in self.metrics().items()},
             "throughput": {k: round(v, 2) for k, v in tp.items()},
             "data": {"leaderboard": st["by_source"]["leaderboard"], "solver": st["by_source"]["solver"], "hindsight": st["by_source"]["hindsight"], "selfplay": st["by_source"]["selfplay"],
-                     "curriculum": [self.settings["selfplay"]["difficulty_min"], self.settings["selfplay"]["difficulty_max"]], "replay_fill": round(st["decisions"] / max(1, st["capacity"]), 4)},
+                     "curriculum": [self.settings["selfplay"]["difficulty_min"], self.curriculum_ceiling() if self.settings["selfplay"].get("auto_curriculum", True) else self.settings["selfplay"]["difficulty_max"]], "replay_fill": round(st["decisions"] / max(1, st["capacity"]), 4)},
             "system": {"actors": self.a.n_envs or self.prof.get("n_envs", 256), "replayFill": round(st["decisions"] / max(1, st["capacity"]), 4), "cpuThreads": self.threads,
                        "model": self.size, "learner": str(self.dev_learn), "inference": str(self.dev_inf)},
         }
@@ -793,7 +930,7 @@ class Trainer:
                         self.log(f"learner has not stepped for {now() - self.last_step_t:.0f} s (state: {self.learner_state}; crashes: {self.crashes or 'none'})")
                     print(f"[{self.stage} {self.status}] learner: {self.learner_state} · step {self.step} loss {m.get('policy_loss', float('nan')):.3f} acc {m.get('accuracy', float('nan')):.3f} "
                           f"held-out {m.get('heldout_accuracy', float('nan')):.3f} replay {len(self.replay)} " +
-                          (f"self-play solved {m.get('selfplay_solved', 0):.2f} evals/s {self.rates['evals'].rate():.0f}" if self.stage == "selfplay" else ""), flush=True)
+                          (f"search-agree {m.get('search_agreement', float('nan')):.3f} self-play solved {m.get('selfplay_solved', 0):.2f} evals/s {self.rates['evals'].rate():.0f}" if self.stage == "selfplay" else ""), flush=True)
                 if t_end and now() > t_end:
                     break
                 time.sleep(self.a.report_every)
@@ -839,6 +976,13 @@ def main(argv=None):
     if a.profile == "cpu-smoke":
         a.cpu = True
         torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
+    import signal
+
+    def _term(*_):  # `kill` / start.sh: stop like Ctrl-C (checkpoint first)
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _term)
+    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:  # started in the background by a script
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     Trainer(a).main()
 
 
