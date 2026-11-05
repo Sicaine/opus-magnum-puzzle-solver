@@ -47,7 +47,7 @@ const last = (run, key) => { const s = run.metrics[key]; return s && s.length ? 
 function render() {
   const run = activeRun(); if (!run) return;
   if (!T.group) T.group = run.stage;
-  renderStatus(run); renderPipeline(run); renderSettings(run); renderCurves(run); renderProgress(run); renderResults(run); redrawHover();
+  renderStatus(run); renderPipeline(run); renderSettings(run); renderCurves(run); renderResults(run); redrawHover();
   renderHardware(); renderThroughput(run); renderData(run); renderLog(run); renderSample(run); renderTests(run);
 }
 
@@ -238,16 +238,17 @@ document.addEventListener('pointermove', (e) => {
 document.addEventListener('pointerleave', hideHover);
 
 function chainOf(run) { const out = [run.id]; let r = run; while (r && r.parent) { out.push(r.parent[0]); r = T.st.runs.find((x) => x.id === r.parent[0]); } return out; }
+const REAL = 'held-out solved';  // the evaluation, offered in the chart's selector next to the training metrics
 function renderCurves(run) {
   const fams = new Set();
   for (const r of T.st.runs) for (const k of Object.keys(r.metrics)) if (!k.startsWith('tp.')) fams.add(k.replace(/^heldout_/, ''));
   const list = [...fams].sort();
-  if (!T.series || !fams.has(T.series)) T.series = list.includes('selfplay_solved') ? 'selfplay_solved' : list.includes('accuracy') ? 'accuracy' : list[0];
-  setHTML($('t-series'), list.map((f) => `<button class="chip ${f === T.series ? '' : 'ghost'}" data-act="series" data-s="${esc(f)}">${esc(f.replace(/_/g, ' '))}</button>`).join(''));
+  if (!T.series || (T.series !== REAL && !fams.has(T.series))) T.series = REAL;
+  setHTML($('t-series'), [REAL, ...list].map((f) => `<button class="chip ${f === T.series ? '' : 'ghost'}" data-act="series" data-s="${esc(f)}">${esc(f.replace(/_/g, ' '))}</button>`).join(''));
   const chain = chainOf(run);
   for (const r of T.st.runs) if (T.showRuns[r.id] === undefined) T.showRuns[r.id] = chain.includes(r.id);
+  if (T.series === REAL) { setHTML($('t-runs'), ''); renderProgress(run); return; }
   setHTML($('t-runs'), T.st.runs.map((r) => `<button class="chip" data-act="run-toggle" data-r="${esc(r.id)}" aria-pressed="${!!T.showRuns[r.id]}"><i class="dot" style="background:${runColor(r.id)}"></i>${esc(r.name)}</button>`).join('') + `<span class="note">solid = training, dashed = held-out · brass dots = setting and stage changes</span>` + [[0, 'All steps'], [20000, 'Last 20k'], [5000, 'Last 5k']].map(([n, l]) => `<button class="chip ${T.range === n ? '' : 'ghost'}" data-act="range" data-n="${n}">${l}</button>`).join(''));
-  if (!T.series) { setHTML($('t-curves'), '<div class="t-empty">No learning curves yet: start the run and connect a trainer.</div>'); return; }
   const series = []; const markers = [];
   for (const r of T.st.runs) {
     if (!T.showRuns[r.id]) continue;
@@ -307,16 +308,14 @@ function trend(ev) {
 const dur = (s) => s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' days';
 function renderProgress(run) {
   const ev = run.checkpoints.filter((c) => c.eval && c.eval.puzzles && c.eval.puzzles.length).map(evalStats);
-  if (!ev.length) { setHTML($('t-score'), '<div class="t-empty">The first evaluation arrives with the first checkpoint.</div>'); setHTML($('t-score-chart'), ''); return; }
-  const cur = ev[ev.length - 1], prev = ev[ev.length - 2], top = ev.reduce((a, b) => (b.solved >= a.solved ? b : a));
-  const d = prev ? cur.solved - prev.solved : null;
+  if (!ev.length) { setHTML($('t-curves'), '<div class="t-empty">The first evaluation arrives with the first checkpoint.</div>'); setHTML($('t-legend'), ''); return; }
+  const cur = ev[ev.length - 1], top = ev.reduce((a, b) => (b.solved >= a.solved ? b : a));
   const tr = trend(ev), speed = (run.throughput && run.throughput.train_steps_per_s) || 0, ahead = 20000;
-  let verdict, cls = '', proj = '–', projNote = 'needs 4 evaluations';
+  let verdict, cls = '', proj = '–';
   if (cur.solved >= cur.classical) { verdict = `The network solves as many held-out puzzles as the classical solver.`; cls = 'good'; }
   if (tr) {
     const at = Math.max(0, Math.min(cur.total, tr.icpt + tr.slope * (cur.step + ahead)));
-    proj = `${at.toFixed(0)}<span class="note"> ±${tr.noise.toFixed(1)}</span>`;
-    projNote = `after ${fmtN(ahead)} more steps${speed ? ' (about ' + dur(ahead / speed) + ')' : ''}`;
+    proj = `${at.toFixed(0)} ±${tr.noise.toFixed(1)}`;
     if (!tr.real) verdict = verdict || `<b>No reliable trend.</b> <span>The last ${tr.n} evaluations moved ${tr.gain >= 0 ? '+' : ''}${tr.gain.toFixed(1)} puzzles, within the usual scatter of ±${tr.noise.toFixed(1)}. Treat the projection as flat.</span>`;
     else if (tr.slope > 0) {
       const need = cur.classical - cur.solved, steps = need / tr.slope;
@@ -324,14 +323,7 @@ function renderProgress(run) {
       cls = cls || 'good';
     } else { verdict = verdict || `<b>Falling:</b> <span>about ${(tr.slope * 10000).toFixed(1)} puzzles per 10k steps over the last ${tr.n} evaluations.</span>`; cls = 'bad'; }
   } else verdict = verdict || `<span>${ev.length} evaluation${ev.length > 1 ? 's' : ''} so far; a projection needs at least 4.</span>`;
-  const delta = d == null ? 'first evaluation' : d === 0 ? 'same as the previous evaluation' : `<span class="${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : ''}${d}</span> since the previous evaluation`;
-  setHTML($('t-score'), `<div class="t-score">
-    <div class="big"><small>Held-out puzzles solved</small><b>${cur.solved}<span> / ${cur.total}</span></b><div class="t-gauge" title="the mark is the classical solver"><i style="width:${(100 * cur.solved / cur.total).toFixed(1)}%"></i><u style="left:${(100 * cur.classical / cur.total).toFixed(1)}%"></u></div><span class="note">${delta} · ${esc(cur.id)}</span></div>
-    <div><small>Classical solver</small><b>${cur.classical}</b><span class="note">the number to beat</span></div>
-    <div><small>Best so far</small><b>${top.solved}</b><span class="note">${esc(top.id)} · step ${fmtN(top.step)}</span></div>
-    <div><small>Equal or better Sum</small><b>${cur.beat}</b><span class="note">of ${cur.solved} solved, vs classical</span></div>
-    <div><small>Projected</small><b>${proj}</b><span class="note">${projNote}</span></div>
-  </div><div class="t-verdict ${cls}">${verdict}</div>`);
+  setHTML($('t-legend'), `<span>Solved <b>${cur.solved} / ${cur.total}</b></span><span>Classical <b>${cur.classical}</b></span><span>Best <b>${top.solved}</b> at step ${fmtN(top.step)}</span><span>Equal or better Sum <b>${cur.beat}</b></span>${cur.attempts ? `<span>Attempts <b>${cur.attemptsSolved} / ${cur.attempts}</b></span>` : ''}<span>In ${fmtN(ahead)} steps${speed ? ' (' + dur(ahead / speed) + ')' : ''} <b>${proj}</b></span><span class="${cls}">${verdict}</span>`);
   const info = (e) => [`${e.id} · ${e.stage}`, `generated ${e.gen}/${e.genT} · leaderboard ${e.lb}/${e.lbT}`, e.onSolver != null ? `${e.sampled} solved on sampled layouts · ${e.onSolver} on solver layouts · ${e.attemptsSolved}/${e.attempts} attempts` : `${e.sampled} won on sampled layouts`, `median Sum vs classical ${signedPct(e.gap)}`, ...(e.look ? [`${e.look} look-aheads`] : [])];
   const accent = css('--accent'), brass = css('--brass'), series = [
     { color: accent, name: 'Solved', dots: true, area: true, showDelta: true, pts: ev.map((e) => [e.step, e.solved, { t: e.t, info: info(e) }]) },
@@ -343,7 +335,7 @@ function renderProgress(run) {
     band = [a, a + (b - a) / 2, b].map((x) => [x, Math.max(0, f(x) - tr.noise), Math.min(cur.total, f(x) + tr.noise)]);
   }
   const num = (v) => String(+(+v).toFixed(1));
-  setHTML($('t-score-chart'), lineChart(series, [], num, { id: 'score', height: 200, floor: 0, band, bandColor: accent, refs: [{ y: cur.classical, label: `Classical ${cur.classical}`, color: css('--bad') }], tickFmt: (v) => String(+(+v).toFixed(1)), label: 'held-out puzzles solved by evaluation' }));
+  setHTML($('t-curves'), lineChart(series, [], num, { id: 'curves', floor: 0, band, bandColor: accent, refs: [{ y: cur.classical, label: `Classical ${cur.classical}`, color: css('--bad') }], tickFmt: (v) => String(+(+v).toFixed(1)), label: 'held-out puzzles solved by evaluation' }));
 }
 
 // ---------------------------------------------------------------- results

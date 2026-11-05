@@ -52,7 +52,7 @@ After changing Rust code under `om-core/` or `om-py/`:
 
 ## Checking on a run
 
-The first panel of the Training tab, **Real progress**, is the number to follow: held-out puzzles solved against
+The chart's first option on the Training tab, **held-out solved**, is the number to follow: puzzles solved against
 the best of four classical solvers, with a projection that says when a change is within evaluation noise. The
 evaluation is a fixed test: the same 8 sampled layouts per puzzle, 64 look-aheads, and the solvers' layouts from
 `runs/eval-solvers.jsonl` (delete that file to re-run them). `attempts_solved` is the finest measure of it. A run
