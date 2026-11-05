@@ -8,7 +8,10 @@ works with fused attention kernels (no T x T bias tensor to materialise).
 Heads:
   * policy - logits over the 12 actions for the arm being decided (masked to legal actions);
     reads the query arm's token together with the global token,
-  * value  - expected ranked reward in [-1, 1], read from the global token.
+  * value  - expected ranked reward in [-1, 1], read from the global token,
+  * layout scorer - from the features of a starting state: will the network solve this layout, and
+    how large is its Sum against the puzzle's other solved layouts. Trained on finished attempts,
+    without touching the shared layers, and used to choose layouts.
 """
 from __future__ import annotations
 
@@ -81,11 +84,19 @@ class Net(nn.Module):
         self.ln_f = nn.LayerNorm(d)
         self.pol = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, n_act))
         self.val = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        lay_head = lambda: nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(0.1), nn.Linear(d, 1))
+        self.lay_solved, self.lay_sum = lay_head(), lay_head()
+        self.register_buffer("lay_steps", torch.zeros(1, dtype=torch.long))
         for e in self.emb:
             nn.init.normal_(e.weight, std=0.02 / math.sqrt(len(slot_vocab)))
 
-    def forward(self, toks, pos, ntok, mask):
-        """toks long [B,T,S]; pos float [B,T,2]; ntok long [B]; mask bool [B,A] -> (logits [B,A], value [B])."""
+    def load_state_dict(self, state_dict, *a, **k):
+        # checkpoints from before the layout scorer keep its fresh weights
+        own = {n: v for n, v in self.state_dict().items() if n.startswith("lay_")}
+        return super().load_state_dict({**own, **state_dict}, *a, **k)
+
+    def encode(self, toks, pos, ntok):
+        """Token features [B,T,D] and the mask of real tokens [B,T]."""
         B, T, S = toks.shape
         x = self.emb[0](toks[..., 0])
         for s in range(1, S):
@@ -95,7 +106,20 @@ class Net(nn.Module):
         cos, sin = self.rope.angles(pos)
         for blk in self.blocks:
             x = blk(x, cos, sin, attn_mask)
-        x = self.ln_f(x)
+        return self.ln_f(x), valid
+
+    def layout_scores(self, toks, pos, ntok):
+        """Starting states -> (logit of solving [B], predicted log Sum relative to the puzzle [B])."""
+        with torch.no_grad():
+            x, valid = self.encode(toks, pos, ntok)
+            w = valid[..., None].to(x.dtype)
+            f = torch.cat([x[:, 0], (x * w).sum(1) / w.sum(1)], dim=-1).float()
+        return self.lay_solved(f).squeeze(-1), self.lay_sum(f).squeeze(-1)
+
+    def forward(self, toks, pos, ntok, mask):
+        """toks long [B,T,S]; pos float [B,T,2]; ntok long [B]; mask bool [B,A] -> (logits [B,A], value [B])."""
+        B, T = toks.shape[:2]
+        x, valid = self.encode(toks, pos, ntok)
         is_q = (toks[..., 0] == T_ARM) & ((toks[..., 7] & F_QUERY) > 0) & valid
         q_idx = is_q.to(torch.int32).argmax(dim=1)
         hq = x[torch.arange(B, device=x.device), q_idx]

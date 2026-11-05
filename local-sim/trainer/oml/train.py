@@ -28,11 +28,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 import om
 
 from .client import Client
-from .data import batch_tensors, is_holdout_lb, obs_tensors
+from .data import batch_tensors, is_holdout_lb, obs_tensors, root_tensors
 from .demos import RUNNERS
 from .model import SIZES, Net, losses, n_params
 
@@ -40,7 +41,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
-    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True},
+    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True, "layout_scorer": True},
     "common": {"model": "small (7M)", "teacher": False, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
@@ -60,6 +61,12 @@ LOOKAHEAD_WINDOW = 2000  # recent attempts on generated puzzles that an auto loo
 LOOKAHEAD_STEPS = 4000  # training steps between decisions: the network must have learned from the last change
 LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
 FRESH_LAYOUT_STEPS = 2000  # training steps between new sampled layouts for self-play
+SCORER_KEEP = 60_000  # finished attempts the layout scorer learns from
+SCORER_BATCH = 128
+SCORER_EVERY = 4  # training steps per scorer step
+SCORER_READY = 1000  # scorer steps before its choices are used
+SCORER_POOL = 64  # sampled layouts per puzzle, of which self-play takes the best half of its share
+EVAL_SCORER_POOL, EVAL_SCORER_TOP = 2048, 8  # the evaluation's scored layouts per puzzle
 PLATEAU_WINDOW = 3  # evaluations averaged by the auto-pause, so one lucky evaluation does not reset it
 PLATEAU_MARGIN = 0.02  # of the evaluation's attempts: a smaller gain counts as no change
 LENGTH_BUCKETS = 4  # a batch is split by token count: attention cost grows with the square of the padded length
@@ -168,6 +175,7 @@ class Trainer:
         self.micro = 0
         self.cur_hi = None
         self.layout_round, self.layouts_at = 0, 0
+        self.lay_data, self.lay_at, self.lay_sums = [], 0, collections.defaultdict(lambda: collections.deque(maxlen=64))
         self.plateau_recent, self.plateau_best, self.plateau_step = [], None, 0
         self.cur_window: list[bool] = []
         self.auto_sims = None  # look-aheads chosen by the auto schedule (None: the setting)
@@ -285,7 +293,8 @@ class Trainer:
             model.load_state_dict(old.state_dict())
         self.size = size
         self.model = model
-        self.opt = torch.optim.AdamW(model.parameters(), lr=self.lr(), weight_decay=0.01, betas=(0.9, 0.95))
+        self.opt = torch.optim.AdamW([p for n, p in model.named_parameters() if not n.startswith("lay_")], lr=self.lr(), weight_decay=0.01, betas=(0.9, 0.95))
+        self.lay_opt = torch.optim.AdamW([p for n, p in model.named_parameters() if n.startswith("lay_")], lr=3e-4, weight_decay=0.05)
         self.infer_model = copy.deepcopy(model).to(self.dev_inf).eval()
         self.eval_model = copy.deepcopy(model).to(self.dev_inf).eval()
         self.weights_version += 1
@@ -398,6 +407,66 @@ class Trainer:
         mx = max(dens.values()) or 1.0  # acceptance weights: the relative density of each source
         return [dens[k] / mx for k in ("leaderboard", "solver", "hindsight", "selfplay")]
 
+    # ------------------------------------------------------------------ layout scorer
+    def scorer_add(self, pid, o, root):
+        """A finished attempt: its starting state and how it went."""
+        toks, pos = root
+        row = (pid, np.log(o["sum"]) if o["ok"] else None, np.array(toks, np.uint8).reshape(-1, self.S), np.array(pos, np.int16).reshape(-1, 2))
+        if o["ok"]:
+            self.lay_sums[pid].append(row[1])
+        if len(self.lay_data) < SCORER_KEEP:
+            self.lay_data.append(row)
+        else:
+            self.lay_data[self.lay_at] = row
+            self.lay_at = (self.lay_at + 1) % SCORER_KEEP
+
+    def scorer_step(self):
+        rows = random.sample(self.lay_data, SCORER_BATCH)
+        T = max(len(r[2]) for r in rows)
+        toks, pos = np.zeros((SCORER_BATCH, T, self.S), np.int64), np.zeros((SCORER_BATCH, T, 2), np.float32)
+        for i, r in enumerate(rows):
+            toks[i, :len(r[2])], pos[i, :len(r[3])] = r[2], r[3]
+        # Sum only means something against other solved layouts of the same puzzle
+        sums = [self.lay_sums[r[0]] for r in rows]
+        rel = [r[1] - np.mean(s) if r[1] is not None and len(s) > 1 else float("nan") for r, s in zip(rows, sums)]
+        dev = self.dev_learn
+        solved = torch.tensor([float(r[1] is not None) for r in rows], device=dev)
+        rel = torch.tensor(rel, dtype=torch.float32, device=dev)
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+            s, q = self.model.layout_scores(torch.from_numpy(toks).to(dev), torch.from_numpy(pos).to(dev), torch.tensor([len(r[2]) for r in rows], device=dev))
+        known = ~rel.isnan()
+        loss = F.binary_cross_entropy_with_logits(s.float(), solved) + (F.mse_loss(q.float()[known], rel[known]) if known.any() else 0.0)
+        self.lay_opt.zero_grad(set_to_none=True)
+        loss.backward()
+        self.lay_opt.step()
+        self.model.lay_steps += 1
+        self.ema.add("scorer_loss", loss.item())
+
+    def scorer_ready(self, model):
+        return self.settings["selfplay"].get("layout_scorer", True) and int(model.lay_steps) >= SCORER_READY
+
+    @torch.no_grad()
+    def rank_layouts(self, model, dev, by_puzzle):
+        """{puzzle: task names} with each list sorted best first: likely to be solved and a small Sum count
+        equally. Solving alone picks easy, expensive layouts; Sum alone picks layouts that fail."""
+        names = [n for v in by_puzzle.values() for n in v]
+        toks, pos, ntok = root_tensors(*self.lib.root_obs(names, self.max_tok, self.a.selfplay_max_len, self.threads), self.max_tok, self.S)
+        solved, sums = np.empty(len(names)), np.empty(len(names))
+        order = np.argsort(ntok)
+        for i in range(0, len(names), 4096):
+            ix = order[i:i + 4096]
+            T = int(ntok[ix].max())
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                s, q = model.layout_scores(torch.from_numpy(toks[ix, :T].astype(np.int64)).to(dev), torch.from_numpy(pos[ix, :T].astype(np.float32)).to(dev), torch.from_numpy(ntok[ix].astype(np.int64)).to(dev))
+            solved[ix], sums[ix] = s.float().cpu().numpy(), q.float().cpu().numpy()
+        out, at = {}, 0
+        for pid, v in by_puzzle.items():
+            s, q = solved[at:at + len(v)], sums[at:at + len(v)]
+            at += len(v)
+            score = (s - s.mean()) / (s.std() + 1e-6) - (q - q.mean()) / (q.std() + 1e-6)
+            out[pid] = [v[i] for i in np.argsort(-score)]
+        return out
+
     def learner(self):
         seed = 1
         while not self.quit:
@@ -465,6 +534,8 @@ class Trainer:
                 gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                 self.opt.step()
                 self.step += 1
+                if self.step % SCORER_EVERY == 0 and len(self.lay_data) >= SCORER_READY:
+                    self.scorer_step()
                 self.weights_version += 1
                 self.last_step_t = now()
             if self.dev_learn.type == "cuda":
@@ -556,9 +627,15 @@ class Trainer:
             if n.startswith("layout:"):
                 spots[self.task_pid[n]].append(i)
         self.layout_round += 1
+        scored = self.scorer_ready(self.infer_model)
         new = collections.defaultdict(list)
-        for n in self.lib.make_layouts_many(list(spots), self.a.layouts_per_puzzle, 2_000_000 + 10_000 * self.layout_round, self.threads):
+        for n in self.lib.make_layouts_many(list(spots), SCORER_POOL if scored else self.a.layouts_per_puzzle, 2_000_000 + 10_000 * self.layout_round, self.threads):
             new[n[len("layout:"):].rsplit(":", 1)[0]].append(n)
+        all_new = [n for v in new.values() for n in v]
+        if scored:  # half stay random: the network must not forget other layouts, and the scorer needs them too
+            for pid, names in self.rank_layouts(self.infer_model, self.dev_inf, new).items():
+                k = len(spots[pid]) // 2
+                new[pid] = names[:k] + random.sample(names[k:], min(len(names) - k, len(spots[pid]) - k))
         put, used, old = [], [], []
         for pid, names in new.items():
             for i, n in zip(spots[pid], names):
@@ -566,8 +643,8 @@ class Trainer:
                 del self.task_pid[self.sp_tasks[i]]
                 self.sp_tasks[i], self.task_pid[n] = n, pid
         self.sp.replace_tasks(self.lib, put, used)
-        self.lib.drop_tasks(old + list(set(n for v in new.values() for n in v) - set(used)))
-        self.log(f"self-play: {len(put)} fresh layouts in {now() - t:.1f}s")
+        self.lib.drop_tasks(old + list(set(all_new) - set(used)))
+        self.log(f"self-play: {len(put)} fresh {'scored ' if scored else ''}layouts in {now() - t:.1f}s")
 
     def lookaheads(self):
         """Look-aheads in use: the setting, or what the auto schedule raised it to."""
@@ -682,6 +759,9 @@ class Trainer:
         for f in fin:
             o = f["outcome"]
             pid = f["task"]
+            root = f.pop("root", None)
+            if root:
+                self.scorer_add(pid, o, root)
             self.rates["attempts"].add()
             self.rates["samples_produced"].add(f["decisions"])
             self.recent.append((o["ok"], f["reward"]))
@@ -911,15 +991,25 @@ class Trainer:
         by_solver = [t for ts in self.eval_solver_tasks.values() for t in ts]
         on_sampled, won_sampled = self.eval_pass(self.eval_tasks, sims)
         on_solver, won_solver = self.eval_pass(by_solver, sims)
+        on_scored, won_scored, n_scored = {}, 0, 0
+        if self.scorer_ready(self.eval_model):
+            pool = collections.defaultdict(list)
+            for n in self.lib.make_layouts_many(self.eval_ids, EVAL_SCORER_POOL, 910_000, self.threads):
+                pool[n[len("layout:"):].rsplit(":", 1)[0]].append(n)
+            scored = [n for v in self.rank_layouts(self.eval_model, self.dev_inf, pool).values() for n in v[:EVAL_SCORER_TOP]]
+            n_scored = len(scored)
+            on_scored, won_scored = self.eval_pass(scored, sims)
+            self.lib.drop_tasks([n for v in pool.values() for n in v])
         sum_of = lambda d, pid: d[pid]["outcome"]["sum"] if pid in d else None
-        best = {pid: min((d[pid] for d in (on_sampled, on_solver) if pid in d), key=lambda f: f["outcome"]["sum"]) for pid in {*on_sampled, *on_solver}}
+        passes = (on_sampled, on_solver, on_scored)
+        best = {pid: min((d[pid] for d in passes if pid in d), key=lambda f: f["outcome"]["sum"]) for pid in {k for d in passes for k in d}}
         rows, gaps_c, gaps_r = [], [], []
         for pid in self.eval_ids:
             neural = best[pid]["outcome"]["sum"] if pid in best else None
             classical = self.classical.get(pid)
             record = self.puzzles[pid].get("record_sum")
             rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": neural, "classical": classical, "record": record,
-                         "sampled": sum_of(on_sampled, pid), "solver_layout": sum_of(on_solver, pid)})
+                         "sampled": sum_of(on_sampled, pid), "solver_layout": sum_of(on_solver, pid), "scored": sum_of(on_scored, pid)})
             if neural and classical:
                 gaps_c.append((neural - classical) / classical)
             if neural and record:
@@ -931,6 +1021,7 @@ class Trainer:
               "lookaheads": sims, "layouts_per_puzzle": self.a.eval_layouts or self.prof.get("eval_layouts", 3),
               "solved_sampled": len(on_sampled), "solved_solver_layouts": len(on_solver),
               "attempts": len(self.eval_tasks) + len(by_solver), "attempts_solved": won_sampled + won_solver,
+              "solved_scored": len(on_scored), "scored_attempts": n_scored, "scored_attempts_solved": won_scored,
               "classical_layouts": len(by_solver), "classical_runner": "Best of " + ", ".join(RUNNERS), "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
         self.outbox["eval"] = ev
         self.ema.v["eval_solve_rate"] = ev["solve_rate"]
@@ -939,7 +1030,7 @@ class Trainer:
         for f in best.values():
             self.set_sample(f, f"evaluation of {cid}")
             break
-        self.log(f"evaluation of {cid}: solved {solved}/{len(rows)} ({len(on_sampled)} on sampled layouts, {len(on_solver)} on solver layouts), {ev['attempts_solved']}/{ev['attempts']} attempts, median gap vs classical {ev['median_gap_classical']}, vs record {ev['median_gap_record']} ({now() - t0:.0f}s)")
+        self.log(f"evaluation of {cid}: solved {solved}/{len(rows)} ({len(on_sampled)} on sampled layouts, {len(on_solver)} on solver layouts, {len(on_scored)} on scored layouts), {ev['attempts_solved']}/{ev['attempts']} attempts, {won_scored}/{n_scored} scored, median gap vs classical {ev['median_gap_classical']}, vs record {ev['median_gap_record']} ({now() - t0:.0f}s)")
         self.check_plateau(ev)
 
     def check_plateau(self, ev):

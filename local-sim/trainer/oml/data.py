@@ -25,6 +25,12 @@ def obs_tensors(n, toks, pos, ntok, mask, max_tok: int, n_slots: int, n_act: int
             torch.from_numpy(mk.copy()).to(device, non_blocking=True).bool())
 
 
+def root_tensors(n, toks, pos, ntok, max_tok: int, n_slots: int):
+    """`Library.root_obs` -> numpy (toks [n,max_tok,S], pos [n,max_tok,2], ntok [n])."""
+    return (np.frombuffer(toks, np.uint8).reshape(n, max_tok, n_slots), np.frombuffer(pos, np.int16).reshape(n, max_tok, 2),
+            np.frombuffer(ntok, np.int32)[:n])
+
+
 def batch_tensors(sample, max_tok: int, n_slots: int, n_act: int, device):
     """Replay.sample(...) tuple -> dict of tensors."""
     b, toks, pos, ntok, mask, pol, val, src = sample

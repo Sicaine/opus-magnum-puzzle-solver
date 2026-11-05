@@ -150,6 +150,29 @@ impl Library {
         let mut g = self.inner.write().unwrap();
         Ok(puzzle_ids.iter().zip(made).flat_map(|(id, m)| add_layouts(&mut g, id, m.into_inner().unwrap())).collect())
     }
+    /// Starting states of these tasks, for scoring layouts: (n, toks, pos, ntok) laid out as in `pending`.
+    fn root_obs<'py>(&self, py: Python<'py>, names: Vec<String>, max_tok: usize, max_len: u32, threads: usize) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        let ts: Vec<Arc<Task>> = {
+            let g = self.inner.read().unwrap();
+            names.iter().map(|n| g.tasks.get(n).cloned().ok_or_else(|| PyKeyError::new_err(n.clone()))).collect::<PyResult<_>>()?
+        };
+        let b = py.allow_threads(|| {
+            let mut b = Batch::new(ts.len(), max_tok);
+            let chunk = ts.len().div_ceil(threads.max(1)).max(1);
+            let n_slots = om_core::rl::feat::N_SLOTS;
+            std::thread::scope(|sc| {
+                let parts = ts.chunks(chunk).zip(b.toks.chunks_mut(chunk * max_tok * n_slots)).zip(b.pos.chunks_mut(chunk * max_tok * 2)).zip(b.ntok.chunks_mut(chunk));
+                for (((ts, toks), pos), ntok) in parts {
+                    sc.spawn(move || for (i, t) in ts.iter().enumerate() {
+                        let n = Env::new(t.clone(), max_len).observe(0, &mut toks[i * max_tok * n_slots..(i + 1) * max_tok * n_slots], &mut pos[i * max_tok * 2..(i + 1) * max_tok * 2], max_tok);
+                        ntok[i] = n as i32;
+                    });
+                }
+            });
+            b
+        });
+        (ts.len(), PyBytes::new(py, &b.toks), PyBytes::new(py, bytes_of(&b.pos)), PyBytes::new(py, bytes_of(&b.ntok))).into_pyobject(py)
+    }
     /// Run a classical solver on one puzzle for `ms`; its best solution as JSON {"sum", "solution"}, or None.
     fn solve(&self, py: Python<'_>, puzzle_id: &str, runner: &str, ms: f64, seed: u32) -> PyResult<Option<String>> {
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;

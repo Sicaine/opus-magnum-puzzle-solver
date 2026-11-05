@@ -227,6 +227,8 @@ pub struct Finished {
     pub solution: Option<crate::sim::Solution>,
     /// per decision (cycle-major, arms in order): the search's top-3 instructions and the root value
     pub top: Vec<Vec<(String, f32)>>, pub values: Vec<f32>, pub n_arms: usize,
+    /// the attempt's starting state (tokens, positions), which is its layout; self-play only
+    pub root: Option<(Vec<u8>, Vec<i16>)>,
 }
 
 /// A failed attempt up to the last cycle its loop was closed, as a demonstration of whatever it made.
@@ -366,7 +368,8 @@ impl SelfPlay {
                 if better { self.best.insert(key.clone(), (o.sum, s.clone())); }
                 sol = Some(s);
             }
-            self.finished.push(Finished { task: key, reward: ep.value, decisions: ep.exec.len(), threshold: thr_k, outcome: o, solution: sol, top, values: vals, n_arms });
+            let root = (!self.one_pass).then(|| super::feat::root_obs(&ep.task, self.max_len));
+            self.finished.push(Finished { task: key, reward: ep.value, decisions: ep.exec.len(), threshold: thr_k, outcome: o, solution: sol, top, values: vals, n_arms, root });
             self.episodes.push(ep);
             restart.push(si);
         }
