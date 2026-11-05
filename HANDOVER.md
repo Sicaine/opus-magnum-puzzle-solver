@@ -125,8 +125,9 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
 130 000, and short tests on saved checkpoints moved the priorities: layouts matter more than look-aheads, and
 solver machines alone make the network worse. Items below that predate it are history.
 
-`runs/solver-demos.jsonl` holds 18 155 solver machines. The next trainer restart loads them into replay at the
-solver share and into the self-play tasks, so that run is also the untested "mixed" case.
+`runs/solver-demos.jsonl` holds 18 155 solver machines, which load into replay at the solver share and into the
+self-play tasks. Run-6 tested that together with fresh layouts (`selfplay.fresh_layouts`) and is paused at step
+250 000: better Sum and solver-layout results, no gain on sampled layouts or the leaderboard (RL_REVIEW section 0).
 
 1. **The chemistry wall.** Self-play solves 85 % at difficulty 2 and ~60 % at 4, but ~1 % at 5, where Split
    pair and Project start (first use of the unbonder and of quicksilver). The ceiling bounces between 4 and 5.

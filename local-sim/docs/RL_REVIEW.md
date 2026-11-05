@@ -39,6 +39,26 @@ layout tests.
 - **Stuck families (sampled attempts, held-out + training):** Bond 4 0/64, Project + bond 0/32, Mix 3/72,
   Reshape 2/48, Calcify + bond 3 5/40.
 
+**Run-6 (steps 220 000-250 000, from ckpt-0067).** Fresh layouts and solver machines together, so their effects
+cannot be separated. Fixed test, classical bar 31 of 48:
+
+| | ckpt-0067 | run-6 ckpt-0012 |
+|---|---|---|
+| Puzzles solved | 22 (19 generated, 3 leaderboard) | 25 (22, 3) |
+| Equal or better Sum than classical | 10 | 17 |
+| Attempts solved, sampled layouts | 75 of 384 | 64 of 384 |
+| Attempts solved, solver layouts | 68 of 107 | 73 of 107 |
+
+Both columns come from one script. Rerunning it gives identical numbers, because the seed is fixed, so that is not a
+noise estimate. The trainer's own evaluation of the same ckpt-0012 gave 144 attempts and 24 puzzles against 137 and
+25 here, so differences of a few attempts or one puzzle mean little. Trainer evaluations at steps 232 000-250 000:
+145, 144, 144, 147 attempts, against 143 before the run.
+
+Run-6 improved Sum and reach on solver layouts, and got no better on sampled layouts. The three new puzzles are one
+Bond 3, one Reshape and the first Bond 4. The leaderboard stayed at 3 of 24 and is 4 of the 6 puzzles short of the bar
+(generated is 2 short). The solve rate on solver layouts (68 %) is about four times the sampled one (17 %), but
+solver layouts exist only for puzzles a solver could solve, so that ratio is partly selection.
+
 **Performance.** Applied: integer layout candidates (identical layouts, 5× faster), `make_layouts_many`,
 parallel `pending`, u8 tokens to the GPU. Not applied, static estimates only: inference on GPU 1 (`device_for`
 reads only the first id, +50-80 % evaluations [G], changes the learner/actor balance), smarter length buckets
