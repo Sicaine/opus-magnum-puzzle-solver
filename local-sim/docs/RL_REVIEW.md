@@ -59,6 +59,25 @@ Bond 3, one Reshape and the first Bond 4. The leaderboard stayed at 3 of 24 and 
 (generated is 2 short). The solve rate on solver layouts (68 %) is about four times the sampled one (17 %), but
 solver layouts exist only for puzzles a solver could solve, so that ratio is partly selection.
 
+**Layout scorer.** 24 000 labelled attempts on training puzzles (ckpt-0015, 32 look-aheads, half on top-V layouts).
+A small head on frozen network features ranks layouts of unseen puzzles far better than V(s0): within-puzzle AUC
+0.72 vs 0.58. Fine-tuning the whole network overfits at once and does no better. Held-out test on ckpt-0015, 2 048
+layouts per puzzle, 64 look-aheads, attempts solved / puzzles / equal or better Sum against the solvers:
+
+| Layouts | Top 32 | Top 8 |
+|---|---|---|
+| Random | 18.8 % / 23 / 1 | 17.4 % / 18 / 0 |
+| V(s0) | 22.7 % / 25 / 6 | 21.9 % / 21 / 2 |
+| Scorer, solved only | 32.1 % / 25 / 0 | 33.3 % / 24 / 0 |
+| Scorer, solved + Sum equally | 28.8 % / 25 / 10 | 29.7 % / 23 / 4 |
+
+Solved alone picks easy, expensive layouts, so the second head predicts log Sum relative to the puzzle. The blend was
+chosen on this same test, so its numbers are slightly flattering. Both heads now train during self-play from finished
+attempts, without touching the shared layers (`selfplay.layout_scorer`). Half of self-play's fresh layouts and a separate
+evaluation pass use them. That pass does not count towards `attempts_solved`, so auto-pause stays comparable, but it does
+count towards puzzles solved. Run-7's first scored evaluation (step 256 000, about 1 500 scorer steps): 102 of 384 scored
+attempts, 25 of 48 puzzles. Whether training on scored layouts improves the network is not measured yet.
+
 **Performance.** Applied: integer layout candidates (identical layouts, 5× faster), `make_layouts_many`,
 parallel `pending`, u8 tokens to the GPU. Not applied, static estimates only: inference on GPU 1 (`device_for`
 reads only the first id, +50-80 % evaluations [G], changes the learner/actor balance), smarter length buckets
