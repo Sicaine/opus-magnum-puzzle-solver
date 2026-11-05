@@ -2,6 +2,49 @@
 
 Run-4, step ~36 000. Labels: **[M]** measured here, **[C]** read from the code, **[G]** my guess.
 
+## 0. Update 2026-11-05: run-5 at step 220 000
+
+Everything here is **measured** on ckpt-0067 (single seeds, so small differences mean little) unless marked. It
+replaces the ranking in section 2 where they disagree.
+
+**State.** 18 ±1 of 48 held-out since step 130 000. On 408 identical attempts at 64 look-aheads, solved attempts
+went 54 (step 86 000), 85 (130 000), 90 (220 000), so the learning is real and has stopped. Fresh layouts on
+held-out and training generated puzzles both solve 36 %, so it generalises across puzzles. 13 of 13 network
+machines on leaderboard puzzles match omsim. Best of 4 solvers: 29/48 at 1 s, 31/48 at 5 s; on the leaderboard
+alone 11/24 at 30 s.
+
+| Held-out generated, 24 puzzles | Solved | Time |
+|---|---|---|
+| 8 layouts, 64 look-aheads | 17 | ~50 s |
+| 8 layouts, 256 / 1 024 look-aheads | 20 / 22 | 260 / 1 062 s |
+| 32 layouts, 64 look-aheads | 22 | ~145 s |
+| Top 32 of 2 048 by V(s0), 64 look-aheads | 22 (random 32: 20) | ~150 s |
+| Top 128 by V(s0), 1 look-ahead | 21 (random 128: 19) | ~18 s + 4 s scoring |
+| 2 048 layouts, 1 look-ahead | 22 | ~155 s |
+
+Times are halved from runs on all 48 puzzles. g7-23 and g7-24 stayed unsolved in the 1 024 look-ahead and 2 048
+layout tests.
+
+- **Layouts are the strongest lever.** Fresh layouts beat more search, and beat random restarts on the same
+  layouts (20, flat after two rounds). Sum follows: the median gap to 5 s classical falls from 107 % at 8 layouts
+  to 19.6 % at 2 048, both at 1 look-ahead.
+- **V(s0) ranks layouts, modestly.** The top 32 solve 28 % of attempts against 20 % for random 32. It costs
+  almost nothing (98 304 layouts generated and scored in 7.5 s), but the value head was not trained for this. A
+  layout head trained on what actually solves is the logical next step; this reverses section 3 [G].
+- **Solver machines alone hurt.** 4 000 steps on them only took 70 of 192 down to 41, stuck families unchanged,
+  at 99.9 % accuracy. That test dropped all other data. A small share mixed into normal training is untested.
+- **No effect:** root moves 4/8/12 (92/90/91), teacher off (87/90, on a network trained with it).
+- **Leaderboard is also a program problem.** On layouts from solvers given 30 s it solves 3 of 11 puzzles (4 of 20
+  layouts), the same at length 48, 96 and 192. Sampled layouts on training leaderboard puzzles: 3 of 192.
+- **Stuck families (sampled attempts, held-out + training):** Bond 4 0/64, Project + bond 0/32, Mix 3/72,
+  Reshape 2/48, Calcify + bond 3 5/40.
+
+**Performance.** Applied: integer layout candidates (identical layouts, 5× faster), `make_layouts_many`,
+parallel `pending`, u8 tokens to the GPU. Not applied, static estimates only: inference on GPU 1 (`device_for`
+reads only the first id, +50-80 % evaluations [G], changes the learner/actor balance), smarter length buckets
+(+10-15 % [G]), relabelling off the search barrier (3-15 % [G]), a persistent thread pool (3-10 % [G]), and
+early stop of terminal evaluation (5-15 % [G]). Inference was 87 % of self-play time in the recorded phase shares.
+
 ## 1. Diagnosis
 
 The "chemistry wall" at difficulty 5 is mainly a **layout wall**. Project, Split pair and Bond need atoms on

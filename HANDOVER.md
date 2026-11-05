@@ -9,7 +9,7 @@ running locally on the GPU machine.
 |---|---|---|
 | Browser simulator + 4 classical solvers (Planner v1–3, Evolution v1–2, Hybrid, NRPA) | `src/`, `build.js` → `dist/opus-lab.html` | done |
 | Width solver (`width@1`): best-first width search, Rust only | `local-sim/om-core/src/solvers/width.rs` | done, in the race; 18 of the first 40 leaderboard puzzles at 5 s (A\*: 8), see RESEARCH.md |
-| Evolution v3 (`evolution@3`): MAP-Elites over working machines with arm-splitting, Rust only | `local-sim/om-core/src/solvers/evo3.rs` | done, in the race; lowest shared median Sum at 5 s (113 generated, 166 leaderboard); not yet checked against omsim, see RESEARCH.md |
+| Evolution v3 (`evolution@3`): MAP-Elites over working machines with arm-splitting, Rust only | `local-sim/om-core/src/solvers/evo3.rs` | done, in the race; lowest shared median Sum at 5 s (113 generated, 166 leaderboard); 17 of 17 solutions match omsim, see RESEARCH.md |
 | Rust port: simulator, solvers, server with Race and Training tabs | `local-sim/om-core`, `local-sim/om-server`, `local-sim/web` | done |
 | Simulator fidelity vs omsim | `opus-lab verify --repo <om-leaderboard>` | 99.0 % of 9 020 simulable leaderboard records exact |
 | RL: environment, Gumbel AlphaZero search, replay, hindsight data | `local-sim/om-core/src/rl` | done, tested |
@@ -53,7 +53,11 @@ After changing Rust code under `om-core/` or `om-py/`:
 ## Checking on a run
 
 The first panel of the Training tab, **Real progress**, is the number to follow: held-out puzzles solved against
-the classical solver, with a projection that says when a change is within evaluation noise. Learning curves
+the best of four classical solvers, with a projection that says when a change is within evaluation noise. The
+evaluation is a fixed test: the same 8 sampled layouts per puzzle, 64 look-aheads, and the solvers' layouts from
+`runs/eval-solvers.jsonl` (delete that file to re-run them). `attempts_solved` is the finest measure of it. A run
+pauses itself once that stops improving for `selfplay.plateau_steps` (`selfplay.auto_pause`). Evaluations from
+before this change used fewer layouts and a Hybrid-only bar, so their numbers are not comparable. Learning curves
 show how training is going, not how good the solver is.
 
 `local-sim/tools/trainctl.py` is the quick way in, for people and agents (`./start.sh --status` calls it):
@@ -117,12 +121,12 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
 
 ## Open problems and next steps (in priority order)
 
-Sampled layouts are now filtered for reach (run-5), and `oml.demos` builds solver demonstrations for all
-training puzzles; a trainer restart picks up `runs/solver-demos.jsonl`.
+**Start with `local-sim/docs/RL_REVIEW.md`, section 0 (2026-11-05).** Run-5 stopped improving at about step
+130 000, and short tests on saved checkpoints moved the priorities: layouts matter more than look-aheads, and
+solver machines alone make the network worse. Items below that predate it are history.
 
-Start with `local-sim/docs/RL_REVIEW.md`: most sampled layouts at difficulty 5 cannot reach both cells of a
-two-cell glyph. Its ranked changes are not applied yet, and they should come before more teacher work or
-look-aheads. It disagrees with item 1 below on the cause of the wall; it has the better evidence.
+`runs/solver-demos.jsonl` holds 18 155 solver machines. The next trainer restart loads them into replay at the
+solver share and into the self-play tasks, so that run is also the untested "mixed" case.
 
 1. **The chemistry wall.** Self-play solves 85 % at difficulty 2 and ~60 % at 4, but ~1 % at 5, where Split
    pair and Project start (first use of the unbonder and of quicksilver). The ceiling bounces between 4 and 5.
