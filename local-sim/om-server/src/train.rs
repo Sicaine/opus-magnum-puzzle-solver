@@ -39,6 +39,8 @@ pub fn settings_schema() -> Value {
       { "group": "selfplay", "key": "lr", "label": "Learning rate", "type": "number", "min": 0.00001, "max": 0.01, "step": 0.00005, "live": true },
       { "group": "selfplay", "key": "checkpoint_every", "label": "Checkpoint every (steps)", "type": "integer", "min": 100, "max": 1000000, "step": 100, "live": true },
       { "group": "selfplay", "key": "eval_every", "label": "Evaluate every (checkpoints)", "type": "integer", "min": 1, "max": 100, "step": 1, "live": true },
+      { "group": "selfplay", "key": "auto_pause", "label": "Pause when the evaluation stops improving", "type": "bool", "live": true },
+      { "group": "selfplay", "key": "plateau_steps", "label": "Steps without a gain before pausing", "type": "integer", "min": 2000, "max": 1000000, "step": 2000, "live": true },
       { "group": "common", "key": "model", "label": "Model size", "type": "choice", "choices": ["tiny (CPU test)", "small (7M)", "medium (40M)"], "live": false },
       { "group": "common", "key": "teacher", "label": "Teacher: show the network a direction token (next input, glyph or output)", "type": "bool", "live": false },
       { "group": "common", "key": "inference_gpus", "label": "GPUs serving inference", "type": "text", "placeholder": "0", "live": false },
@@ -51,7 +53,7 @@ pub fn settings_schema() -> Value {
 pub fn default_settings() -> Value {
     json!({
       "imitation": { "mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": true },
-      "selfplay": { "lookaheads": 16, "auto_lookaheads": true, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1 },
+      "selfplay": { "lookaheads": 16, "auto_lookaheads": true, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 3, "auto_pause": true, "plateau_steps": 20000 },
       "common": { "model": "small (7M)", "teacher": false, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000 },
       "jobs": { "hindsight_job": true, "eval_job": true }
     })
@@ -414,7 +416,7 @@ impl Training {
             let solved = |lb: bool| { let v: Vec<&Value> = rows.iter().filter(|x| is_lb(x) == lb).collect(); json!([v.iter().filter(|x| !x["neural"].is_null()).count(), v.len()]) };
             let classical = rows.iter().filter(|x| !x["classical"].is_null()).count();
             json!({ "checkpoint": c.id, "step": c.step, "stage": c.stage, "solve_rate": e["solve_rate"], "solved_generated": solved(false), "solved_leaderboard": solved(true),
-                    "classical_solved": classical, "median_gap_classical": e["median_gap_classical"], "median_gap_record": e["median_gap_record"], "lookaheads": e["lookaheads"] })
+                    "classical_solved": classical, "solved_sampled": e["solved_sampled"], "solved_solver_layouts": e["solved_solver_layouts"], "attempts_solved": e["attempts_solved"], "attempts": e["attempts"], "median_gap_classical": e["median_gap_classical"], "median_gap_record": e["median_gap_record"], "lookaheads": e["lookaheads"] })
         }).collect();
         let tests: Vec<Value> = r.tests.iter().map(|t| json!({ "id": t.id, "checkpoint": t.checkpoint, "label": t.label, "status": t.status, "done": t.done, "total": t.total, "message": t.message })).collect();
         let log = &r.log[r.log.len().saturating_sub(log_n)..];

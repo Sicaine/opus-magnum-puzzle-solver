@@ -18,10 +18,11 @@ def obs_tensors(n, toks, pos, ntok, mask, max_tok: int, n_slots: int, n_act: int
     tk = np.frombuffer(toks, np.uint8).reshape(n, max_tok, n_slots)[:, :t_eff]
     ps = np.frombuffer(pos, np.int16).reshape(n, max_tok, 2)[:, :t_eff]
     mk = np.frombuffer(mask, np.uint8).reshape(n, n_act)
-    return (torch.from_numpy(tk.astype(np.int64)).to(device, non_blocking=True),
-            torch.from_numpy(ps.astype(np.float32)).to(device, non_blocking=True),
+    # widened on the device: the bytes that cross the bus stay u8/i16
+    return (torch.from_numpy(tk.copy()).to(device, non_blocking=True).long(),
+            torch.from_numpy(ps.copy()).to(device, non_blocking=True).float(),
             torch.from_numpy(nt.astype(np.int64)).to(device, non_blocking=True),
-            torch.from_numpy(mk.astype(np.bool_)).to(device, non_blocking=True))
+            torch.from_numpy(mk.copy()).to(device, non_blocking=True).bool())
 
 
 def batch_tensors(sample, max_tok: int, n_slots: int, n_act: int, device):

@@ -52,10 +52,11 @@ def status(s):
     for k, v in sorted(s["metrics"].items()):
         print(f"{k:26s}{num(v['last']):>12s}{num(v['5m_ago']):>12s}{num(v['1h_ago']):>12s}")
     if s["evals"]:
-        print(f"{'checkpoint':12s}{'step':>8s} {'stage':10s}{'generated':>10s}{'leaderb.':>10s}{'gap class.':>11s}{'gap record':>11s}")
+        print(f"{'checkpoint':12s}{'step':>8s} {'stage':10s}{'generated':>10s}{'leaderb.':>10s}{'classical':>10s}{'sampled':>8s}{'solver l.':>10s}{'attempts':>10s}{'gap class.':>11s}{'gap record':>11s}")
         for e in s["evals"]:
             g, l = e["solved_generated"], e["solved_leaderboard"]
-            print(f"{e['checkpoint']:12s}{int(e['step']):>8d} {e['stage']:10s}{f'{g[0]}/{g[1]}':>10s}{f'{l[0]}/{l[1]}':>10s}{num(e['median_gap_classical']):>11s}{num(e['median_gap_record']):>11s}")
+            att = f"{e['attempts_solved']}/{e['attempts']}" if e.get("attempts") else "-"
+            print(f"{e['checkpoint']:12s}{int(e['step']):>8d} {e['stage']:10s}{f'{g[0]}/{g[1]}':>10s}{f'{l[0]}/{l[1]}':>10s}{e['classical_solved']:>10d}{str(e.get('solved_sampled', '-')):>8s}{str(e.get('solved_solver_layouts', '-')):>10s}{att:>10s}{num(e['median_gap_classical']):>11s}{num(e['median_gap_record']):>11s}")
     for t in s["tests"][-5:]:
         print(f"{t['id']}: {t['checkpoint']} on {t['label']}: {t['status']} {t['done']}/{t['total']} {t['message']}")
     if s["restart_pending"]:

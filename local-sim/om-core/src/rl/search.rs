@@ -383,14 +383,20 @@ impl SelfPlay {
 
     pub fn pending_len(&self) -> usize { self.order.len() }
     pub fn fill_pending(&self, batch: &mut Batch) {
-        for (i, &si) in self.order.iter().enumerate() {
-            let tr = self.slots[si].tree.as_ref().unwrap();
-            let env = tr.leaf_env().unwrap();
-            let t = batch.max_tok;
-            let n = env.observe(0, &mut batch.toks[i * t * super::feat::N_SLOTS..(i + 1) * t * super::feat::N_SLOTS], &mut batch.pos[i * t * 2..(i + 1) * t * 2], t);
-            batch.ntok[i] = n as i32;
-            batch.mask[i * N_ACT..(i + 1) * N_ACT].copy_from_slice(&tr.leaf_mask().unwrap());
-        }
+        let (t, n_slots) = (batch.max_tok, super::feat::N_SLOTS);
+        let chunk = self.order.len().div_ceil(self.threads.max(1)).max(1);
+        let slots = &self.slots;
+        std::thread::scope(|sc| {
+            let parts = self.order.chunks(chunk).zip(batch.toks.chunks_mut(chunk * t * n_slots)).zip(batch.pos.chunks_mut(chunk * t * 2)).zip(batch.ntok.chunks_mut(chunk)).zip(batch.mask.chunks_mut(chunk * N_ACT));
+            for ((((order, toks), pos), ntok), mask) in parts {
+                sc.spawn(move || for (i, &si) in order.iter().enumerate() {
+                    let tr = slots[si].tree.as_ref().unwrap();
+                    let n = tr.leaf_env().unwrap().observe(0, &mut toks[i * t * n_slots..(i + 1) * t * n_slots], &mut pos[i * t * 2..(i + 1) * t * 2], t);
+                    ntok[i] = n as i32;
+                    mask[i * N_ACT..(i + 1) * N_ACT].copy_from_slice(&tr.leaf_mask().unwrap());
+                });
+            }
+        });
     }
     pub fn feed(&mut self, logits: &[f32], values: &[f32]) {
         let cfg = self.cfg.clone();

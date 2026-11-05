@@ -175,12 +175,35 @@ pub fn sample_hub_layout(p: &Puzzle, an: &Analysis, rng: &mut Rng, pol: Option<&
     let mut queue_in: Vec<IoPart> = force.map_or(vec![], |f| f.inputs.clone());
     let mut queue_out: Vec<IoPart> = force.map_or(vec![], |f| f.outputs.clone());
     let mut queue_gl: Vec<GlyphPart> = force.map_or(vec![], |f| f.glyphs.clone());
+    // nothing reads the decision codes: the same uniform draw without a string per candidate
+    let plain = pol.is_none() && seq.is_none() && force.is_none();
     for (j, it) in items.iter().enumerate() {
         let (kind_s, key_s, cells): (&str, String, Vec<(i32, i32)>) = match it {
             It::In(i) => ("input", i.to_string(), p.reagents[*i].atoms.iter().map(|a| (a.u, a.v)).collect()),
             It::Out(i) => ("output", i.to_string(), p.products[*i].atoms.iter().map(|a| (a.u, a.v)).collect()),
             It::Gl(g) => ("glyph", g.name().to_string(), g.cells().to_vec()),
         };
+        if plain {
+            let mut seen = FxHashSet::default();
+            let mut cands: Vec<(i32, i32, i32)> = vec![];
+            for a in &anchors { for rot in 0..6 {
+                for c in cells_at(&cells, 0, 0, rot) {
+                    let (u, v) = (a.0 - c.0, a.1 - c.1);
+                    if !seen.insert((u, v, rot)) { continue; }
+                    if cells_at(&cells, u, v, rot).iter().any(|&(x, y)| occ.contains(&hex_key(x, y))) { continue; }
+                    cands.push((u, v, rot));
+                }
+            }}
+            if cands.is_empty() { return None; }
+            let (u, v, rot) = cands[((rng.next_f64() * cands.len() as f64) as usize).min(cands.len() - 1)];
+            for (x, y) in cells_at(&cells, u, v, rot) { occ.insert(hex_key(x, y)); }
+            match it {
+                It::In(i) => sol.inputs.push(IoPart { idx: *i, u, v, rot }),
+                It::Out(i) => sol.outputs.push(IoPart { idx: *i, u, v, rot }),
+                It::Gl(g) => sol.glyphs.push(GlyphPart { kind: *g, u, v, rot }),
+            }
+            continue;
+        }
         let mut seen = FxHashSet::default();
         let mut cands: Vec<(String, (i32, i32, i32))> = vec![];
         for a in &anchors { for rot in 0..6 {

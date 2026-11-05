@@ -288,7 +288,7 @@ function evalStats(c) {
   const isLb = (p) => String(p.pid || '').startsWith('lb:'), n = (f) => rows.filter(f).length;
   return { id: c.id, step: c.step, t: c.t, stage: c.stage, solved: n((p) => p.neural != null), total: rows.length, gen: n((p) => p.neural != null && !isLb(p)), genT: n((p) => !isLb(p)),
     lb: n((p) => p.neural != null && isLb(p)), lbT: n(isLb), classical: n((p) => p.classical != null), beat: n((p) => p.neural != null && p.classical != null && p.neural <= p.classical),
-    sampled: n((p) => p.layout === 'sampled'), gap: e.median_gap_classical, record: e.median_gap_record, look: e.lookaheads, rate: e.solve_rate };
+    sampled: e.solved_sampled != null ? e.solved_sampled : n((p) => p.layout === 'sampled'), onSolver: e.solved_solver_layouts, attempts: e.attempts, attemptsSolved: e.attempts_solved, gap: e.median_gap_classical, record: e.median_gap_record, look: e.lookaheads, rate: e.solve_rate };
 }
 const median = (v) => { const a = v.slice().sort((x, y) => x - y), m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
 // Theil-Sen line through the recent evaluations: one lucky evaluation cannot swing it. `noise` is the
@@ -332,7 +332,7 @@ function renderProgress(run) {
     <div><small>Equal or better Sum</small><b>${cur.beat}</b><span class="note">of ${cur.solved} solved, vs classical</span></div>
     <div><small>Projected</small><b>${proj}</b><span class="note">${projNote}</span></div>
   </div><div class="t-verdict ${cls}">${verdict}</div>`);
-  const info = (e) => [`${e.id} · ${e.stage}`, `generated ${e.gen}/${e.genT} · leaderboard ${e.lb}/${e.lbT}`, `${e.sampled} solved on sampled layouts`, `median Sum vs classical ${signedPct(e.gap)}`, ...(e.look ? [`${e.look} look-aheads`] : [])];
+  const info = (e) => [`${e.id} · ${e.stage}`, `generated ${e.gen}/${e.genT} · leaderboard ${e.lb}/${e.lbT}`, e.onSolver != null ? `${e.sampled} solved on sampled layouts · ${e.onSolver} on solver layouts · ${e.attemptsSolved}/${e.attempts} attempts` : `${e.sampled} won on sampled layouts`, `median Sum vs classical ${signedPct(e.gap)}`, ...(e.look ? [`${e.look} look-aheads`] : [])];
   const accent = css('--accent'), brass = css('--brass'), series = [
     { color: accent, name: 'Solved', dots: true, area: true, showDelta: true, pts: ev.map((e) => [e.step, e.solved, { t: e.t, info: info(e) }]) },
     { color: brass, name: 'Equal or better Sum', dots: true, width: 1.5, pts: ev.map((e) => [e.step, e.beat, { t: e.t }]) }];
@@ -376,7 +376,7 @@ function renderResults(run) {
       return `<tr><td class="name">${esc(p.name)}<span class="pid">${esc(p.pid || '')}</span></td>${p.neural == null ? '<td class="num unsolved">unsolved</td>' : `<td class="num">${p.neural}</td>`}<td class="num">${p.classical ?? '–'}</td><td class="num">${p.record ?? '–'}</td>${cell(rel(p.neural, p.classical))}${cell(rel(p.neural, p.record))}</tr>`;
     }).join('');
     const ev = sel.eval;
-    const how = `Sum = cost + cycles + area, <b>lower is better</b>. <b>Neural</b>: this checkpoint's greedy search${ev.lookaheads ? ` (${ev.lookaheads} look-aheads per move)` : ''} on ${ev.layouts_per_puzzle ? ev.layouts_per_puzzle + ' sampled layouts + ' : 'sampled layouts and '}the classical solver's layout; best Sum found. <b>Classical</b>: ${esc(ev.classical_runner || 'Hybrid')} given ${ev.classical_ms ? (ev.classical_ms / 1000) + ' s' : 'a short budget'} per puzzle, run once. <b>vs</b> columns: (neural − other) / other: <span class="worse">+ network worse</span>, <span class="better">− network better</span>. None of these puzzles was used in training.`;
+    const how = `Sum = cost + cycles + area, <b>lower is better</b>. <b>Neural</b>: this checkpoint's greedy search${ev.lookaheads ? ` (${ev.lookaheads} look-aheads per move)` : ''} on ${ev.layouts_per_puzzle ? ev.layouts_per_puzzle + ' sampled layouts + ' : 'sampled layouts and '}the classical solvers' layouts; best Sum found. <b>Classical</b>: ${esc(ev.classical_runner || 'Hybrid')}, given ${ev.classical_ms ? (ev.classical_ms / 1000) + ' s' : 'a short budget'} per puzzle, run once. <b>vs</b> columns: (neural − other) / other: <span class="worse">+ network worse</span>, <span class="better">− network better</span>. None of these puzzles was used in training.`;
     detail = `<div class="panel-head"><h2>${esc(sel.id)} on held-out puzzles</h2></div><p class="t-howto">${how}</p><div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th class="num">Neural Sum</th><th class="num">Best classical</th><th class="num">Record</th><th class="num">vs classical</th><th class="num">vs record</th></tr></thead><tbody>${pr}</tbody></table></div>`;
   }
   const recs = run.records.length ? run.records.map((r) => `<li>${esc(r.pid)}: Sum ${esc(r.sum)} ${r.verified_by ? '(verified by ' + esc(r.verified_by) + ')' : ''}</li>`).join('') : '<li class="note">No new records yet. Records only count after omsim confirms them.</li>';

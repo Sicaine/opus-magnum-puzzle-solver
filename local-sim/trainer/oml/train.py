@@ -23,6 +23,7 @@ import statistics
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -32,23 +33,24 @@ import om
 
 from .client import Client
 from .data import batch_tensors, is_holdout_lb, obs_tensors
+from .demos import RUNNERS
 from .model import SIZES, Net, losses, n_params
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
-    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 1},
+    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000},
     "common": {"model": "small (7M)", "teacher": False, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
 PROFILES = {
     # tiny everything: proves the whole loop on a laptop CPU in minutes
     "cpu-smoke": dict(size="tiny", batch=64, max_tok=128, n_envs=16, sims=8, gen_seeds=6, hindsight_init=400, hindsight_chunk=100,
-                      max_steps=400, checkpoint_every=100, eval_layouts=1, eval_gen=8, classical_ms=300, threads=0),
+                      max_steps=400, checkpoint_every=100, eval_layouts=1, eval_gen=8, classical_ms=300, eval_lookaheads=8, threads=0),
     # the two-RTX-4090 box: GPU 0 serves the actors, GPU 1 trains
     "2x4090": dict(size=None, batch=None, max_tok=160, n_envs=1024, sims=None, gen_seeds=200, hindsight_init=200000, hindsight_chunk=5000,
-                   max_steps=None, checkpoint_every=None, eval_layouts=3, eval_gen=24, classical_ms=3000, threads=0),
+                   max_steps=None, checkpoint_every=None, eval_layouts=8, eval_gen=24, classical_ms=5000, threads=0),
 }
 EVAL_GEN_SEED = 7  # the generated set shown in the Race tab is held out for evaluation
 SELFPLAY_SHARE = 0.7  # of a training batch
@@ -57,6 +59,8 @@ CURRICULUM_WINDOW = 1500  # attempts per curriculum decision: more than are in f
 LOOKAHEAD_WINDOW = 2000  # recent attempts on generated puzzles that an auto look-ahead decision looks at
 LOOKAHEAD_STEPS = 4000  # training steps between decisions: the network must have learned from the last change
 LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
+PLATEAU_WINDOW = 3  # evaluations averaged by the auto-pause, so one lucky evaluation does not reset it
+PLATEAU_MARGIN = 0.02  # of the evaluation's attempts: a smaller gain counts as no change
 LENGTH_BUCKETS = 4  # a batch is split by token count: attention cost grows with the square of the padded length
 
 
@@ -162,6 +166,7 @@ class Trainer:
         self.weights_version = 0
         self.micro = 0
         self.cur_hi = None
+        self.plateau_recent, self.plateau_best, self.plateau_step = [], None, 0
         self.cur_window: list[bool] = []
         self.auto_sims = None  # look-aheads chosen by the auto schedule (None: the setting)
         self.la_window: list[bool] = []
@@ -254,11 +259,8 @@ class Trainer:
         names = [n for n in lib.task_names("lbdemo:") if n.split(":", 1)[1].rsplit(":", 1)[0] not in self.holdout_lb]
         names += lib.task_names("solver:") + lib.task_names("result:")
         per = a.layouts_per_puzzle
-        for i, pid in enumerate(self.train_gen):
-            names += lib.make_layouts(pid, per, i + 1)
-        for i, pid in enumerate(self.train_lb):
-            if self.puzzles[pid]["supported"]:
-                names += lib.make_layouts(pid, per, 50_000 + i)
+        names += lib.make_layouts_many(self.train_gen, per, 1, self.threads)
+        names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads)
         self.sp_tasks = sorted(set(names))
         self.task_pid = {n: json.loads(lib.task_json(n))["puzzle"] for n in self.sp_tasks}
         without = sorted(set(self.train_gen) - {self.task_pid[n] for n in self.sp_tasks})
@@ -715,23 +717,41 @@ class Trainer:
         # the solver runs also create the `solver:` layout tasks, which are not saved: run them on every
         # start, or the evaluation silently loses the classical layouts after a trainer restart. The
         # cached baseline only ever improves, so the reported gap stays comparable.
-        ms = self.a.classical_ms or prof.get("classical_ms", 2000)
-        self.log(f"evaluation: classical baseline (hybrid@1, {ms} ms each) on {len(ids)} puzzles…")
-        tmp = om.Replay(10_000)
-        fresh = json.loads(tmp.add_solver_runs(self.lib, ids, "hybrid@1", float(ms), self.threads, self.a.max_len))
+        rows = self.eval_solver_runs(ids)
         for i in ids:
-            known = [x for x in (self.classical.get(i), fresh.get(i)) if x]
+            known = [x for x in [self.classical.get(i)] + [r["sum"] for r in rows if r["pid"] == i] if x]
             self.classical[i] = min(known) if known else None
         cache.write_text(json.dumps(self.classical))
-        tasks = []
         per = self.a.eval_layouts or prof.get("eval_layouts", 3)
-        for k, pid in enumerate(ids):
-            tasks += self.lib.make_layouts(pid, per, 900_000 + k)
-            if f"solver:{pid}" in self.lib.task_names("solver:"):
-                tasks.append(f"solver:{pid}")
         self.eval_ids = ids
-        self.eval_tasks = tasks
-        self.log(f"evaluation set: {len(ids)} puzzles, {len(tasks)} layouts")
+        self.eval_tasks = self.lib.make_layouts_many(ids, per, 900_000, self.threads)
+        self.eval_solver_tasks = {}
+        for r in rows:
+            if r["sum"]:
+                self.eval_solver_tasks.setdefault(r["pid"], []).append(f"solver:{r['pid']}:{r['rid']}")
+        self.log(f"evaluation set: {len(ids)} puzzles, {len(self.eval_tasks)} sampled layouts, {sum(map(len, self.eval_solver_tasks.values()))} classical layouts")
+
+    def eval_solver_runs(self, ids):
+        """Every classical solver on the evaluation puzzles. Kept in a file: their layouts are part of the
+        evaluation, and a solver's result depends on the machine's load, so a fresh run would change the test."""
+        path = self.out / "eval-solvers.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        have = {(r["pid"], r["rid"]) for r in rows}
+        todo = [(pid, rid) for pid in ids for rid in RUNNERS if (pid, rid) not in have]
+        if todo:
+            ms = self.a.classical_ms or self.prof.get("classical_ms", 2000)
+            self.log(f"evaluation: {len(todo)} classical runs of {ms} ms each…")
+
+            def run(job):
+                pid, rid = job
+                found = self.lib.solve(pid, rid, float(ms), sum(map(ord, pid + rid)) + 1)
+                return {"pid": pid, "rid": rid, "sum": None, **(json.loads(found) if found else {})}
+
+            with ThreadPoolExecutor(max(1, self.threads)) as pool:
+                rows += list(pool.map(run, todo))
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.log(f"evaluation solver layouts: {om.Replay(10_000).add_solver_file(self.lib, str(path), [], self.a.max_len)}")
+        return rows
 
     def eval_job(self):
         while not self.quit:
@@ -795,6 +815,7 @@ class Trainer:
                 tasks += self.lib.make_layouts(pid, per, 700_000 + c0 + k)
                 if f"solver:{pid}" in self.solver_tasks():
                     tasks.append(f"solver:{pid}")
+                tasks += self.eval_solver_tasks.get(pid, [])
             best: dict[str, dict] = {}
             if tasks:
                 sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
@@ -831,12 +852,25 @@ class Trainer:
             self._solver_tasks_n = len(self._solver_tasks)
         return self._solver_tasks
 
-    def layout_kind(self, pid, f):
-        """Whether a solution uses the classical solver's layout or a sampled one."""
-        if not f or f"solver:{pid}" not in self.solver_tasks():
-            return "sampled" if f else None
-        parts = lambda s: ([{k: v for k, v in a.items() if k not in ("tape", "start")} for a in s["arms"]], s["glyphs"])
-        return "classical" if parts(f["solution"]) == parts(json.loads(self.lib.task_json(f"solver:{pid}"))["layout"]) else "sampled"
+    def eval_pass(self, tasks, sims):
+        """One greedy attempt per layout: the best solution per puzzle, and how many attempts solved it."""
+        best: dict[str, dict] = {}
+        solved = 0
+        if not tasks:
+            return best, solved
+        sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
+        while not self.quit:
+            n = sp.advance()
+            if n:
+                logits, values = self.infer(self.eval_model, self.dev_inf, sp.pending(self.max_tok))
+                sp.feed(logits.tobytes(), values.tobytes())
+            for f in json.loads(sp.drain(None, True)):
+                solved += bool(f["outcome"]["ok"])
+                if f["outcome"]["ok"] and (f["task"] not in best or f["outcome"]["sum"] < best[f["task"]]["outcome"]["sum"]):
+                    best[f["task"]] = f
+            if n == 0 and json.loads(sp.stats())["active"] == 0:
+                break
+        return best, solved
 
     def run_eval(self, cid):
         if self.eval_tasks is None:
@@ -844,25 +878,20 @@ class Trainer:
         with self.lock:
             self.eval_model.load_state_dict(self.model.state_dict())
         t0 = now()
-        sims = self.lookaheads()
-        sp = om.SelfPlay(self.lib, self.eval_tasks, min(256, len(self.eval_tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
-        best: dict[str, dict] = {}
-        while not self.quit:
-            n = sp.advance()
-            if n:
-                logits, values = self.infer(self.eval_model, self.dev_inf, sp.pending(self.max_tok))
-                sp.feed(logits.tobytes(), values.tobytes())
-            for f in json.loads(sp.drain(None, True)):
-                if f["outcome"]["ok"] and (f["task"] not in best or f["outcome"]["sum"] < best[f["task"]]["outcome"]["sum"]):
-                    best[f["task"]] = f
-            if n == 0 and json.loads(sp.stats())["active"] == 0:
-                break
+        # a fixed test: the same layouts and look-aheads every time, so two evaluations can be compared
+        sims = self.a.eval_lookaheads or self.prof.get("eval_lookaheads", 64)
+        by_solver = [t for ts in self.eval_solver_tasks.values() for t in ts]
+        on_sampled, won_sampled = self.eval_pass(self.eval_tasks, sims)
+        on_solver, won_solver = self.eval_pass(by_solver, sims)
+        sum_of = lambda d, pid: d[pid]["outcome"]["sum"] if pid in d else None
+        best = {pid: min((d[pid] for d in (on_sampled, on_solver) if pid in d), key=lambda f: f["outcome"]["sum"]) for pid in {*on_sampled, *on_solver}}
         rows, gaps_c, gaps_r = [], [], []
         for pid in self.eval_ids:
             neural = best[pid]["outcome"]["sum"] if pid in best else None
             classical = self.classical.get(pid)
             record = self.puzzles[pid].get("record_sum")
-            rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": neural, "classical": classical, "record": record, "layout": self.layout_kind(pid, best.get(pid))})
+            rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": neural, "classical": classical, "record": record,
+                         "sampled": sum_of(on_sampled, pid), "solver_layout": sum_of(on_solver, pid)})
             if neural and classical:
                 gaps_c.append((neural - classical) / classical)
             if neural and record:
@@ -872,7 +901,9 @@ class Trainer:
               "median_gap_classical": round(statistics.median(gaps_c), 4) if gaps_c else None,
               "median_gap_record": round(statistics.median(gaps_r), 4) if gaps_r else None, "puzzles": rows,
               "lookaheads": sims, "layouts_per_puzzle": self.a.eval_layouts or self.prof.get("eval_layouts", 3),
-              "classical_layouts": sum(1 for t in self.eval_tasks if t.startswith("solver:")), "classical_runner": "Hybrid@1", "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
+              "solved_sampled": len(on_sampled), "solved_solver_layouts": len(on_solver),
+              "attempts": len(self.eval_tasks) + len(by_solver), "attempts_solved": won_sampled + won_solver,
+              "classical_layouts": len(by_solver), "classical_runner": "Best of " + ", ".join(RUNNERS), "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
         self.outbox["eval"] = ev
         self.ema.v["eval_solve_rate"] = ev["solve_rate"]
         if ev["median_gap_classical"] is not None:
@@ -880,7 +911,23 @@ class Trainer:
         for f in best.values():
             self.set_sample(f, f"evaluation of {cid}")
             break
-        self.log(f"evaluation of {cid}: solved {solved}/{len(rows)}, median gap vs classical {ev['median_gap_classical']}, vs record {ev['median_gap_record']} ({now() - t0:.0f}s)")
+        self.log(f"evaluation of {cid}: solved {solved}/{len(rows)} ({len(on_sampled)} on sampled layouts, {len(on_solver)} on solver layouts), {ev['attempts_solved']}/{ev['attempts']} attempts, median gap vs classical {ev['median_gap_classical']}, vs record {ev['median_gap_record']} ({now() - t0:.0f}s)")
+        self.check_plateau(ev)
+
+    def check_plateau(self, ev):
+        """Pause a run whose fixed test has stopped improving: machine time is not free."""
+        sp = self.settings["selfplay"]
+        if self.stage != "selfplay":
+            return
+        self.plateau_recent.append(ev["attempts_solved"])
+        recent = self.plateau_recent[-PLATEAU_WINDOW:]
+        score = sum(recent) / len(recent)
+        if self.plateau_best is None or score >= self.plateau_best + PLATEAU_MARGIN * ev["attempts"]:
+            self.plateau_best, self.plateau_step = score, self.step
+        elif sp.get("auto_pause", True) and self.step - self.plateau_step >= int(sp.get("plateau_steps", 20000)):
+            self.log(f"auto pause: {score:.0f} of {ev['attempts']} attempts solved, no gain since step {self.plateau_step}")
+            self.plateau_recent, self.plateau_best = [], None  # a resumed run gets a fresh chance
+            self.client.call("/api/train/control", {"action": "pause"})
 
     # ------------------------------------------------------------------ desired state
     restarting = False
@@ -933,6 +980,7 @@ class Trainer:
             om.set_teacher(bool((ans.get("settings") or self.settings)["common"].get("teacher", False)))
             self.ckpt_n = 0
             self.step = 0
+            self.plateau_recent, self.plateau_best = [], None
             self.restart_seen = ans.get("restart_requested")
             self.settings = ans.get("settings") or self.settings
             self.settings_version = ans.get("settings_version")
@@ -1140,6 +1188,7 @@ def main(argv=None):
     p.add_argument("--hindsight-init", type=int, default=None)
     p.add_argument("--hindsight-chunk", type=int, default=0)
     p.add_argument("--eval-layouts", type=int, default=0)
+    p.add_argument("--eval-lookaheads", type=int, default=0)
     p.add_argument("--eval-lb", type=int, default=24, help="held-out leaderboard puzzles in the evaluation")
     p.add_argument("--classical-ms", type=int, default=0)
     p.add_argument("--sync-every", type=float, default=10.0, help="seconds between weight copies to the inference model")

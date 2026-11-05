@@ -23,6 +23,33 @@ fn err<E: std::fmt::Display>(e: E) -> PyErr { PyValueError::new_err(e.to_string(
 fn f32s(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) } }
 
+/// Up to `n` reachable layouts of a puzzle (see `make_layouts`).
+fn sample_layouts(p: &Puzzle, n: usize, seed: u32) -> Vec<Arc<Task>> {
+    let an = om_core::analyze_cached(p);
+    let mut rng = om_core::geom::Rng::new(seed.max(1));
+    let mut out = vec![];
+    let mut tries = 0;
+    while out.len() < n && tries < n * 60 {
+        tries += 1;
+        let sol = if rng.chance(0.6) {
+            om_core::solvers::layout::sample_hub_layout(p, &an, &mut rng, None, None, None, true)
+        } else {
+            let mut evo = om_core::solvers::evo::Evo::new(p, rng.int(1 << 30) as u32 + 1, om_core::solvers::evo::EvoOpts::v2());
+            evo.random_solution()
+        };
+        let Some(sol) = sol.filter(|s| om_core::solvers::layout::reachable_parts(p, s).iter().all(|&r| r)) else { continue };
+        if let Ok(t) = Task::new(&p.id, p.clone(), sol) { out.push(t); }
+    }
+    out
+}
+fn add_layouts(g: &mut Lib, puzzle_id: &str, made: Vec<Arc<Task>>) -> Vec<String> {
+    made.into_iter().map(|t| {
+        let name = format!("layout:{}:{}", puzzle_id, g.tasks.len());
+        g.tasks.insert(name.clone(), t);
+        name
+    }).collect()
+}
+
 #[derive(Default)]
 struct Lib {
     puzzles: HashMap<String, Puzzle>,
@@ -92,32 +119,29 @@ impl Library {
     /// solved 0 of 2 256 such attempts on puzzles where it solves 8-79 % of the reachable ones.
     fn make_layouts(&self, py: Python<'_>, puzzle_id: &str, n: usize, seed: u32) -> PyResult<Vec<String>> {
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
-        let made: Vec<Arc<Task>> = py.allow_threads(|| {
-            let an = om_core::analyze_cached(&p);
-            let mut rng = om_core::geom::Rng::new(seed.max(1));
-            let mut out = vec![];
-            let mut tries = 0;
-            while out.len() < n && tries < n * 60 {
-                tries += 1;
-                let sol = if rng.chance(0.6) {
-                    om_core::solvers::layout::sample_hub_layout(&p, &an, &mut rng, None, None, None, true)
-                } else {
-                    let mut evo = om_core::solvers::evo::Evo::new(&p, rng.int(1 << 30) as u32 + 1, om_core::solvers::evo::EvoOpts::v2());
-                    evo.random_solution()
-                };
-                let Some(sol) = sol.filter(|s| om_core::solvers::layout::reachable_parts(&p, s).iter().all(|&r| r)) else { continue };
-                if let Ok(t) = Task::new(&p.id, p.clone(), sol) { out.push(t); }
-            }
-            out
-        });
+        let made = py.allow_threads(|| sample_layouts(&p, n, seed));
         let mut g = self.inner.write().unwrap();
-        let mut names = vec![];
-        for t in made {
-            let name = format!("layout:{}:{}", puzzle_id, g.tasks.len());
-            g.tasks.insert(name.clone(), t);
-            names.push(name);
-        }
-        Ok(names)
+        Ok(add_layouts(&mut g, puzzle_id, made))
+    }
+    /// `make_layouts` for many puzzles on `threads` threads, the k-th with seed `seed + k`.
+    fn make_layouts_many(&self, py: Python<'_>, puzzle_ids: Vec<String>, n: usize, seed: u32, threads: usize) -> PyResult<Vec<String>> {
+        let ps: Vec<Puzzle> = {
+            let g = self.inner.read().unwrap();
+            puzzle_ids.iter().map(|id| g.puzzles.get(id).cloned().ok_or_else(|| PyKeyError::new_err(id.clone()))).collect::<PyResult<_>>()?
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let made: Vec<Mutex<Vec<Arc<Task>>>> = ps.iter().map(|_| Mutex::new(vec![])).collect();
+        py.allow_threads(|| std::thread::scope(|sc| {
+            for _ in 0..threads.max(1) {
+                sc.spawn(|| loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= ps.len() { break; }
+                    *made[k].lock().unwrap() = sample_layouts(&ps[k], n, seed + k as u32);
+                });
+            }
+        }));
+        let mut g = self.inner.write().unwrap();
+        Ok(puzzle_ids.iter().zip(made).flat_map(|(id, m)| add_layouts(&mut g, id, m.into_inner().unwrap())).collect())
     }
     /// Run a classical solver on one puzzle for `ms`; its best solution as JSON {"sum", "solution"}, or None.
     fn solve(&self, py: Python<'_>, puzzle_id: &str, runner: &str, ms: f64, seed: u32) -> PyResult<Option<String>> {
@@ -300,7 +324,7 @@ impl Replay {
     /// records. Each layout becomes a task `solver:<puzzle>:<runner>`. Puzzles in `holdout` are skipped.
     fn add_solver_file(&self, lib: &Library, path: &str, holdout: Vec<String>, max_len: u32) -> PyResult<String> {
         let text = std::fs::read_to_string(path).map_err(err)?;
-        let rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|r| r["sum"].is_number()).collect();
         let mut sums: HashMap<String, Vec<f64>> = HashMap::new();
         for r in &rows { if let (Some(p), Some(s)) = (r["pid"].as_str(), r["sum"].as_f64()) { sums.entry(p.to_string()).or_default().push(s); } }
         for v in sums.values_mut() { v.sort_by(|a, b| a.total_cmp(b)); }
@@ -370,11 +394,14 @@ impl SelfPlay {
     fn advance(&self, py: Python<'_>) -> usize { py.allow_threads(|| self.inner.lock().unwrap().advance()) }
     /// (n, toks, pos, ntok, mask) of the waiting leaves, as bytes.
     fn pending<'py>(&self, py: Python<'py>, max_tok: usize) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
-        let g = self.inner.lock().unwrap();
-        let n = g.pending_len();
-        let mut b = Batch::new(n, max_tok);
-        g.fill_pending(&mut b);
-        let mask: Vec<u8> = b.mask.iter().map(|&m| m as u8).collect();
+        let (n, b, mask) = py.allow_threads(|| {
+            let g = self.inner.lock().unwrap();
+            let n = g.pending_len();
+            let mut b = Batch::new(n, max_tok);
+            g.fill_pending(&mut b);
+            let mask: Vec<u8> = b.mask.iter().map(|&m| m as u8).collect();
+            (n, b, mask)
+        });
         (n, PyBytes::new(py, &b.toks), PyBytes::new(py, bytes_of(&b.pos)), PyBytes::new(py, bytes_of(&b.ntok)), PyBytes::new(py, &mask)).into_pyobject(py)
     }
     /// Network answers for the pending leaves: logits f32[n, A] and values f32[n], as bytes.
