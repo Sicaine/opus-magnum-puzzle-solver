@@ -44,7 +44,8 @@ fn sample_layouts(p: &Puzzle, n: usize, seed: u32) -> Vec<Arc<Task>> {
 }
 fn add_layouts(g: &mut Lib, puzzle_id: &str, made: Vec<Arc<Task>>) -> Vec<String> {
     made.into_iter().map(|t| {
-        let name = format!("layout:{}:{}", puzzle_id, g.tasks.len());
+        g.layouts_made += 1;
+        let name = format!("layout:{}:{}", puzzle_id, g.layouts_made);
         g.tasks.insert(name.clone(), t);
         name
     }).collect()
@@ -56,6 +57,7 @@ struct Lib {
     by_file: HashMap<String, String>,
     meta: HashMap<String, Value>,
     tasks: HashMap<String, Arc<Task>>,
+    layouts_made: usize,
 }
 
 #[pyclass(module = "om")]
@@ -122,6 +124,11 @@ impl Library {
         let made = py.allow_threads(|| sample_layouts(&p, n, seed));
         let mut g = self.inner.write().unwrap();
         Ok(add_layouts(&mut g, puzzle_id, made))
+    }
+    /// Forget tasks no search needs any more.
+    fn drop_tasks(&self, names: Vec<String>) {
+        let mut g = self.inner.write().unwrap();
+        for n in names { g.tasks.remove(&n); }
     }
     /// `make_layouts` for many puzzles on `threads` threads, the k-th with seed `seed + k`.
     fn make_layouts_many(&self, py: Python<'_>, puzzle_ids: Vec<String>, n: usize, seed: u32, threads: usize) -> PyResult<Vec<String>> {
@@ -421,6 +428,16 @@ impl SelfPlay {
             v
         }).collect();
         Value::Array(fin).to_string()
+    }
+    /// Put these library tasks in the given task positions. Attempts under way finish on their old
+    /// layout, and a position must keep its puzzle: sampling weights belong to the position.
+    fn replace_tasks(&self, lib: &Library, positions: Vec<usize>, names: Vec<String>) -> PyResult<()> {
+        let g = lib.inner.read().unwrap();
+        let mut s = self.inner.lock().unwrap();
+        for (i, n) in positions.into_iter().zip(names) {
+            s.tasks[i] = g.tasks.get(&n).cloned().ok_or_else(|| PyKeyError::new_err(n))?;
+        }
+        Ok(())
     }
     fn set_sims(&self, sims: u32) { self.inner.lock().unwrap().cfg.sims = sims.max(1); }
     fn set_alpha(&self, alpha: f32) { self.inner.lock().unwrap().alpha = alpha.clamp(0.0, 1.0); }

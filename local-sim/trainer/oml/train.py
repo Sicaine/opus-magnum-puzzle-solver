@@ -40,7 +40,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
-    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000},
+    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True},
     "common": {"model": "small (7M)", "teacher": False, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
@@ -59,6 +59,7 @@ CURRICULUM_WINDOW = 1500  # attempts per curriculum decision: more than are in f
 LOOKAHEAD_WINDOW = 2000  # recent attempts on generated puzzles that an auto look-ahead decision looks at
 LOOKAHEAD_STEPS = 4000  # training steps between decisions: the network must have learned from the last change
 LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
+FRESH_LAYOUT_STEPS = 2000  # training steps between new sampled layouts for self-play
 PLATEAU_WINDOW = 3  # evaluations averaged by the auto-pause, so one lucky evaluation does not reset it
 PLATEAU_MARGIN = 0.02  # of the evaluation's attempts: a smaller gain counts as no change
 LENGTH_BUCKETS = 4  # a batch is split by token count: attention cost grows with the square of the padded length
@@ -166,6 +167,7 @@ class Trainer:
         self.weights_version = 0
         self.micro = 0
         self.cur_hi = None
+        self.layout_round, self.layouts_at = 0, 0
         self.plateau_recent, self.plateau_best, self.plateau_step = [], None, 0
         self.cur_window: list[bool] = []
         self.auto_sims = None  # look-aheads chosen by the auto schedule (None: the setting)
@@ -545,6 +547,28 @@ class Trainer:
         self.sp_dirty = False
         self.log(f"self-play: {n_envs} parallel searches over {len(self.sp_tasks)} layouts")
 
+    def fresh_layouts(self):
+        """Swap self-play's sampled layouts for new ones of the same puzzles: held-out tests solve more the
+        more layouts they try, and a fixed set is seen only a few times each."""
+        t = now()
+        spots = collections.defaultdict(list)
+        for i, n in enumerate(self.sp_tasks):
+            if n.startswith("layout:"):
+                spots[self.task_pid[n]].append(i)
+        self.layout_round += 1
+        new = collections.defaultdict(list)
+        for n in self.lib.make_layouts_many(list(spots), self.a.layouts_per_puzzle, 2_000_000 + 10_000 * self.layout_round, self.threads):
+            new[n[len("layout:"):].rsplit(":", 1)[0]].append(n)
+        put, used, old = [], [], []
+        for pid, names in new.items():
+            for i, n in zip(spots[pid], names):
+                put.append(i), used.append(n), old.append(self.sp_tasks[i])
+                del self.task_pid[self.sp_tasks[i]]
+                self.sp_tasks[i], self.task_pid[n] = n, pid
+        self.sp.replace_tasks(self.lib, put, used)
+        self.lib.drop_tasks(old + list(set(n for v in new.values() for n in v) - set(used)))
+        self.log(f"self-play: {len(put)} fresh layouts in {now() - t:.1f}s")
+
     def lookaheads(self):
         """Look-aheads in use: the setting, or what the auto schedule raised it to."""
         sp = self.settings["selfplay"]
@@ -570,6 +594,9 @@ class Trainer:
                 continue
             if self.sp is None or self.sp_dirty:
                 self.build_selfplay()
+            if self.settings["selfplay"].get("fresh_layouts", True) and self.step - self.layouts_at >= FRESH_LAYOUT_STEPS:
+                self.layouts_at = self.step
+                self.fresh_layouts()
             t = now()
             if t - last_sync > self.a.sync_every:
                 self.sync_inference()
@@ -726,8 +753,9 @@ class Trainer:
         self.eval_ids = ids
         self.eval_tasks = self.lib.make_layouts_many(ids, per, 900_000, self.threads)
         self.eval_solver_tasks = {}
+        loaded = set(self.lib.task_names("solver:"))  # a machine too long to replay is not a task
         for r in rows:
-            if r["sum"]:
+            if f"solver:{r['pid']}:{r['rid']}" in loaded:
                 self.eval_solver_tasks.setdefault(r["pid"], []).append(f"solver:{r['pid']}:{r['rid']}")
         self.log(f"evaluation set: {len(ids)} puzzles, {len(self.eval_tasks)} sampled layouts, {sum(map(len, self.eval_solver_tasks.values()))} classical layouts")
 
