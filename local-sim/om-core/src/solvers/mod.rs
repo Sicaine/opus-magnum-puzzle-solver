@@ -33,6 +33,8 @@ pub trait Solver: Send {
     fn progress(&self) -> serde_json::Value;
     /// Continue from a saved result (re-checked against this simulator).
     fn adopt(&mut self, saved: &Saved) -> Option<(Solution, Score)> { self.base_mut().adopt(saved) }
+    /// A working machine from another solver to build on; solvers that cannot use one ignore it.
+    fn seed(&mut self, _sol: &Solution) {}
 }
 
 /// Bookkeeping shared by every solver.
@@ -97,6 +99,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("evolution@2", "Evolution v2: islands, route tapes, tracks, reaction-progress fitness, memetic polish"),
     ("evolution@3", "Evolution v3: quality-diversity archive of working machines, arm-splitting duplication, period tightening"),
     ("evolution@4", "Evolution v4: v3 + swaps a one-gripper arm for a multi-gripper arm to drop its empty walks"),
+    ("evolution@5", "Evolution v5: v4 + machines from every runner as seeds, turned copies of a machine feeding one output"),
     ("hybrid@1", "Hybrid: planner seeds -> neighbourhood descent + GA polish"),
     ("nrpa@1", "Monte Carlo: nested rollout policy adaptation, planner warm start"),
     ("nrpa@2", "Monte Carlo v2: policy keyed on distance to the goal, 160 steps, tracks, Planner v4 warm start"),
@@ -110,8 +113,9 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "planner@4" => Box::new(planner::Planner::new(p, seed, planner::Version::V4)),
         "evolution@1" => Box::new(evo::Evo::new(p, seed, evo::EvoOpts::v1())),
         "evolution@2" => Box::new(evo::Evo::new(p, seed, evo::EvoOpts::v2())),
-        "evolution@3" | "evolution" => Box::new(evo3::Evo3::new(p, seed, false)),
-        "evolution@4" => Box::new(evo3::Evo3::new(p, seed, true)),
+        "evolution@3" | "evolution" => Box::new(evo3::Evo3::new(p, seed, 3)),
+        "evolution@4" => Box::new(evo3::Evo3::new(p, seed, 4)),
+        "evolution@5" => Box::new(evo3::Evo3::new(p, seed, 5)),
         "hybrid@1" | "hybrid" => Box::new(hybrid::Hybrid::new(p, seed)),
         "nrpa@1" | "nrpa" => Box::new(nrpa::Nrpa::new(p, seed, false)),
         "nrpa@2" => Box::new(nrpa::Nrpa::new(p, seed, true)),

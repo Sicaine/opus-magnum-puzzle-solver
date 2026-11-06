@@ -171,6 +171,9 @@ impl Pool {
         if let Some(r) = self.results.lock().unwrap().get(&(rid.clone(), pid.clone())) {
             if let Some(b) = &r.best { let _ = solver.adopt(&Saved { best: b.clone(), history: r.history.clone(), elapsed: r.elapsed() }); }
         }
+        for ((_, other), r) in self.results.lock().unwrap().iter() {
+            if other == pid { if let Some(b) = &r.best { solver.seed(&b.sol); } }
+        }
         let last_evals = solver.base().evals;
         Job { solver, last_evals }
     }

@@ -109,6 +109,14 @@ def run(a):
     jobs += [("unsolved", pid, rid, 1) for pid in unsolved for rid in runners] if "unsolved" in parts else []
     jobs = [j for j in jobs if "/".join(map(str, j)) not in done]
     print(f"{len(machines)} machines, {len(solved)} solved, {len(unsolved)} unsolved puzzles, {len(jobs)} jobs on {a.threads} threads", flush=True)
+    known = defaultdict(list)
+    for pid, _, _, sol in machines:
+        known[pid].append(json.dumps(sol))
+    for f in {out, RUNS / "budget-test.jsonl"} if a.seed_known else ():
+        if f.exists():
+            for r in map(json.loads, (x for x in f.read_text().splitlines() if x.strip().endswith("}"))):
+                if "solution" in r:
+                    known[r["pid"]].append(json.dumps(r["solution"]))
     lock, t0, count = threading.Lock(), time.time(), Counter()
 
     def work(job):
@@ -119,7 +127,7 @@ def run(a):
             row = {"pid": pid, "rid": rid, "before": before, **(json.loads(r) if r else {})}
         else:
             pid, rid, seed = job[1:]
-            r = lib.solve(pid, rid, SOLVED_MS if kind == "solved" else a.unsolved_s * 1000, seed)
+            r = lib.solve(pid, rid, SOLVED_MS if kind == "solved" else a.unsolved_s * 1000, seed, known.get(pid, []) if a.seed_known else None)
             row = {"pid": pid, "rid": rid, "seed": seed, **(json.loads(r) if r else {})}
         if "solution" in row:
             try:
@@ -216,6 +224,7 @@ def main(argv=None):
     p.add_argument("--runners", default=",".join(RUNNERS))
     p.add_argument("--parts", default="polish,solved,unsolved")
     p.add_argument("--unsolved-s", type=float, default=UNSOLVED_MS / 1000)
+    p.add_argument("--seed-known", action="store_true", help="give runners every machine found so far on the puzzle")
     a = p.parse_args(argv)
     {"run": run, "report": report, "publish": publish_all}[a.command](a)
 

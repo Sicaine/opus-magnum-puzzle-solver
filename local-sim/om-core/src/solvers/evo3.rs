@@ -12,6 +12,7 @@ use super::layout::*;
 use super::planner::{Planner, Version};
 use super::width::Width;
 use super::*;
+use crate::chem::place_molecule;
 use crate::geom::*;
 use crate::sim::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -426,6 +427,44 @@ fn regrip(sol: &Solution, m: &Mach, ai: usize, kind: ArmType, late: bool) -> Opt
     Some((out, n))
 }
 
+/// Turns about a hex that leave a lone output's molecule exactly as it was.
+fn output_symmetries(p: &Puzzle, sol: &Solution) -> Vec<((i32, i32), i32)> {
+    let [o] = &sol.outputs[..] else { return vec![] };
+    let mol = &p.products[o.idx];
+    let mut cells = place_molecule(mol, o.u, o.v, o.rot);
+    cells.sort_by_key(|c| (c.u, c.v));
+    let mut out = vec![];
+    for c in cells.iter().map(|c| (c.u, c.v)) {
+        for k in 1..6 {
+            let (u, v) = turned((o.u, o.v), c, k);
+            let mut t = place_molecule(mol, u, v, mod6(o.rot + k));
+            t.sort_by_key(|c| (c.u, c.v));
+            if t == cells { out.push((c, k)); }
+        }
+    }
+    out
+}
+/// The whole machine again, turned about `c` by each of `turns`, sharing only the output. A puzzle allows one output of
+/// each product, so this works for molecules the turn leaves unchanged. Each copy runs a share of a period later, so
+/// the output receives that many times as often for that many times the parts.
+fn copies(sol: &Solution, c: (i32, i32), turns: &[i32], period: i32) -> Solution {
+    let mut s = sol.clone();
+    let n = turns.len() as i32 + 1;
+    for (i, &k) in turns.iter().enumerate() {
+        for a in &sol.arms {
+            let mut x = a.clone();
+            (x.u, x.v) = turned((a.u, a.v), c, k);
+            x.rot = mod6(a.rot + k);
+            x.start += (i as i32 + 1) * period / n;
+            if let Some(t) = &mut x.track { for h in &mut t.hexes { *h = turned(*h, c, k); } }
+            s.arms.push(x);
+        }
+        for g in &sol.glyphs { let mut x = g.clone(); (x.u, x.v) = turned((g.u, g.v), c, k); x.rot = mod6(g.rot + k); s.glyphs.push(x); }
+        for o in &sol.inputs { let mut x = o.clone(); (x.u, x.v) = turned((o.u, o.v), c, k); x.rot = mod6(o.rot + k); s.inputs.push(x); }
+    }
+    s
+}
+
 // ---------------------------------------------------------------- the archive
 /// Machine shape: number of arms, any track, the period in coarse steps, and which seed it descends from.
 /// The lineage makes each seed an island: machines on different layouts do not compete until the end.
@@ -438,13 +477,15 @@ struct Elite { sol: Solution, score: Score, line: u32 }
 const LINES: u32 = 6;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Op { Split, Tighten, Reroute, Polish, Regrip }
-const OPS: [Op; 5] = [Op::Split, Op::Tighten, Op::Reroute, Op::Polish, Op::Regrip];
+enum Op { Split, Tighten, Reroute, Polish, Regrip, Copy }
+const OPS: [Op; 6] = [Op::Split, Op::Tighten, Op::Reroute, Op::Polish, Op::Regrip, Op::Copy];
 
 pub struct Evo3 {
     pub base: Base,
-    /// operators in use: v3 has the first four
+    /// operators in use: v3 has the first four, v4 five, v5 all
     ops: usize,
+    copied: FxHashSet<String>,
+    foreign: Vec<Solution>,
     planner: Planner,
     width: Width,
     seen: FxHashSet<String>,
@@ -457,12 +498,13 @@ pub struct Evo3 {
     polished: FxHashSet<String>,
     splits_valid: u64, splits_tried: u64, best_arms: usize,
     regrips_valid: u64,
+    copies_tried: u64, copies_valid: u64,
 }
 
 impl Evo3 {
-    pub fn new(p: &Puzzle, seed: u32, v4: bool) -> Evo3 {
-        Evo3 { base: Base::new(p, seed), ops: if v4 { 5 } else { 4 }, planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
-               plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0 }
+    pub fn new(p: &Puzzle, seed: u32, version: u8) -> Evo3 {
+        Evo3 { base: Base::new(p, seed), ops: version as usize + 1, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
+               plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0, copies_tried: 0, copies_valid: 0 }
     }
     /// Simulate for at most `limit` cycles.
     fn run(&mut self, sol: &Solution, limit: u32) -> Option<Score> {
@@ -609,6 +651,28 @@ impl Evo3 {
         }
         changed
     }
+    /// Run turned copies of a machine into its output.
+    fn do_copy(&mut self, sol: &Solution, sc: Score, line: u32) -> bool {
+        if !self.copied.insert(serde_json::to_string(sol).unwrap_or_default()) { return false; }
+        let period = Mach::of(sol).period as i32;
+        let sym = output_symmetries(&self.base.p, sol);
+        let mut list: Vec<((i32, i32), Vec<i32>)> = vec![];
+        for &(c, k) in &sym {
+            list.push((c, vec![k]));
+            if sym.contains(&(c, mod6(2 * k))) && mod6(3 * k) == 0 && mod6(2 * k) != 0 { list.push((c, vec![k, mod6(2 * k)])); }
+        }
+        let mut changed = false;
+        for (c, turns) in list {
+            let cand = copies(sol, c, &turns, period);
+            if compile(&self.base.p, &cand, CompileOpts::default()).is_err() { continue; }
+            self.copies_tried += 1;
+            let Some(r) = self.run(&cand, sc.cycles + 20) else { continue };
+            self.copies_valid += 1;
+            let (t, r) = self.tighten(&cand, r, 60);
+            changed |= self.offer(&t, r, line, "copy");
+        }
+        changed
+    }
     /// Replace a stretch of one tape by the shortest way between its ends, keeping grips and pivots.
     fn do_reroute(&mut self, sol: &Solution, sc: Score, line: u32) -> bool {
         let m = Mach::of(sol);
@@ -660,6 +724,7 @@ impl Evo3 {
             Op::Reroute => self.do_reroute(&sol, sc, line),
             Op::Polish => self.do_polish(line),
             Op::Regrip => self.do_regrip(&sol, sc, line),
+            Op::Copy => self.do_copy(&sol, sc, line),
         };
         for x in 0..OPS.len() { self.plays[x] *= 0.995; self.wins[x] *= 0.995; }
         self.plays[k] += 1.0;
@@ -667,6 +732,11 @@ impl Evo3 {
     }
     fn slice(&mut self, ms: f64) {
         let end = deadline(ms);
+        for s in std::mem::take(&mut self.foreign) {
+            let Some(sc) = self.base.eval(&s).score else { continue };
+            let line = self.seeds % LINES; self.seeds += 1;
+            self.offer(&s, sc, line, "seed from another runner");
+        }
         if self.archive.is_empty() {
             self.width.iterate(ms * 0.6); self.planner.iterate(ms * 0.4); self.sync();
             return;
@@ -683,6 +753,7 @@ impl Solver for Evo3 {
     }
     fn base(&self) -> &Base { &self.base }
     fn base_mut(&mut self) -> &mut Base { &mut self.base }
+    fn seed(&mut self, sol: &Solution) { if self.ops > 5 { self.foreign.push(sol.clone()); } }
     fn adopt(&mut self, saved: &Saved) -> Option<(Solution, Score)> {
         let r = self.base.adopt(saved)?;
         let cell = cell_of(&r.0, 0);
@@ -690,7 +761,7 @@ impl Solver for Evo3 {
         Some(r)
     }
     fn progress(&self) -> serde_json::Value {
-        serde_json::json!({ "evals": self.base.evals, "cells": self.archive.len(), "splitsTried": self.splits_tried, "splitsValid": self.splits_valid, "regripsValid": self.regrips_valid, "bestArms": self.best_arms, "plans": self.planner.progress()["plans"] })
+        serde_json::json!({ "evals": self.base.evals, "cells": self.archive.len(), "splitsTried": self.splits_tried, "splitsValid": self.splits_valid, "regripsValid": self.regrips_valid, "copiesTried": self.copies_tried, "copiesValid": self.copies_valid, "bestArms": self.best_arms, "plans": self.planner.progress()["plans"] })
     }
 }
 
@@ -704,6 +775,21 @@ mod tests {
         for _ in 0..400 { w.iterate(50.0); if w.base.best.is_some() { break; } }
         let b = w.base.best.clone().expect("no seed");
         (p, b.sol, b.score)
+    }
+    #[test]
+    fn a_turned_copy_feeds_the_same_output() {
+        let (mut p, mut sol, _) = solved("Carry 2");
+        assert!(output_symmetries(&p, &sol).is_empty(), "two atoms of different kinds have no turn");
+        p.products[0].atoms.truncate(1);
+        p.products[0].bonds.clear();
+        sol.outputs.truncate(1);
+        let (u, v) = (sol.outputs[0].u, sol.outputs[0].v);
+        let at = (u + p.products[0].atoms[0].u, v + p.products[0].atoms[0].v);
+        let sym = output_symmetries(&p, &sol);
+        assert_eq!(sym.iter().filter(|x| x.0 == at).count(), 5);
+        let two = copies(&sol, at, &[3], 8);
+        assert_eq!((two.arms.len(), two.outputs.len()), (2 * sol.arms.len(), 1));
+        assert_eq!(two.arms[sol.arms.len()].start, sol.arms[0].start + 4);
     }
     #[test]
     fn regrip_drops_the_walk_back() {
@@ -747,7 +833,7 @@ mod tests {
     fn the_best_machine_is_valid() {
         let list = crate::gen::generate_puzzles(7, 24);
         let p = list.iter().find(|p| p.title.as_deref() == Some("Bond 2")).unwrap();
-        let mut e = Evo3::new(p, 12345, false);
+        let mut e = Evo3::new(p, 12345, 3);
         for _ in 0..60 { e.iterate(50.0); }
         let b = e.base.best.as_ref().expect("no solution in 3 s");
         assert_eq!(evaluate(p, &b.sol, EvalOpts::default()).score.map(|s| s.sum), Some(b.score.sum));

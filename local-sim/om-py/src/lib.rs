@@ -174,9 +174,12 @@ impl Library {
         (ts.len(), PyBytes::new(py, &b.toks), PyBytes::new(py, bytes_of(&b.pos)), PyBytes::new(py, bytes_of(&b.ntok))).into_pyobject(py)
     }
     /// Run a classical solver on one puzzle for `ms`; its best solution as JSON {"sum", "solution"}, or None.
-    fn solve(&self, py: Python<'_>, puzzle_id: &str, runner: &str, ms: f64, seed: u32) -> PyResult<Option<String>> {
+    /// `seeds` are working machines (JSON) for solvers that build on them.
+    #[pyo3(signature = (puzzle_id, runner, ms, seed, seeds=None))]
+    fn solve(&self, py: Python<'_>, puzzle_id: &str, runner: &str, ms: f64, seed: u32, seeds: Option<Vec<String>>) -> PyResult<Option<String>> {
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
         let Some(mut s) = om_core::solvers::make_solver(runner, &p, seed) else { return Err(err(format!("unknown runner {runner}"))) };
+        for x in seeds.unwrap_or_default() { s.seed(&serde_json::from_str(&x).map_err(err)?); }
         Ok(py.allow_threads(|| {
             let t0 = std::time::Instant::now();
             while t0.elapsed().as_secs_f64() * 1000.0 < ms { s.iterate(50.0); }

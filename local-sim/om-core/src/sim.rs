@@ -99,7 +99,8 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
         for c in &cells { claim(&mut occ, c.u, c.v, -1, &mut rt)?; }
         rt.inputs.push(cells);
     }
-    for o in &sol.outputs {
+    for (i, o) in sol.outputs.iter().enumerate() {
+        if sol.outputs[..i].iter().any(|x| x.idx == o.idx) { return Err("a product can only be placed once".into()); }
         let mol = p.products.get(o.idx).ok_or("bad product index")?;
         let cells = place_molecule(mol, o.u, o.v, o.rot);
         let mut map = FxHashMap::default();
