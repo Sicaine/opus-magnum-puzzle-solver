@@ -30,32 +30,33 @@ pub fn el_sym(e: u8) -> &'static str {
 
 // ---------------------------------------------------------------- parts
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum GlyphType { Bonder, Unbonder, Triplex, Multi, Calc, Dup, Proj, Purif, Anim, Disp, Unif, Disposal }
-pub const ALL_GLYPHS: [GlyphType; 12] = [GlyphType::Bonder, GlyphType::Unbonder, GlyphType::Triplex, GlyphType::Multi, GlyphType::Calc, GlyphType::Dup, GlyphType::Proj, GlyphType::Purif, GlyphType::Anim, GlyphType::Disp, GlyphType::Unif, GlyphType::Disposal];
+pub enum GlyphType { Bonder, Unbonder, Triplex, Multi, Calc, Dup, Proj, Purif, Anim, Disp, Unif, Disposal, Reject, Divide, Prolif }
+pub const N_GLYPHS: usize = 15;
+pub const ALL_GLYPHS: [GlyphType; N_GLYPHS] = [GlyphType::Reject, GlyphType::Divide, GlyphType::Prolif, GlyphType::Bonder, GlyphType::Unbonder, GlyphType::Triplex, GlyphType::Multi, GlyphType::Calc, GlyphType::Dup, GlyphType::Proj, GlyphType::Purif, GlyphType::Anim, GlyphType::Disp, GlyphType::Unif, GlyphType::Disposal];
 /// order in which solvers place the glyphs a recipe needs
-pub const GLYPH_ORDER: [GlyphType; 11] = [GlyphType::Unbonder, GlyphType::Disp, GlyphType::Unif, GlyphType::Anim, GlyphType::Dup, GlyphType::Calc, GlyphType::Purif, GlyphType::Proj, GlyphType::Bonder, GlyphType::Triplex, GlyphType::Disposal];
+pub const GLYPH_ORDER: [GlyphType; 14] = [GlyphType::Unbonder, GlyphType::Prolif, GlyphType::Divide, GlyphType::Reject, GlyphType::Disp, GlyphType::Unif, GlyphType::Anim, GlyphType::Dup, GlyphType::Calc, GlyphType::Purif, GlyphType::Proj, GlyphType::Bonder, GlyphType::Triplex, GlyphType::Disposal];
 
 impl GlyphType {
     pub fn name(self) -> &'static str {
         use GlyphType::*;
-        match self { Bonder => "bonder", Unbonder => "unbonder", Triplex => "triplex", Multi => "multi", Calc => "calc", Dup => "dup", Proj => "proj", Purif => "purif", Anim => "anim", Disp => "disp", Unif => "unif", Disposal => "disposal" }
+        match self { Bonder => "bonder", Unbonder => "unbonder", Triplex => "triplex", Multi => "multi", Calc => "calc", Dup => "dup", Proj => "proj", Purif => "purif", Anim => "anim", Disp => "disp", Unif => "unif", Disposal => "disposal", Reject => "reject", Divide => "divide", Prolif => "prolif" }
     }
     pub fn from_name(s: &str) -> Option<Self> { ALL_GLYPHS.iter().copied().find(|g| g.name() == s) }
     pub fn label(self) -> &'static str {
         use GlyphType::*;
-        match self { Bonder => "Bonder", Unbonder => "Unbonder", Triplex => "Triplex bonder", Multi => "Multi-bonder", Calc => "Calcification", Dup => "Duplication", Proj => "Projection", Purif => "Purification", Anim => "Animismus", Disp => "Dispersion", Unif => "Unification", Disposal => "Disposal" }
+        match self { Bonder => "Bonder", Unbonder => "Unbonder", Triplex => "Triplex bonder", Multi => "Multi-bonder", Calc => "Calcification", Dup => "Duplication", Proj => "Projection", Purif => "Purification", Anim => "Animismus", Disp => "Dispersion", Unif => "Unification", Disposal => "Disposal", Reject => "Rejection", Divide => "Division", Prolif => "Proliferation" }
     }
     pub fn file_name(self) -> &'static str {
         use GlyphType::*;
-        match self { Bonder => "bonder", Unbonder => "unbonder", Triplex => "bonder-prisma", Multi => "bonder-speed", Calc => "glyph-calcification", Dup => "glyph-duplication", Proj => "glyph-projection", Purif => "glyph-purification", Anim => "glyph-life-and-death", Disp => "glyph-dispersion", Unif => "glyph-unification", Disposal => "glyph-disposal" }
+        match self { Bonder => "bonder", Unbonder => "unbonder", Triplex => "bonder-prisma", Multi => "bonder-speed", Calc => "glyph-calcification", Dup => "glyph-duplication", Proj => "glyph-projection", Purif => "glyph-purification", Anim => "glyph-life-and-death", Disp => "glyph-dispersion", Unif => "glyph-unification", Disposal => "glyph-disposal", Reject => "glyph-rejection", Divide => "glyph-division", Prolif => "glyph-proliferation" }
     }
     pub fn cost(self) -> u32 {
         use GlyphType::*;
-        match self { Bonder | Unbonder | Calc => 10, Triplex | Dup | Proj | Purif | Anim | Disp | Unif => 20, Multi => 30, Disposal => 0 }
+        match self { Bonder | Unbonder | Calc => 10, Triplex | Dup | Proj | Purif | Anim | Disp | Unif | Reject | Divide => 20, Multi => 30, Prolif => 40, Disposal => 0 }
     }
     pub fn bit(self) -> u32 {
         use GlyphType::*;
-        match self { Bonder => 8, Unbonder => 9, Triplex => 11, Multi => 10, Calc => 12, Dup => 13, Proj => 14, Purif => 15, Anim => 16, Disp | Unif => 18, Disposal => 17 }
+        match self { Bonder => 8, Unbonder => 9, Triplex => 11, Multi => 10, Calc => 12, Dup => 13, Proj => 14, Purif => 15, Anim => 16, Disp | Unif => 18, Disposal => 17, Reject => 19, Divide => 20, Prolif => 21 }
     }
     pub fn cells(self) -> &'static [(i32, i32)] {
         use GlyphType::*;
@@ -69,21 +70,26 @@ impl GlyphType {
             Disp => &[(0, 0), (1, 0), (1, -1), (0, -1), (-1, 0)],
             Unif => &[(0, 0), (0, 1), (-1, 1), (0, -1), (1, -1)],
             Disposal => &[(0, 0), (1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)],
+            Reject => &[(0, 0), (1, 0)],
+            Divide => &[(0, 0), (1, 0), (-1, 0)],
+            // source metal, quicksilver, output, then two cells that only take up room
+            Prolif => &[(-1, 1), (1, 1), (1, -1), (1, 0), (0, 1), (0, 0)],
         }
     }
     pub fn idx(self) -> usize { self as usize }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ArmType { Arm1, Arm2, Arm3, Arm6, Piston, Wheel }
+pub enum ArmType { Arm1, Arm2, Arm3, Arm6, Piston, Wheel, Ravari }
 pub const ALL_ARMS: [ArmType; 5] = [ArmType::Arm1, ArmType::Arm2, ArmType::Arm3, ArmType::Arm6, ArmType::Piston];
 impl ArmType {
-    pub fn name(self) -> &'static str { match self { ArmType::Arm1 => "arm1", ArmType::Arm2 => "arm2", ArmType::Arm3 => "arm3", ArmType::Arm6 => "arm6", ArmType::Piston => "piston", ArmType::Wheel => "baron" } }
-    pub fn from_name(s: &str) -> Option<Self> { ALL_ARMS.iter().copied().chain([ArmType::Wheel]).find(|a| a.name() == s) }
+    pub fn name(self) -> &'static str { match self { ArmType::Arm1 => "arm1", ArmType::Arm2 => "arm2", ArmType::Arm3 => "arm3", ArmType::Arm6 => "arm6", ArmType::Piston => "piston", ArmType::Wheel => "baron", ArmType::Ravari => "ravari" } }
+    pub fn from_name(s: &str) -> Option<Self> { ALL_ARMS.iter().copied().chain([ArmType::Wheel, ArmType::Ravari]).find(|a| a.name() == s) }
     pub fn cost(self) -> u32 { match self { ArmType::Arm1 => 20, ArmType::Piston => 40, _ => 30 } }
-    pub fn grips(self) -> &'static [i32] { match self { ArmType::Arm2 => &[0, 3], ArmType::Arm3 => &[0, 2, 4], ArmType::Arm6 | ArmType::Wheel => &[0, 1, 2, 3, 4, 5], _ => &[0] } }
+    pub fn grips(self) -> &'static [i32] { match self { ArmType::Arm2 => &[0, 3], ArmType::Arm3 => &[0, 2, 4], ArmType::Arm6 | ArmType::Wheel | ArmType::Ravari => &[0, 1, 2, 3, 4, 5], _ => &[0] } }
     pub fn piston(self) -> bool { self == ArmType::Piston }
-    pub fn bit(self) -> u32 { match self { ArmType::Arm1 => 0, ArmType::Piston => 2, ArmType::Wheel => 28, _ => 1 } }
+    pub fn bit(self) -> u32 { match self { ArmType::Arm1 => 0, ArmType::Piston => 2, ArmType::Wheel => 28, ArmType::Ravari => 29, _ => 1 } }
+    pub fn wheel(self) -> bool { matches!(self, ArmType::Wheel | ArmType::Ravari) }
 }
 pub const TRACK_COST: u32 = 5;
 
@@ -208,12 +214,12 @@ fn one() -> u32 { 1 }
 // ---------------------------------------------------------------- recipe / analysis
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Recipe {
-    pub calc: i32, pub proj: i32, pub purif: i32, pub dup: i32, pub anim: i32, pub disp: i32, pub unif: i32, pub waste: i32,
+    pub rej: i32, pub div: i32, pub prol: i32, pub calc: i32, pub proj: i32, pub purif: i32, pub dup: i32, pub anim: i32, pub disp: i32, pub unif: i32, pub waste: i32,
     pub score: f64, pub reagents: Vec<i32>, pub products: i32, pub product_counts: Vec<i32>,
 }
 impl Recipe {
     pub fn count(&self, g: GlyphType) -> i32 {
-        match g { GlyphType::Calc => self.calc, GlyphType::Proj => self.proj, GlyphType::Purif => self.purif, GlyphType::Dup => self.dup, GlyphType::Anim => self.anim, GlyphType::Disp => self.disp, GlyphType::Unif => self.unif, _ => 0 }
+        match g { GlyphType::Reject => self.rej, GlyphType::Divide => self.div, GlyphType::Prolif => self.prol, GlyphType::Calc => self.calc, GlyphType::Proj => self.proj, GlyphType::Purif => self.purif, GlyphType::Dup => self.dup, GlyphType::Anim => self.anim, GlyphType::Disp => self.disp, GlyphType::Unif => self.unif, _ => 0 }
     }
 }
 
@@ -222,11 +228,12 @@ pub struct Analysis {
     pub supported: bool,
     pub reason: String,
     /// indexed by GlyphType::idx()
-    pub needs: [bool; 12],
-    pub allowed_glyph: [bool; 12],
+    pub needs: [bool; N_GLYPHS],
+    pub allowed_glyph: [bool; N_GLYPHS],
     pub allowed_arm: [bool; 5],
     pub allowed_track: bool,
     pub wheel: bool,
+    pub ravari: bool,
     pub recipe: Option<Recipe>,
     pub reagents_used: Vec<usize>,
     pub arm_types: Vec<ArmType>,
@@ -242,7 +249,7 @@ pub fn element_counts(mols: &[Molecule], mult: Option<&[i32]>) -> [i32; 17] {
     c
 }
 
-struct MetalPlan { cost: i32, proj: i32, purif: i32, waste: i32 }
+struct MetalPlan { cost: i32, proj: i32, purif: i32, waste: i32, rej: i32, div: i32, prol: i32 }
 /// Metals per level (lead 0 .. gold 5): projection raises one atom (+1 quicksilver), purification merges two.
 fn metal_plan(avail: &[i32; 6], need: &[i32; 6], qs_budget: i32, allow_proj: bool, allow_purif: bool) -> Option<MetalPlan> {
     use std::collections::HashMap;
@@ -270,11 +277,54 @@ fn metal_plan(avail: &[i32; 6], need: &[i32; 6], qs_budget: i32, allow_proj: boo
         res
     }
     let mut memo = HashMap::new();
-    rec(0, 0, qs_budget.max(0), avail, need, allow_proj, allow_purif, &mut memo).map(|(cost, proj, purif, waste)| MetalPlan { cost, proj, purif, waste })
+    rec(0, 0, qs_budget.max(0), avail, need, allow_proj, allow_purif, &mut memo).map(|(cost, proj, purif, waste)| MetalPlan { cost, proj, purif, waste, rej: 0, div: 0, prol: 0 })
+}
+
+/// The two metals division makes from level `l` (omsim: walk down from one below and up from lead until they meet).
+pub fn division_levels(l: usize) -> (usize, usize) {
+    let (mut a, mut b) = (l - 1, 0);
+    while a > b { a -= 1; b += 1; }
+    (a, b)
+}
+/// Breadth-first over metal counts for glyphs that also lower metals or copy them: the fewest reactions, tried in a
+/// fixed order so the JS engine agrees. Waste counts spare metals and quicksilver.
+fn metal_search(avail: &[i32; 6], need: &[i32; 6], qs: i32, al: [bool; 5], disposal: bool, ravari: bool) -> Option<MetalPlan> {
+    type S = ([i32; 6], i32, [i32; 5]);
+    let start: S = (*avail, qs.max(0), [0; 5]);
+    let mut seen = std::collections::HashSet::new();
+    seen.insert((start.0, start.1));
+    let mut layer = vec![start];
+    for _ in 0..=14 {
+        let mut next: Vec<S> = vec![];
+        for s in &layer {
+            if (0..6).all(|l| s.0[l] >= need[l]) {
+                let w: i32 = (0..6).map(|l| s.0[l] - need[l]).sum();
+                let total = w + s.1;
+                if total == 0 || disposal {
+                    let [p, u, r, d, f] = s.2;
+                    return Some(MetalPlan { cost: 0, proj: p, purif: u, rej: r, div: d, prol: f, waste: total - (qs.max(0) - p) });
+                }
+            }
+            let mut push = |c: [i32; 6], q: i32, k: usize| {
+                if seen.len() < 2000 && seen.insert((c, q)) { let mut n = s.2; n[k] += 1; next.push((c, q, n)); }
+            };
+            for l in 0..6 {
+                let mut c = s.0;
+                if al[0] && l < 5 && c[l] > 0 && s.1 > 0 { c[l] -= 1; c[l + 1] += 1; push(c, s.1 - 1, 0); c = s.0; }
+                if al[1] && l < 5 && c[l] > 1 { c[l] -= 2; c[l + 1] += 1; push(c, s.1, 1); c = s.0; }
+                if al[2] && l > 0 && c[l] > 0 { c[l] -= 1; c[l - 1] += 1; push(c, s.1 + 1, 2); c = s.0; }
+                if al[3] && l > 0 && c[l] > 0 { let (a, b) = division_levels(l); c[l] -= 1; c[a] += 1; c[b] += 1; push(c, s.1, 3); c = s.0; }
+                if al[4] && (c[l] > 0 || ravari) && s.1 > 0 { c[l] += 1; push(c, s.1 - 1, 4); }
+            }
+        }
+        layer = next;
+        if layer.is_empty() { break; }
+    }
+    None
 }
 
 /// Can `avail` be turned into exactly `need` with the allowed glyphs (waste only with disposal)?
-fn balance(avail: &[i32; 17], need: &[i32; 17], allowed: &[bool; 12]) -> Option<Recipe> {
+fn balance(avail: &[i32; 17], need: &[i32; 17], allowed: &[bool; N_GLYPHS], ravari: bool, searches: &mut i32) -> Option<Recipe> {
     use GlyphType as G;
     let al = |g: G| allowed[g.idx()];
     let (q, vi, mo) = (QUINT as usize, VITAE as usize, MORS as usize);
@@ -303,16 +353,19 @@ fn balance(avail: &[i32; 17], need: &[i32; 17], allowed: &[bool; 12]) -> Option<
         if qs_budget < 0 { continue; }
         let mut av = [0; 6]; let mut nd = [0; 6];
         for l in 0..6 { av[l] = a[12 - l]; nd[l] = need[12 - l]; }
-        let Some(mp) = metal_plan(&av, &nd, qs_budget, al(G::Proj), al(G::Purif)) else { continue };
+        let extra = al(G::Reject) || al(G::Divide) || al(G::Prolif);
+        let plain = metal_plan(&av, &nd, qs_budget, al(G::Proj), al(G::Purif));
+        let plain = plain.filter(|m| !extra || al(G::Disposal) || m.waste + qs_budget - m.proj == 0);
+        let Some(mp) = plain.or_else(|| if extra && *searches > 0 { *searches -= 1; metal_search(&av, &nd, qs_budget, [al(G::Proj), al(G::Purif), al(G::Reject), al(G::Divide), al(G::Prolif)], al(G::Disposal), ravari) } else { None }) else { continue };
         waste += mp.waste + (qs_budget - mp.proj);
         if waste > 0 && !al(G::Disposal) { continue; }
         // every extra glyph type costs a part and layout room, weighted by the glyph's size
-        let used = [(calc, 1), (mp.proj, 2), (mp.purif, 3), (dup, 2), (an, 4), (d, 5), (u, 5)];
+        let used = [(calc, 1), (mp.proj, 2), (mp.purif, 3), (dup, 2), (an, 4), (d, 5), (u, 5), (mp.rej, 2), (mp.div, 3), (mp.prol, 3)];
         let kinds: i32 = used.iter().filter(|x| x.0 > 0).map(|x| 1 + x.1).sum();
-        let score = (calc + mp.proj + mp.purif + dup + an + d + u + 3 * waste + kinds) as f64;
+        let score = (calc + mp.proj + mp.purif + dup + an + d + u + mp.rej + mp.div + mp.prol + 3 * waste + kinds) as f64;
         let _ = mp.cost;
         if best.as_ref().map_or(true, |b| score < b.score) {
-            best = Some(Recipe { calc, proj: mp.proj, purif: mp.purif, dup, anim: an, disp: d, unif: u, waste, score, ..Default::default() });
+            best = Some(Recipe { calc, proj: mp.proj, purif: mp.purif, dup, anim: an, disp: d, unif: u, waste, score, rej: mp.rej, div: mp.div, prol: mp.prol, ..Default::default() });
         }
     }}}
     best
@@ -327,6 +380,7 @@ pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
     for (i, a) in ALL_ARMS.iter().enumerate() { res.allowed_arm[i] = allow(a.bit()); }
     res.allowed_track = allow(3);
     res.wheel = allow(ArmType::Wheel.bit());
+    res.ravari = allow(ArmType::Ravari.bit());
     if p.production { res.supported = false; res.reason = "production puzzles are not simulated".into(); return res; }
     if let Some(f) = &p.unsupported_feature { res.supported = false; res.reason = f.clone(); return res; }
     let (nr, np) = (p.reagents.len(), p.products.len());
@@ -348,23 +402,25 @@ pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
         extra.sort_by_key(|x| x.iter().sum::<i32>());
         pm_list.extend(extra);
     }
-    let t0 = Instant::now();
     let mut best: Option<Recipe> = None;
     let mut mult = vec![0i32; groups.len()];
     for pmv in &pm_list {
-        if best.is_some() || t0.elapsed().as_millis() > 1500 { break; }
+        if best.is_some() { break; }
         let mut need = [0i32; 17];
         for (j, prod) in p.products.iter().enumerate() { for at in &prod.atoms { need[at.el as usize] += pmv[j]; } }
         let need_atoms: i32 = need.iter().sum();
+        // a fixed amount of work, not time: the JS engine must reach the same answer, and every product count gets a turn
+        let mut searches = 200;
         let cap = 80.max(need_atoms * 2 + 6);
         let mut t = 1;
-        while t <= cap && best.is_none() && t0.elapsed().as_millis() < 1500 {
-            fn rec(gi: usize, left: i32, t: i32, groups: &[Group], mult: &mut Vec<i32>, need: &[i32; 17], allowed: &[bool; 12], nr: usize, pmv: &[i32], best: &mut Option<Recipe>) {
+        let t1 = Instant::now();
+        while t <= cap && best.is_none() && t1.elapsed().as_millis() < 1500 {
+            fn rec(gi: usize, left: i32, t: i32, groups: &[Group], mult: &mut Vec<i32>, need: &[i32; 17], allowed: &[bool; N_GLYPHS], ravari: bool, searches: &mut i32, nr: usize, pmv: &[i32], best: &mut Option<Recipe>) {
                 if gi == groups.len() {
                     if left != 0 { return; }
                     let mut avail = [0i32; 17];
                     for (j, g) in groups.iter().enumerate() { if mult[j] > 0 { for e in 0..17 { avail[e] += g.counts[e] * mult[j]; } } }
-                    if let Some(mut bal) = balance(&avail, need, allowed) {
+                    if let Some(mut bal) = balance(&avail, need, allowed, ravari, searches) {
                         let score = t as f64 + bal.score;
                         if best.as_ref().map_or(true, |b| score < b.score) {
                             let mut reagents = vec![0; nr];
@@ -377,18 +433,18 @@ pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
                 }
                 let g = &groups[gi];
                 let mut m = 0;
-                while m * g.size <= left { mult[gi] = m; rec(gi + 1, left - m * g.size, t, groups, mult, need, allowed, nr, pmv, best); m += 1; }
+                while m * g.size <= left { mult[gi] = m; rec(gi + 1, left - m * g.size, t, groups, mult, need, allowed, ravari, searches, nr, pmv, best); m += 1; }
                 mult[gi] = 0;
             }
-            rec(0, t, t, &groups, &mut mult, &need, &res.allowed_glyph, nr, pmv, &mut best);
+            rec(0, t, t, &groups, &mut mult, &need, &res.allowed_glyph, res.ravari, &mut searches, nr, pmv, &mut best);
             t += 1;
         }
     }
     let Some(best) = best else {
         res.supported = false; res.reason = "no way to balance the elements with the glyphs this puzzle allows".into(); return res;
     };
-    let mut needs = [false; 12];
-    for g in [G::Calc, G::Proj, G::Purif, G::Dup, G::Anim, G::Disp, G::Unif] { needs[g.idx()] = best.count(g) > 0; }
+    let mut needs = [false; N_GLYPHS];
+    for g in [G::Calc, G::Proj, G::Purif, G::Dup, G::Anim, G::Disp, G::Unif, G::Reject, G::Divide, G::Prolif] { needs[g.idx()] = best.count(g) > 0; }
     needs[G::Disposal.idx()] = best.waste > 0;
     for prod in &p.products {
         if p.reagents.iter().any(|r| mol_isomorphic(r, prod)) { continue; }

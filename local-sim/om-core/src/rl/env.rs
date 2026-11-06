@@ -82,7 +82,7 @@ impl Env {
 
     /// Arms not yet back at their start pose with empty grippers: 0 means the loop can close here.
     pub fn open_arms(&self) -> usize {
-        self.st.arms.iter().zip(&self.arm0).enumerate().filter(|(i, (s, s0))| (s.grabbing && self.task.rt.arms[*i].kind != ArmType::Wheel) || mod6(s.rot - s0.rot) != 0 || s.len != s0.len || s.track_idx != s0.track_idx).count()
+        self.st.arms.iter().zip(&self.arm0).enumerate().filter(|(i, (s, s0))| (s.grabbing && !self.task.rt.arms[*i].kind.wheel()) || mod6(s.rot - s0.rot) != 0 || s.len != s0.len || s.track_idx != s0.track_idx).count()
     }
 
     /// Legal without simulating: excludes instructions that would do nothing.
@@ -90,7 +90,7 @@ impl Env {
         if self.done { return false; }
         if a == END { return self.k == 0 && self.t >= 1 && self.grid.iter().any(|r| r.iter().any(|&c| c != b'O')); }
         let (arm, s) = (&self.task.rt.arms[self.k], &self.st.arms[self.k]);
-        let wheel = arm.kind == ArmType::Wheel;
+        let wheel = arm.kind.wheel();
         let holds = !wheel && s.grabbing && s.held.iter().any(|&h| h != NO_ATOM);
         match ACTIONS[a] {
             b'O' | b'a' | b'd' => true,

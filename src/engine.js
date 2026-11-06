@@ -77,9 +77,13 @@ const GLYPHS = {
   disp:     { label: 'Dispersion', file: 'glyph-dispersion', cost: 20, cells: [[0, 0], [1, 0], [1, -1], [0, -1], [-1, 0]], bit: 18 },
   unif:     { label: 'Unification', file: 'glyph-unification', cost: 20, cells: [[0, 0], [0, 1], [-1, 1], [0, -1], [1, -1]], bit: 18 },
   disposal: { label: 'Disposal', file: 'glyph-disposal', cost: 0, cells: [[0, 0], [1, 0], [0, 1], [-1, 1], [-1, 0], [0, -1], [1, -1]], bit: 17 },
+  reject:   { label: 'Rejection', file: 'glyph-rejection', cost: 20, cells: [[0, 0], [1, 0]], bit: 19 },
+  divide:   { label: 'Division', file: 'glyph-division', cost: 20, cells: [[0, 0], [1, 0], [-1, 0]], bit: 20 },
+  // source metal, quicksilver, output, then two cells that only take up room
+  prolif:   { label: 'Proliferation', file: 'glyph-proliferation', cost: 40, cells: [[-1, 1], [1, 1], [1, -1], [1, 0], [0, 1], [0, 0]], bit: 21 },
 };
 // order in which solvers place the glyphs a recipe needs
-const GLYPH_ORDER = ['unbonder', 'disp', 'unif', 'anim', 'dup', 'calc', 'purif', 'proj', 'bonder', 'triplex', 'disposal'];
+const GLYPH_ORDER = ['unbonder', 'prolif', 'divide', 'reject', 'disp', 'unif', 'anim', 'dup', 'calc', 'purif', 'proj', 'bonder', 'triplex', 'disposal'];
 const ARMS = {
   arm1:   { label: 'Arm', cost: 20, grips: [0], bit: 0 },
   arm2:   { label: 'Bi-arm', cost: 30, grips: [0, 3], bit: 1 },
@@ -87,6 +91,7 @@ const ARMS = {
   arm6:   { label: 'Hexa-arm', cost: 30, grips: [0, 1, 2, 3, 4, 5], bit: 1 },
   piston: { label: 'Piston', cost: 40, grips: [0], piston: true, bit: 2 },
   baron:  { label: "Van Berlo's Wheel", cost: 30, grips: [0, 1, 2, 3, 4, 5], wheel: true, bit: 28 },
+  ravari: { label: "Ravari's Wheel", cost: 30, grips: [0, 1, 2, 3, 4, 5], wheel: true, bit: 29 },
 };
 const TRACK_COST = 5;
 // Internal instruction chars follow omsim's keyboard letters:
@@ -192,8 +197,44 @@ function metalPlan(avail, need, qsBudget, allow) {
   };
   return rec(0, 0, Math.max(0, qsBudget));
 }
+// The two metals division makes from level `l` (omsim: walk down from one below and up from lead until they meet).
+function divisionLevels(l) { let a = l - 1, b = 0; while (a > b) { a--; b++; } return [a, b]; }
+// Breadth-first over metal counts for glyphs that also lower metals or copy them: the fewest reactions, tried in a
+// fixed order so the Rust engine agrees. Waste counts spare metals and quicksilver.
+function metalSearch(avail, need, qs0, allow, ravari) {
+  const qs = Math.max(0, qs0);
+  const seen = new Set([avail.join() + '|' + qs]);
+  let layer = [{ c: avail.slice(), q: qs, n: [0, 0, 0, 0, 0] }];
+  for (let depth = 0; depth <= 14; depth++) {
+    const next = [];
+    for (const s of layer) {
+      if (s.c.every((x, l) => x >= need[l])) {
+        const total = s.c.reduce((x, y, l) => x + y - need[l], 0) + s.q;
+        if (total === 0 || allow.disposal) {
+          const [proj, purif, rej, div, prol] = s.n;
+          return { cost: 0, proj, purif, rej, div, prol, waste: total - (qs - proj) };
+        }
+      }
+      const push = (c, q, k) => {
+        const key = c.join() + '|' + q;
+        if (seen.size < 2000 && !seen.has(key)) { seen.add(key); const n = s.n.slice(); n[k]++; next.push({ c, q, n }); }
+      };
+      for (let l = 0; l < 6; l++) {
+        const with_ = (f) => { const c = s.c.slice(); f(c); return c; };
+        if (allow.proj && l < 5 && s.c[l] > 0 && s.q > 0) push(with_((c) => { c[l]--; c[l + 1]++; }), s.q - 1, 0);
+        if (allow.purif && l < 5 && s.c[l] > 1) push(with_((c) => { c[l] -= 2; c[l + 1]++; }), s.q, 1);
+        if (allow.reject && l > 0 && s.c[l] > 0) push(with_((c) => { c[l]--; c[l - 1]++; }), s.q + 1, 2);
+        if (allow.divide && l > 0 && s.c[l] > 0) { const [a, b] = divisionLevels(l); push(with_((c) => { c[l]--; c[a]++; c[b]++; }), s.q, 3); }
+        if (allow.prolif && (s.c[l] > 0 || ravari) && s.q > 0) push(with_((c) => { c[l]++; }), s.q - 1, 4);
+      }
+    }
+    layer = next;
+    if (!layer.length) break;
+  }
+  return null;
+}
 // Can `avail` be turned into exactly `need` with the allowed glyphs (waste only with disposal)?
-function balance(avail, need, allow) {
+function balance(avail, need, allow, ravari, budget) {
   const Q = EL.QUINT, V = EL.VITAE, M = EL.MORS;
   let best = null;
   const maxD = allow.disp ? Math.min(6, avail[Q]) : 0;
@@ -221,17 +262,20 @@ function balance(avail, need, allow) {
     if (qsBudget < 0) continue;
     const av = [], nd = [];
     for (let L = 0; L <= 5; L++) { av.push(a[12 - L]); nd.push(need[12 - L]); }
-    const mp = metalPlan(av, nd, qsBudget, allow);
+    const extra = allow.reject || allow.divide || allow.prolif;
+    let mp = metalPlan(av, nd, qsBudget, allow);
+    if (mp && extra && !allow.disposal && mp.waste + qsBudget - mp.proj !== 0) mp = null;
+    if (!mp && extra && budget.searches > 0) { budget.searches--; mp = metalSearch(av, nd, qsBudget, allow, ravari); }
     if (!mp) continue;
     waste += mp.waste + (qsBudget - mp.proj);
     if (waste > 0 && !allow.disposal) continue;
-    const r = { calc, proj: mp.proj, purif: mp.purif, dup, anim: an, disp: d, unif: u, waste };
+    const r = { calc, proj: mp.proj, purif: mp.purif, dup, anim: an, disp: d, unif: u, waste, reject: mp.rej || 0, divide: mp.div || 0, prolif: mp.prol || 0 };
     // every extra glyph type costs a part (and layout room): prefer recipes with fewer kinds of reaction
     // weighted by the glyph's size: bigger glyphs need more stations around the arms
-    const cells = { calc: 1, proj: 2, purif: 3, dup: 2, anim: 4, disp: 5, unif: 5 };
-    const used = { calc, proj: mp.proj, purif: mp.purif, dup, anim: an, disp: d, unif: u };
+    const cells = { calc: 1, proj: 2, purif: 3, dup: 2, anim: 4, disp: 5, unif: 5, reject: 2, divide: 3, prolif: 3 };
+    const used = { calc, proj: mp.proj, purif: mp.purif, dup, anim: an, disp: d, unif: u, reject: r.reject, divide: r.divide, prolif: r.prolif };
     let kinds = 0; for (const k of Object.keys(used)) if (used[k] > 0) kinds += 1 + cells[k];
-    const score = calc + mp.proj + mp.purif + dup + an + d + u + 3 * waste + kinds;
+    const score = calc + mp.proj + mp.purif + dup + an + d + u + r.reject + r.divide + r.prolif + 3 * waste + kinds;
     if (!best || score < best.score) best = { ...r, score };
   }
   return best;
@@ -263,7 +307,10 @@ function analyzePuzzle(p) {
     pmList.push(...extra);
   }
   for (const pmv of pmList) {
-    if (best || Date.now() - t0 > 1500) break;
+    if (best) break;
+    const t0 = Date.now();
+    // a fixed amount of work, not time: Rust must reach the same answer, and every product count gets a turn
+    const budget = { searches: 200 };
     const k = pmv[0];
     const need = new Array(17).fill(0);
     p.products.forEach((prod, j) => { for (const at of prod.atoms) need[at.el] += pmv[j]; });
@@ -276,7 +323,7 @@ function analyzePuzzle(p) {
           if (left !== 0) return;
           const avail = new Array(17).fill(0);
           groups.forEach((g, j) => { if (mult[j]) for (let e = 0; e < 17; e++) avail[e] += g.counts[e] * mult[j]; });
-          const bal = balance(avail, need, res.allowed);
+          const bal = balance(avail, need, res.allowed, res.allowed.ravari, budget);
           if (bal) {
             const score = T + bal.score;
             if (!best || score < best.score) {
@@ -298,7 +345,7 @@ function analyzePuzzle(p) {
   best.calcs = best.calc;
   res.recipe = best;
   const needs = { bonder: 0, triplex: 0, unbonder: 0 };
-  for (const g of ['calc', 'proj', 'purif', 'dup', 'anim', 'disp', 'unif']) needs[g] = best[g] > 0 ? 1 : 0;
+  for (const g of ['calc', 'proj', 'purif', 'dup', 'anim', 'disp', 'unif', 'reject', 'divide', 'prolif']) needs[g] = best[g] > 0 ? 1 : 0;
   needs.disposal = best.waste > 0 ? 1 : 0;
   for (const prod of p.products) {
     if (p.reagents.some((r) => molIsomorphic(r, prod))) continue;
@@ -315,7 +362,7 @@ function analyzePuzzle(p) {
   }
   res.needs = needs;
   res.reagentsUsed = best.reagents.map((m, i) => (m > 0 ? i : -1)).filter((i) => i >= 0);
-  res.armTypes = Object.keys(ARMS).filter((a) => res.allowed[a]);
+  res.armTypes = Object.keys(ARMS).filter((a) => res.allowed[a] && !ARMS[a].wheel);
   if (!res.armTypes.length) { res.supported = false; res.reason = 'no arms allowed'; }
   return res;
 }
@@ -464,13 +511,14 @@ function atomAt(st, u, v) { return st.atoms.get(hexKey(u, v)); }
 function fail(st, msg, u, v) { if (!st.err) { st.err = msg; st.errAt = u == null ? null : [u, v]; } }
 function mark(st, u, v) { if (st.area) st.area.add(hexKey(u, v)); }
 
-// Van Berlo's wheel holds six atoms for good. Only a glyph of duplication can see them, as its source.
+// A wheel holds six atoms for good. Only duplication and proliferation can see them, as their source.
 function mountWheels(rt, st) {
   rt.arms.forEach((arm, i) => {
     if (!arm.def.wheel) return;
     const s = st.arms[i];
     s.grabbing = true;
-    [EL.SALT, EL.WATER, EL.AIR, EL.SALT, EL.FIRE, EL.EARTH].forEach((el, gi) => {
+    const els = arm.type === 'baron' ? [EL.SALT, EL.WATER, EL.AIR, EL.SALT, EL.FIRE, EL.EARTH] : [EL.TIN, EL.LEAD, EL.GOLD, EL.SILVER, EL.COPPER, EL.IRON];
+    els.forEach((el, gi) => {
       const [u, v] = gripPos(arm, s, gi);
       const a = { id: st.nextId++, u, v, el, b: 0, t: 0, g: 1, wheel: true };
       st.atoms.set(hexKey(u, v), a); mark(st, u, v);
@@ -564,12 +612,24 @@ function applyGlyphs(rt, st, half) {
         break;
       }
       case 'disposal': { const a = at(C[0]); if (a && !a.b && !a.t && !a.g) { removeAtom(st, a); evt(st, 'disposal'); } break; }
+      case 'reject': {
+        const a = at(C[0]), c = C[1];
+        const free = !st.atoms.has(hexKey(c[0], c[1])) && !st.producing.some((p) => p.u === c[0] && p.v === c[1]);
+        if (a && isMetal(a.el) && a.el !== EL.LEAD && free) { st.atoms.set(hexKey(c[0], c[1]), { id: st.nextId++, u: c[0], v: c[1], el: EL.QS, b: 0, t: 0, g: 0 }); mark(st, c[0], c[1]); a.el += 1; evt(st, 'reject'); }
+        break;
+      }
       default: {
         // conversion glyphs act in the first half-cycle only
         if (half !== 1) break;
         const outFree = (c) => !st.atoms.has(hexKey(c[0], c[1])) && !st.producing.some((p) => p.u === c[0] && p.v === c[1]);
         const consume = (list, outs) => { for (const a of list) removeAtom(st, a); for (const [c, el] of outs) st.producing.push({ u: c[0], v: c[1], el }); evt(st, g.type); };
-        if (g.type === 'purif') {
+        if (g.type === 'divide') {
+          const a = at(C[0]);
+          if (a && !a.b && !a.t && !a.g && isMetal(a.el) && a.el !== EL.LEAD && outFree(C[1]) && outFree(C[2])) { const [x, y] = divisionLevels(12 - a.el); consume([a], [[C[1], 12 - x], [C[2], 12 - y]]); }
+        } else if (g.type === 'prolif') {
+          const m = atomAt(st, C[0][0], C[0][1]), q = at(C[1]);
+          if (m && isMetal(m.el) && q && !q.b && !q.t && !q.g && q.el === EL.QS && outFree(C[2])) consume([q], [[C[2], m.el]]);
+        } else if (g.type === 'purif') {
           const a = at(C[0]), b = at(C[1]);
           if (free(a) && free(b) && a.el === b.el && isMetal(a.el) && a.el !== EL.GOLD && outFree(C[2])) consume([a, b], [[C[2], a.el - 1]]);
         } else if (g.type === 'anim') {

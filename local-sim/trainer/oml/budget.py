@@ -11,8 +11,8 @@ Three parts, on the supported leaderboard puzzles:
   fresh     the puzzles an earlier run of this test solved first, 60 s and 3 seeds
 
 Writes to runs/budget-test.jsonl, which the trainer does not load. It covers held-out puzzles, so keep these
-machines out of replay. `run` also adds each machine to the server's results as it goes, when a server is up;
-the trainer leaves held-out puzzles out of those.
+machines out of replay. `run` also adds each machine to the server's results as it goes, when a server is up, and
+only if omsim agrees with our simulator; the trainer leaves held-out puzzles out of those.
 """
 from __future__ import annotations
 
@@ -65,8 +65,11 @@ def stored_machines(lib):
     return out
 
 
-def publish(url, row):
-    """Hand one machine to the server, which checks it and keeps it if it is the runner's best. True if kept."""
+def publish(url, row, lib, files, tmp):
+    """Hand one machine to the server, which keeps it if it is the runner's best. omsim has the last word. True if kept."""
+    if not omsim_check(lib, row["pid"], row, files, tmp):
+        print(f"omsim rejects {row['rid']} on {row['pid']}: not published", flush=True)
+        return False
     ms = {"polish": POLISH_MS, "solved": SOLVED_MS, "fresh": SOLVED_MS, "unsolved": UNSOLVED_MS}[row["kind"]]
     body = {"rid": row["rid"], "pid": row["pid"], "solution": row["solution"], "ms": ms, "how": f"budget test {row['kind']}"}
     req = urllib.request.Request(url + "/api/results/add", json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -77,7 +80,13 @@ def publish(url, row):
 def publish_all(a):
     rows = [json.loads(line) for line in Path(a.out).read_text().splitlines() if line.strip().endswith("}")]
     rows = [r for r in rows if "solution" in r]
-    print(f"{sum(publish(a.server, r) for r in rows)} of {len(rows)} machines kept")
+    lib, files = setup()[0], puzzle_files()
+    with tempfile.TemporaryDirectory(dir=RUNS) as tmp:
+        print(f"{sum(publish(a.server, r, lib, files, tmp) for r in rows)} of {len(rows)} machines kept")
+
+
+def puzzle_files():
+    return {x["id"]: x["file"] for x in json.loads((REPO / "src" / "leaderboard.json").read_text())}
 
 
 def setup():
@@ -121,6 +130,7 @@ def run(a):
             for r in map(json.loads, (x for x in f.read_text().splitlines() if x.strip().endswith("}"))):
                 if "solution" in r:
                     known[r["pid"]].append(json.dumps(r["solution"]))
+    files = puzzle_files()
     lock, t0, count = threading.Lock(), time.time(), Counter()
 
     def work(job):
@@ -135,7 +145,8 @@ def run(a):
             row = {"pid": pid, "rid": rid, "seed": seed, **(json.loads(r) if r else {})}
         if "solution" in row:
             try:
-                publish(a.server, {"kind": kind, **row})
+                with tempfile.TemporaryDirectory(dir=RUNS) as tmp:
+                    publish(a.server, {"kind": kind, **row}, lib, files, tmp)
             except (OSError, urllib.error.URLError):
                 pass  # no server, or an older one: `publish` catches up later
         with lock:
@@ -157,7 +168,7 @@ def omsim_check(lib, pid, row, files, tmp):
     score = json.loads(lib.evaluate(pid, json.dumps(row["solution"])))["score"]
     puzzle = Path(tmp) / f"{pid[3:]}.puzzle"
     puzzle.write_bytes(base64.b64decode(files[pid[3:]]))
-    sol = Path(tmp) / "x.solution"
+    sol = Path(tmp) / f"{threading.get_ident()}.solution"
     sol.write_bytes(bytes(lib.solution_file(pid, json.dumps(row["solution"]), "x")))
     r = subprocess.run([str(OMSIM), "-p", str(puzzle), "-m", "cycles", "-m", "cost", str(sol)], capture_output=True, text=True, timeout=60)
     got = dict(line.split(": ", 1) for line in r.stdout.splitlines() if ": " in line)

@@ -158,7 +158,7 @@ pub struct Atom { pub id: u32, pub u: i32, pub v: i32, pub el: u8, pub b: u8, pu
 pub struct ArmState { pub u: i32, pub v: i32, pub rot: i32, pub len: i32, pub track_idx: i32, pub grabbing: bool, pub held: [u32; 6] }
 
 /// Reaction counters (for reaction-progress fitness), indexed by GlyphType::idx().
-pub type Events = [u32; 12];
+pub type Events = [u32; crate::chem::N_GLYPHS];
 
 #[derive(Clone, Debug)]
 pub struct State {
@@ -184,7 +184,7 @@ impl State {
             arms: rt.arms.iter().map(|a| ArmState { u: a.u, v: a.v, rot: a.rot, len: a.len, track_idx: a.track_idx, grabbing: false, held: [NO_ATOM; 6] }).collect(),
             out_count: vec![0; rt.outputs.len()],
             area: if area { Some(rt.footprint.iter().copied().collect()) } else { None },
-            ev: if events { Some([0; 12]) } else { None },
+            ev: if events { Some([0; crate::chem::N_GLYPHS]) } else { None },
             producing: vec![],
         };
         st.mount_wheels(rt);
@@ -215,12 +215,13 @@ impl State {
     }
     pub fn alive_atoms(&self) -> impl Iterator<Item = (u32, &Atom)> { self.atoms.iter().enumerate().filter(|(_, a)| a.alive).map(|(i, a)| (i as u32, a)) }
 
-    /// Van Berlo's wheel holds six atoms for good. Only a glyph of duplication can see them, as its source.
+    /// A wheel holds six atoms for good. Only duplication and proliferation can see them, as their source.
     fn mount_wheels(&mut self, rt: &Runtime) {
         for (i, arm) in rt.arms.iter().enumerate() {
-            if arm.kind != ArmType::Wheel { continue; }
+            if !arm.kind.wheel() { continue; }
             self.arms[i].grabbing = true;
-            for (gi, el) in [SALT, WATER, AIR, SALT, FIRE, EARTH].into_iter().enumerate() {
+            let els = if arm.kind == ArmType::Wheel { [SALT, WATER, AIR, SALT, FIRE, EARTH] } else { [TIN, LEAD, GOLD, SILVER, COPPER, IRON] };
+            for (gi, el) in els.into_iter().enumerate() {
                 let (u, v) = Self::grip_pos(arm, &self.arms[i], gi);
                 self.insert_atom(u, v, el, 0, 0);
                 let a = self.at(u, v).unwrap();
@@ -343,7 +344,17 @@ impl State {
                     }
                 }
                 G::Disposal => { if let Some(a) = at(self, 0) { if is_free(self, Some(a)) { self.remove_atom(a); self.evt(G::Disposal); } } }
-                G::Purif | G::Anim | G::Disp | G::Unif => {
+                G::Reject => {
+                    if let Some(a) = at(self, 0) {
+                        let free = !self.grid.contains_key(&hex_key(c[1].0, c[1].1)) && !self.producing.iter().any(|p| p.0 == c[1].0 && p.1 == c[1].1);
+                        if is_metal(el(self, a)) && el(self, a) != LEAD && free {
+                            self.insert_atom(c[1].0, c[1].1, QS, 0, 0);
+                            self.atoms[a as usize].el += 1;
+                            self.evt(G::Reject);
+                        }
+                    }
+                }
+                G::Purif | G::Anim | G::Disp | G::Unif | G::Divide | G::Prolif => {
                     if half != 1 { continue; }
                     let out_free = |s: &State, cc: (i32, i32)| !s.grid.contains_key(&hex_key(cc.0, cc.1)) && !s.producing.iter().any(|p| p.0 == cc.0 && p.1 == cc.1);
                     let mut consume: Option<(Vec<u32>, Vec<((i32, i32), u8)>)> = None;
@@ -353,6 +364,19 @@ impl State {
                             if is_free(self, a) && is_free(self, b) {
                                 let (ea, eb) = (el(self, a.unwrap()), el(self, b.unwrap()));
                                 if ea == eb && is_metal(ea) && ea != GOLD && out_free(self, c[2]) { consume = Some((vec![a.unwrap(), b.unwrap()], vec![(c[2], ea - 1)])); }
+                            }
+                        }
+                        G::Divide => {
+                            let a = at(self, 0);
+                            if is_free(self, a) && is_metal(el(self, a.unwrap())) && el(self, a.unwrap()) != LEAD && out_free(self, c[1]) && out_free(self, c[2]) {
+                                let (x, y) = division_levels((12 - el(self, a.unwrap())) as usize);
+                                consume = Some((vec![a.unwrap()], vec![(c[1], 12 - x as u8), (c[2], 12 - y as u8)]));
+                            }
+                        }
+                        G::Prolif => {
+                            let (m, q) = (self.at(c[0].0, c[0].1), at(self, 1));
+                            if let Some(m) = m {
+                                if is_metal(el(self, m)) && is_free(self, q) && el(self, q.unwrap()) == QS && out_free(self, c[2]) { consume = Some((vec![q.unwrap()], vec![(c[2], el(self, m))])); }
                             }
                         }
                         G::Anim => {
@@ -427,7 +451,7 @@ impl State {
         for i in 0..rt.arms.len() {
             let c = self.inst_for(rt, i, ov);
             let arm = &rt.arms[i];
-            if arm.kind == ArmType::Wheel { continue; }
+            if arm.kind.wheel() { continue; }
             if c == b'f' && !self.arms[i].grabbing {
                 self.arms[i].grabbing = true;
                 for gi in 0..arm.grips.len() {

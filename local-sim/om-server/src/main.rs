@@ -338,7 +338,7 @@ fn verify(args: &[String]) {
                 let Ok(bytes) = std::fs::read(repo.join(dp)) else { skip("solution file missing"); continue };
                 let sf = match om_core::files::parse_solution(&bytes) { Ok(s) => s, Err(e) => { skip(&format!("parse: {e}")); continue } };
                 let Some(p) = by_file.get(&sf.puzzle) else { skip("puzzle not in Sum set"); continue };
-                if !om_core::analyze_cached(p).supported { skip("puzzle not simulated"); continue; }
+                if p.production || p.unsupported_feature.is_some() { skip("puzzle not simulated"); continue; }
                 let (sol, _instr) = match om_core::files::to_solution(p, &sf) { Ok(x) => x, Err(e) => { skip(&format!("convert: {e}")); continue } };
                 if trace {
                     for part in &sf.parts { println!("part {} ({},{}) size {} rot {} instr {:?}", part.name, part.u, part.v, part.size, part.rot, part.instr.iter().map(|(i, c)| format!("{}{}", i, *c as char)).collect::<Vec<_>>()); }

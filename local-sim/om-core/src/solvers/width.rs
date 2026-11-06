@@ -17,14 +17,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BinaryHeap, VecDeque};
 
 type Plan = Vec<(u8, u8)>;
-const REACTIONS: [GlyphType; 8] = [GlyphType::Unbonder, GlyphType::Calc, GlyphType::Dup, GlyphType::Proj, GlyphType::Purif, GlyphType::Anim, GlyphType::Disp, GlyphType::Unif];
+const REACTIONS: [GlyphType; 11] = [GlyphType::Reject, GlyphType::Divide, GlyphType::Prolif, GlyphType::Unbonder, GlyphType::Calc, GlyphType::Dup, GlyphType::Proj, GlyphType::Purif, GlyphType::Anim, GlyphType::Disp, GlyphType::Unif];
 
 #[inline]
 fn mix(a: u64, b: u64) -> u64 { (a.rotate_left(5) ^ b).wrapping_mul(0x517C_C1B7_2722_0A95) }
 
 /// Can `have` still become `want` with the glyphs this recipe uses?
 fn can_become(an: &Analysis, have: u8, want: u8) -> bool {
-    have == want || (is_metal(have) && is_metal(want) && have > want) || (is_cardinal(have) && want == SALT && an.need(GlyphType::Calc)) || (have == SALT && is_cardinal(want) && an.need(GlyphType::Dup))
+    have == want || (is_metal(have) && is_metal(want) && (have > want || an.need(GlyphType::Reject) || an.need(GlyphType::Divide))) || (is_cardinal(have) && want == SALT && an.need(GlyphType::Calc)) || (have == SALT && is_cardinal(want) && an.need(GlyphType::Dup))
 }
 
 // ---------------------------------------------------------------- one layout's planning problem
@@ -36,7 +36,7 @@ struct Ctx<'a> {
     s0set: FxHashSet<u64>,
     preps: Vec<Prep>,
     want: Vec<u32>,
-    caps: [u32; 12],
+    caps: [u32; N_GLYPHS],
     max_spawn: u32,
     reach: FxHashSet<u32>,
     bonders: Vec<(i32, i32)>,
@@ -48,14 +48,14 @@ impl<'a> Ctx<'a> {
         let rt = compile(p, sol, CompileOpts { allow_empty: true, partial: false }).ok()?;
         let s0 = State::new(&rt, false, true);
         let want: Vec<u32> = rt.outputs.iter().map(|o| rec.product_counts.get(o.idx).copied().unwrap_or(1).max(1) as u32).collect();
-        let mut caps = [0u32; 12];
+        let mut caps = [0u32; N_GLYPHS];
         for g in REACTIONS { caps[g.idx()] = rec.count(g) as u32; }
         let bonds: usize = sol.inputs.iter().map(|i| rec.reagents[i.idx].max(0) as usize * p.reagents[i.idx].bonds.len()).sum();
         caps[GlyphType::Unbonder.idx()] = bonds as u32;
         // every reagent used has one copy on the board already, and it spawns again at the end of the loop
         let spawned: i32 = sol.inputs.iter().map(|i| (rec.reagents[i.idx] + 1) * p.reagents[i.idx].atoms.len() as i32).sum();
-        let wheels = sol.arms.iter().filter(|a| a.kind == ArmType::Wheel).count() as i32;
-        let max_spawn = (spawned + 2 * rec.anim + rec.purif + 4 * rec.disp + rec.unif + 6 * wheels) as u32;
+        let wheels = sol.arms.iter().filter(|a| a.kind.wheel()).count() as i32;
+        let max_spawn = (spawned + 2 * rec.anim + rec.purif + 4 * rec.disp + rec.unif + rec.rej + 2 * rec.div + rec.prol + 6 * wheels) as u32;
         let reach = sol.arms.iter().flat_map(reach_list).map(|(u, v)| hex_key(u, v)).collect();
         let bonders = rt.glyphs.iter().filter(|g| matches!(g.kind, GlyphType::Bonder | GlyphType::Multi | GlyphType::Triplex)).map(|g| g.cells[0]).collect();
         let s0set = s0.alive_atoms().map(|(_, a)| atom_hash(a)).collect();
@@ -430,7 +430,7 @@ fn make_arms(an: &Analysis, rng: &mut Rng, (n, tr, len, piston): Shape, mixed: b
 /// Which cells of a glyph must be reachable for it to work with loose atoms.
 fn work_cells(g: GlyphType) -> &'static [usize] {
     use GlyphType::*;
-    match g { Calc | Disposal => &[0], Multi => &[0, 1], Triplex | Purif => &[0, 1, 2], Anim => &[0, 1, 2, 3], Disp | Unif => &[0, 1, 2, 3, 4], _ => &[0, 1] }
+    match g { Calc | Disposal => &[0], Multi => &[0, 1], Triplex | Purif | Divide | Prolif => &[0, 1, 2], Anim => &[0, 1, 2, 3], Disp | Unif => &[0, 1, 2, 3, 4], _ => &[0, 1] }
 }
 /// Place a part with a cell on a reachable hex; `need` cells must be reachable (falls back to any one).
 fn place(rng: &mut Rng, cells: &[(i32, i32)], need: &[usize], anchors: &[(i32, i32)], set: &FxHashSet<u32>, occ: &mut FxHashSet<u32>) -> Option<(i32, i32, i32)> {
@@ -448,17 +448,22 @@ fn place(rng: &mut Rng, cells: &[(i32, i32)], need: &[usize], anchors: &[(i32, i
     }
     None
 }
-/// A wheel behind a duplication glyph, in line with it: one wheel atom on the source cell, the salt cell clear of the ring.
-fn mount_wheel(sol: &mut Solution, occ: &mut FxHashSet<u32>) -> Option<()> {
-    let g = sol.glyphs.iter().find(|g| g.kind == GlyphType::Dup)?;
-    let d = DIRS[mod6(g.rot) as usize];
-    let (u, v) = (g.u - d.0, g.v - d.1);
-    let ring: Vec<(i32, i32)> = DIRS.iter().map(|x| (u + x.0, v + x.1)).filter(|&h| h != (g.u, g.v)).collect();
-    if occ.contains(&hex_key(u, v)) || ring.iter().any(|h| occ.contains(&hex_key(h.0, h.1))) { return None; }
-    occ.insert(hex_key(u, v));
-    for h in ring { occ.insert(hex_key(h.0, h.1)); }
-    sol.arms.push(ArmPart { kind: ArmType::Wheel, u, v, rot: 0, len: 1, start: 0, tape: String::new(), track: None });
-    Some(())
+/// A wheel with one atom on the source cell of `glyph` and the rest of its ring clear of everything placed so far.
+fn mount_wheel(sol: &mut Solution, occ: &mut FxHashSet<u32>, rng: &mut Rng, kind: ArmType, glyph: GlyphType) -> Option<()> {
+    let g = sol.glyphs.iter().find(|g| g.kind == glyph)?;
+    let src = cells_at(glyph.cells(), g.u, g.v, g.rot)[0];
+    let mut dirs = DIRS.to_vec();
+    rng.shuffle(&mut dirs);
+    for d in dirs {
+        let (u, v) = (src.0 - d.0, src.1 - d.1);
+        let ring: Vec<(i32, i32)> = DIRS.iter().map(|x| (u + x.0, v + x.1)).filter(|&h| h != src).collect();
+        if occ.contains(&hex_key(u, v)) || ring.iter().any(|h| occ.contains(&hex_key(h.0, h.1))) { continue; }
+        occ.insert(hex_key(u, v));
+        for h in ring { occ.insert(hex_key(h.0, h.1)); }
+        sol.arms.push(ArmPart { kind, u, v, rot: 0, len: 1, start: 0, tape: String::new(), track: None });
+        return Some(());
+    }
+    None
 }
 /// Stations around the arms: the awkward parts first, so glyphs get both cells on reachable hexes.
 fn spine_layout(p: &Puzzle, an: &Analysis, rng: &mut Rng, arms: Vec<ArmPart>, spare: f64) -> Option<Solution> {
@@ -478,7 +483,8 @@ fn spine_layout(p: &Puzzle, an: &Analysis, rng: &mut Rng, arms: Vec<ArmPart>, sp
         let pos = place(rng, g.cells(), work_cells(g), &anchors, &set, &mut occ)?;
         sol.glyphs.push(GlyphPart { kind: g, u: pos.0, v: pos.1, rot: pos.2 });
     }
-    if an.wheel && an.need(GlyphType::Dup) { mount_wheel(&mut sol, &mut occ)?; }
+    if an.wheel && an.need(GlyphType::Dup) { mount_wheel(&mut sol, &mut occ, rng, ArmType::Wheel, GlyphType::Dup)?; }
+    if an.ravari && an.need(GlyphType::Prolif) { mount_wheel(&mut sol, &mut occ, rng, ArmType::Ravari, GlyphType::Prolif)?; }
     let cells = |m: &Molecule| -> Vec<(i32, i32)> { m.atoms.iter().map(|a| (a.u, a.v)).collect() };
     for i in 0..p.products.len() {
         let (u, v, rot) = place(rng, &cells(&p.products[i]), &[], &anchors, &set, &mut occ)?;
