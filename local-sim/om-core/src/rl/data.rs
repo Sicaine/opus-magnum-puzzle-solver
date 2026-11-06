@@ -101,7 +101,7 @@ fn free_molecule(st: &State, slot: u32) -> Option<(Molecule, (i32, i32))> {
             else if (a.t >> (3 * d)) & 7 != 0 { bonds.push(Bond { i, j, triplex: true, colors: ((a.t >> (3 * d)) & 7) as u8 }); }
         }
     }
-    let mol = Molecule { atoms: atoms.iter().map(|a| MolAtom { el: a.el, u: a.u - u0, v: a.v - v0 }).collect(), bonds };
+    let mol = Molecule { atoms: atoms.iter().map(|a| MolAtom { el: a.el, u: a.u - u0, v: a.v - v0 }).collect(), bonds, open: vec![] };
     Some((mol, (u0, v0)))
 }
 

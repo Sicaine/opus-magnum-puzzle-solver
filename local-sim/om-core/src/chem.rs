@@ -135,7 +135,11 @@ impl<'de> Deserialize<'de> for Bond {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
-pub struct Molecule { pub atoms: Vec<MolAtom>, pub bonds: Vec<Bond> }
+pub struct Molecule {
+    pub atoms: Vec<MolAtom>, pub bonds: Vec<Bond>,
+    /// a polymer's bonds that end on an empty hex, where the next monomer goes: (atom, direction, normal, triplex colours)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub open: Vec<(usize, u8, bool, u8)>,
+}
 
 /// A placed atom of a molecule: position, element, normal bond mask, triplex mask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +155,10 @@ pub fn mol_masks(m: &Molecule) -> (Vec<u8>, Vec<u32>) {
         if b.triplex { tri[b.i] |= (b.colors as u32) << (3 * d); tri[b.j] |= (b.colors as u32) << (3 * e); }
         else { masks[b.i] |= 1 << d; masks[b.j] |= 1 << e; }
     }
+    for &(i, d, normal, colors) in &m.open {
+        if normal { masks[i] |= 1 << d; }
+        tri[i] |= (colors as u32) << (3 * d as u32);
+    }
     (masks, tri)
 }
 pub fn place_molecule(m: &Molecule, u0: i32, v0: i32, rot: i32) -> Vec<Cell> {
@@ -162,7 +170,7 @@ pub fn place_molecule(m: &Molecule, u0: i32, v0: i32, rot: i32) -> Vec<Cell> {
 }
 pub fn normalize_mol(m: &Molecule) -> Molecule {
     let (ou, ov) = (m.atoms[0].u, m.atoms[0].v);
-    Molecule { atoms: m.atoms.iter().map(|a| MolAtom { el: a.el, u: a.u - ou, v: a.v - ov }).collect(), bonds: m.bonds.clone() }
+    Molecule { atoms: m.atoms.iter().map(|a| MolAtom { el: a.el, u: a.u - ou, v: a.v - ov }).collect(), bonds: m.bonds.clone(), open: m.open.clone() }
 }
 fn mol_signature(cells: &[Cell]) -> Vec<(i32, i32, u8, u8, u32)> {
     let (mut mu, mut mv) = (i32::MAX, i32::MAX);

@@ -349,7 +349,7 @@ fn verify(args: &[String]) {
                     for a in &rt.arms { println!("arm {:?} at ({},{}) rot {} len {} start {} tape {}", a.kind, a.u, a.v, a.rot, a.len, a.start, String::from_utf8_lossy(&a.tape)); }
                     let mut st = om_core::sim::State::new(&rt, true, false);
                     while st.err.is_none() && !st.done && st.cycle < cycles as u32 + 5 {
-                        let atoms: Vec<String> = st.alive_atoms().map(|(_, a)| format!("{}:({},{})", a.el, a.u, a.v)).collect();
+                        let atoms: Vec<String> = st.alive_atoms().map(|(_, a)| format!("{}:({},{}):{}", a.el, a.u, a.v, a.b)).collect();
                         let arms: Vec<String> = st.arms.iter().map(|a| format!("({},{})r{}l{}{}{:?}", a.u, a.v, a.rot, a.len, if a.grabbing { "G" } else { "" }, a.held.iter().filter(|&&h| h != u32::MAX).collect::<Vec<_>>())).collect();
                         println!("c{} arms {} atoms {}", st.cycle, arms.join(" "), atoms.join(" "));
                         st.step(&rt, None);

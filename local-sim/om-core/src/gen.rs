@@ -25,9 +25,9 @@ fn random_shape(rng: &mut Rng, n: usize, extra_p: f64) -> Shape {
     Shape { cells, bonds }
 }
 fn make_mol(cells: &[(i32, i32)], els: &[u8], bonds: &[(usize, usize)]) -> Molecule {
-    normalize_mol(&Molecule { atoms: cells.iter().zip(els).map(|(&(u, v), &el)| MolAtom { el, u, v }).collect(), bonds: bonds.iter().map(|&(i, j)| Bond { i, j, triplex: false, colors: 0 }).collect() })
+    normalize_mol(&Molecule { atoms: cells.iter().zip(els).map(|(&(u, v), &el)| MolAtom { el, u, v }).collect(), bonds: bonds.iter().map(|&(i, j)| Bond { i, j, triplex: false, colors: 0 }).collect(), open: vec![] })
 }
-fn single(el: u8) -> Molecule { Molecule { atoms: vec![MolAtom { el, u: 0, v: 0 }], bonds: vec![] } }
+fn single(el: u8) -> Molecule { Molecule { atoms: vec![MolAtom { el, u: 0, v: 0 }], bonds: vec![], open: vec![] } }
 fn line_shape(n: usize, bent: bool) -> Shape {
     if n == 2 { return Shape { cells: vec![(0, 0), (1, 0)], bonds: vec![(0, 1)] }; }
     if bent { Shape { cells: vec![(0, 0), (1, 0), (1, 1)], bonds: vec![(0, 1), (1, 2)] } } else { Shape { cells: vec![(0, 0), (1, 0), (2, 0)], bonds: vec![(0, 1), (1, 2)] } }

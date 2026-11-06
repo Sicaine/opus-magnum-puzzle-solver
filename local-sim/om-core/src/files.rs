@@ -39,12 +39,16 @@ pub fn parse_puzzle(bytes: &[u8], file_id: &str) -> Result<Puzzle, String> {
             let t = r.u8()?; let (fu, fv, tu, tv) = (r.i8()?, r.i8()?, r.i8()?, r.i8()?);
             let a = m.atoms.iter().position(|x| x.u == fu && x.v == fv);
             let b = m.atoms.iter().position(|x| x.u == tu && x.v == tv);
-            match (a, b) {
-                (Some(a), Some(b)) if crate::geom::hex_dist(tu - fu, tv - fv) == 1 => {
+            // the file orders the colours red, black, yellow; the simulator red, yellow, black
+            let colors = (t >> 1 & 1) | (t >> 3 & 1) << 1 | (t >> 2 & 1) << 2;
+            let dir = crate::geom::dir_of(tu - fu, tv - fv);
+            match (a, b, dir) {
+                (Some(a), Some(b), Some(_)) => {
                     if t & 1 != 0 { m.bonds.push(Bond { i: a, j: b, triplex: false, colors: 0 }); }
-                    // the file orders the colours red, black, yellow; the simulator red, yellow, black
-                    if t & 14 != 0 { m.bonds.push(Bond { i: a, j: b, triplex: true, colors: (t >> 1 & 1) | (t >> 3 & 1) << 1 | (t >> 2 & 1) << 2 }); }
+                    if t & 14 != 0 { m.bonds.push(Bond { i: a, j: b, triplex: true, colors }); }
                 }
+                (Some(a), None, Some(d)) => m.open.push((a, d as u8, t & 1 != 0, colors)),
+                (None, Some(b), Some(d)) => m.open.push((b, ((d + 3) % 6) as u8, t & 1 != 0, colors)),
                 _ => { unsupported.get_or_insert("unusual bonds".into()); }
             }
         }
