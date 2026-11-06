@@ -70,7 +70,8 @@ Origin: **E** expert guides and records, **R** the strategy report, **O** our ow
 |---:|---|---|---|---|
 | 29 | **`planner@4`: staged search.** Plan landmark by landmark, so programs can exceed 64 instructions | R, O | Built. Solves 12 of 12 easy generated puzzles, 0 of 79 at 60 s. Gets stuck on all 24 tested at 30 s, often far from the goal, at up to 259 k states per stage | Failed so far |
 | 30 | **`nrpa@2`.** Longer playouts on landmark progress, with tracks | R, O | Built. 0 of 79 at 60 s; it depends on the 29 warm start | Failed so far |
-| 31 | **Constructive seeds (OpusSolver)** | R | Trial next; check the licence first | Open |
+| 31 | **OpusSolver as a program** | R | Rejected after reading it: its machines are built for coverage, wheel recipes cannot run in our simulator, and it adds .NET, C# and `lp_solve`. MIT, kept in `data/opussolver` as reference | Dropped |
+| 37 | **`pipeline@1`: build by construction.** Our own solver from OpusSolver's idea: take reagents apart, convert, then add product atoms one at a time, with a short arm search between fixed stations | E, O | Best remaining route to the hard puzzles: chemistry needs no search | Next |
 | 32 | **Van Berlo's wheel in the simulator** | R | Only if 18 wheel records block us | Later |
 
 ## The network
