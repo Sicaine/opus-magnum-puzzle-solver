@@ -38,7 +38,7 @@ pub struct Score { pub cost: u32, pub cycles: u32, pub area: u32, pub instr: u32
 #[derive(Clone, Debug)]
 pub struct RtTrack { pub hexes: Vec<(i32, i32)>, pub looped: bool }
 #[derive(Clone, Debug)]
-pub struct RtArm { pub kind: ArmType, pub grips: &'static [i32], pub piston: bool, pub u: i32, pub v: i32, pub rot: i32, pub len: i32, pub start: i32, pub tape: Vec<u8>, pub track: Option<RtTrack>, pub track_idx: i32 }
+pub struct RtArm { pub kind: ArmType, pub grips: &'static [i32], pub piston: bool, pub u: i32, pub v: i32, pub rot: i32, pub len: i32, pub start: i32, pub tape: Vec<u8>, pub halts: bool, pub track: Option<RtTrack>, pub track_idx: i32 }
 #[derive(Clone, Debug)]
 pub struct RtGlyph { pub kind: GlyphType, pub cells: Vec<(i32, i32)>, pub d: usize }
 #[derive(Clone, Debug)]
@@ -139,11 +139,13 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
             None => { occ.insert(k, -2); rt.footprint.push(k); }
             #[allow(unreachable_patterns)] _ => {}
         }
-        let (tape, lead) = expand_tape(a);
-        rt.arms.push(RtArm { kind: a.kind, grips: a.kind.grips(), piston: a.kind.piston(), u: a.u, v: a.v, rot: mod6(a.rot), len: a.len.clamp(1, 3), start: a.start + lead, tape, track, track_idx });
+        let (mut tape, lead) = expand_tape(a);
+        let halt = tape.iter().position(|&c| c == b'B');
+        if let Some(h) = halt { tape.truncate(h); }
+        rt.arms.push(RtArm { halts: halt.is_some(), kind: a.kind, grips: a.kind.grips(), piston: a.kind.piston(), u: a.u, v: a.v, rot: mod6(a.rot), len: a.len.clamp(1, 3), start: a.start + lead, tape, track, track_idx });
     }
-    rt.period = rt.arms.iter().map(|a| a.tape.len() as i32).max().unwrap_or(0);
-    if rt.period == 0 && !opts.allow_empty { return Err("no instructions".into()); }
+    rt.period = rt.arms.iter().filter(|a| !a.halts).map(|a| a.tape.len() as i32).max().unwrap_or(0);
+    if rt.arms.iter().all(|a| a.tape.is_empty()) && !opts.allow_empty { return Err("no instructions".into()); }
     if let Some(m) = rt.arms.iter().filter(|a| !a.tape.is_empty()).map(|a| a.start).min() {
         for a in &mut rt.arms { a.start = (a.start - m).max(0); }
     }
@@ -440,7 +442,8 @@ impl State {
         if a.tape.is_empty() { return b'O'; }
         let idx = self.cycle as i64 - a.start as i64;
         if idx < 0 { return b'O'; }
-        let idx = (idx % rt.period as i64) as usize;
+        // a halted arm plays its tape once; the rest loop
+        let idx = if a.halts { idx as usize } else { (idx % rt.period as i64) as usize };
         if idx < a.tape.len() { a.tape[idx] } else { b'O' }
     }
     pub fn grip_pos(arm: &RtArm, s: &ArmState, gi: usize) -> (i32, i32) {

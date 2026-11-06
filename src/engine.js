@@ -461,12 +461,13 @@ function compileSolution(puzzle, sol, opts) {
     if (occ.has(k) && !(occ.get(k) === 'track' && trackIdx >= 0)) { rt.err = `arm base on another part at (${a.u},${a.v})`; return; }
     if (!occ.has(k)) { occ.set(k, 'arm'); rt.footprint.push(k); }
     const ex = expandTape(a, def);
+    const halt = ex.tape.indexOf('B');
     const len = def.piston ? Math.max(1, Math.min(3, a.len | 0)) : Math.max(1, Math.min(3, a.len | 0));
-    rt.arms.push({ type: a.type, def, grips: def.grips, piston: !!def.piston, u: a.u, v: a.v, rot: mod6(a.rot), len, start: (a.start | 0) + ex.lead, tape: ex.tape, track, trackIdx });
+    rt.arms.push({ type: a.type, def, grips: def.grips, piston: !!def.piston, u: a.u, v: a.v, rot: mod6(a.rot), len, start: (a.start | 0) + ex.lead, tape: halt < 0 ? ex.tape : ex.tape.slice(0, halt), halts: halt >= 0, track, trackIdx });
   });
   if (rt.err) return rt;
-  for (const a of rt.arms) if (a.tape.length > rt.period) rt.period = a.tape.length;
-  if (rt.period === 0 && !opts.allowEmpty) rt.err = 'no instructions';
+  for (const a of rt.arms) if (!a.halts && a.tape.length > rt.period) rt.period = a.tape.length;
+  if (rt.arms.every((a) => !a.tape.length) && !opts.allowEmpty) rt.err = 'no instructions';
   // normalize so the earliest arm starts at cycle 0 (as the game does)
   if (rt.arms.length) {
     let m = Infinity; for (const a of rt.arms) if (a.tape.length && a.start < m) m = a.start;
@@ -674,7 +675,8 @@ function instFor(rt, st, i, override) {
   if (!a.tape.length) return 'O';
   let idx = st.cycle - a.start;
   if (idx < 0) return 'O';
-  idx %= rt.period;
+  // a halted arm plays its tape once; the rest loop
+  if (!a.halts) idx %= rt.period;
   return idx < a.tape.length ? a.tape[idx] : 'O';
 }
 

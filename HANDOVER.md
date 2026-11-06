@@ -11,7 +11,7 @@ running locally on the GPU machine.
 | Width solver (`width@1`): best-first width search, Rust only | `local-sim/om-core/src/solvers/width.rs` | done, in the race; 18 of the first 40 leaderboard puzzles at 5 s (A\*: 8), see RESEARCH.md |
 | Evolution v3 (`evolution@3`): MAP-Elites over working machines with arm-splitting, Rust only | `local-sim/om-core/src/solvers/evo3.rs` | done, in the race; lowest shared median Sum at 5 s (113 generated, 166 leaderboard); 17 of 17 solutions match omsim, see RESEARCH.md |
 | Rust port: simulator, solvers, server with Race and Training tabs | `local-sim/om-core`, `local-sim/om-server`, `local-sim/web` | done |
-| Simulator fidelity vs omsim | `opus-lab verify --repo <om-leaderboard>` | 99.0 % of 9 020 simulable leaderboard records exact |
+| Simulator fidelity vs omsim | `opus-lab verify --repo <om-leaderboard>` | 98.1 % of 17 275 simulable leaderboard records exact, 152 fail |
 | RL: environment, Gumbel AlphaZero search, replay, hindsight data | `local-sim/om-core/src/rl` | done, tested |
 | Python bindings | `local-sim/om-py` (PyO3, abi3, module `om`) | done |
 | Trainer: imitation → self-play, Training-tab protocol, tests, ONNX export | `local-sim/trainer/oml` | runs; first GPU run under way on the user's box |
@@ -156,10 +156,8 @@ leaderboard puzzles from 31 to 57 of 136 at 300 s. `evolution@4` (multi-gripper 
 4. **Neural runner in the Race tab.** Load the ONNX export in `om-server` (`ort` crate), add `neural@1`
    to the runner list, and use it in Compare.
 5. **Simulator gaps.** Not simulated:
-   - polymers, production puzzles;
-   - the equilibrium glyph;
-   - Van Berlo and other baron parts;
-   - halt instructions;
+   - polymers, production puzzles (41 leaderboard puzzles have polymers);
+   - partial or mixed triplex bonds (2 puzzles);
    - the PASS_THROUGH_ALLOY tournament puzzle, whose rules we don't reproduce.
 
    Any candidate record must be confirmed with omsim (`local-sim/data/omsim`) before it counts.
