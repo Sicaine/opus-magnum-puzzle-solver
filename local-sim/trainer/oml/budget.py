@@ -98,9 +98,10 @@ def run(a):
                 done.add(json.loads(line)["job"])
             except ValueError:
                 pass  # a line cut short by a stop
-    if out.exists():
-        rows = map(json.loads, (x for x in out.read_text().splitlines() if x.strip().endswith("}")))
-        unsolved = sorted(set(unsolved) - {r["pid"] for r in rows if "solution" in r})
+    for f in {out, RUNS / "budget-test.jsonl"}:
+        if f.exists():
+            rows = map(json.loads, (x for x in f.read_text().splitlines() if x.strip().endswith("}")))
+            unsolved = sorted(set(unsolved) - {r["pid"] for r in rows if "solution" in r})
     parts = a.parts.split(",")
     runners = a.runners.split(",")
     jobs = [("polish", i) for i in range(len(machines))] if "polish" in parts else []
@@ -118,7 +119,7 @@ def run(a):
             row = {"pid": pid, "rid": rid, "before": before, **(json.loads(r) if r else {})}
         else:
             pid, rid, seed = job[1:]
-            r = lib.solve(pid, rid, SOLVED_MS if kind == "solved" else UNSOLVED_MS, seed)
+            r = lib.solve(pid, rid, SOLVED_MS if kind == "solved" else a.unsolved_s * 1000, seed)
             row = {"pid": pid, "rid": rid, "seed": seed, **(json.loads(r) if r else {})}
         if "solution" in row:
             try:
@@ -214,6 +215,7 @@ def main(argv=None):
     p.add_argument("--server", default="http://127.0.0.1:8765")
     p.add_argument("--runners", default=",".join(RUNNERS))
     p.add_argument("--parts", default="polish,solved,unsolved")
+    p.add_argument("--unsolved-s", type=float, default=UNSOLVED_MS / 1000)
     a = p.parse_args(argv)
     {"run": run, "report": report, "publish": publish_all}[a.command](a)
 

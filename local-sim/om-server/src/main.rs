@@ -272,7 +272,7 @@ fn bench(args: &[String]) {
     let threads: usize = arg(args, "--threads").and_then(|s| s.parse().ok()).unwrap_or_else(detected_cores);
     let stats = args.iter().any(|a| a == "--stats");
     let export = arg(args, "--export");
-    let puzzles: Vec<Puzzle> = if set == "lb" { leaderboard().0.into_iter().filter(|p| om_core::analyze_cached(p).supported).take(limit).collect() } else { om_core::gen::generate_puzzles(seed, 24).into_iter().take(limit).collect() };
+    let puzzles: Vec<Puzzle> = if set == "lb" { let ids = arg(args, "--ids"); leaderboard().0.into_iter().filter(|p| om_core::analyze_cached(p).supported && ids.as_ref().map_or(true, |x| x.split(',').any(|i| i == p.id))).take(limit).collect() } else { om_core::gen::generate_puzzles(seed, 24).into_iter().take(limit).collect() };
     if make_solver(&solver, &puzzles[0], 1).is_none() { eprintln!("unknown solver {solver}"); std::process::exit(2); }
     println!("bench: {solver}, {} puzzles, {ms} ms each, {threads} threads ({} cores detected)", puzzles.len(), detected_cores());
     let t0 = Instant::now();
