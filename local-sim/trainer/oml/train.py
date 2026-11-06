@@ -61,6 +61,7 @@ LOOKAHEAD_WINDOW = 2000  # recent attempts on generated puzzles that an auto loo
 LOOKAHEAD_STEPS = 4000  # training steps between decisions: the network must have learned from the last change
 LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
 FRESH_LAYOUT_STEPS = 2000  # training steps between new sampled layouts for self-play
+WIDE_LAYOUTS = 0.25  # share of training layouts with 3+ arms; the fixed evaluation layouts stay as they are
 SCORER_KEEP = 60_000  # finished attempts the layout scorer learns from
 SCORER_BATCH = 128
 SCORER_EVERY = 4  # training steps per scorer step
@@ -269,8 +270,8 @@ class Trainer:
         names = [n for n in lib.task_names("lbdemo:") if n.split(":", 1)[1].rsplit(":", 1)[0] not in self.holdout_lb]
         names += lib.task_names("solver:") + lib.task_names("result:")
         per = a.layouts_per_puzzle
-        names += lib.make_layouts_many(self.train_gen, per, 1, self.threads)
-        names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads)
+        names += lib.make_layouts_many(self.train_gen, per, 1, self.threads, WIDE_LAYOUTS)
+        names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads, WIDE_LAYOUTS)
         self.sp_tasks = sorted(set(names))
         self.task_pid = {n: json.loads(lib.task_json(n))["puzzle"] for n in self.sp_tasks}
         without = sorted(set(self.train_gen) - {self.task_pid[n] for n in self.sp_tasks})
@@ -629,7 +630,7 @@ class Trainer:
         self.layout_round += 1
         scored = self.scorer_ready(self.infer_model)
         new = collections.defaultdict(list)
-        for n in self.lib.make_layouts_many(list(spots), SCORER_POOL if scored else self.a.layouts_per_puzzle, 2_000_000 + 10_000 * self.layout_round, self.threads):
+        for n in self.lib.make_layouts_many(list(spots), SCORER_POOL if scored else self.a.layouts_per_puzzle, 2_000_000 + 10_000 * self.layout_round, self.threads, WIDE_LAYOUTS):
             new[n[len("layout:"):].rsplit(":", 1)[0]].append(n)
         all_new = [n for v in new.values() for n in v]
         if scored:  # half stay random: the network must not forget other layouts, and the scorer needs them too

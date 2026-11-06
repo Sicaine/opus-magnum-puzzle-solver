@@ -195,7 +195,7 @@ impl Planner {
     fn work_staged(&mut self) {
         self.layouts += 1;
         let (p, an) = (self.base.p.clone(), self.base.an.clone());
-        let sol = if self.base.rng.chance(0.5) { random_spine(&p, &an, &mut self.base.rng, self.stations) } else { hub_layout(&p, &an, &mut self.base.rng, None, 0, 0) };
+        let sol = if self.base.rng.chance(0.5) { random_spine(&p, &an, &mut self.base.rng, self.stations, false) } else { hub_layout(&p, &an, &mut self.base.rng, None, 0, 0) };
         let Some(sol) = sol else { return };
         let (found, gen, top, why) = staged_machine(&p, &an, &sol, self.stage_budget, 600);
         self.top = self.top.max(top);

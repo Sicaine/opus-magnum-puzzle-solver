@@ -242,12 +242,22 @@ pub fn staged_machine(p: &Puzzle, an: &Analysis, sol: &Solution, stage_budget: u
     (sc.map(|c| (s, c)), gen, top, "ok")
 }
 /// A random spine layout for this puzzle.
-pub fn random_spine(p: &Puzzle, an: &Analysis, rng: &mut Rng, stations: usize) -> Option<Solution> {
-    let cands = shapes(an, stations);
+pub fn random_spine(p: &Puzzle, an: &Analysis, rng: &mut Rng, stations: usize, wide: bool) -> Option<Solution> {
+    let cands = shapes(an, stations, wide);
     if cands.is_empty() { return None; }
     let (_, sh) = choose(&cands, None, rng, None, None);
-    let arms = make_arms(an, rng, sh);
-    spine_layout(p, an, rng, arms)
+    let arms = make_arms(an, rng, sh, wide);
+    spine_layout(p, an, rng, arms, if wide { 0.15 } else { 0.0 })
+}
+/// Layouts with three or more arms of mixed kinds, for puzzles' self-play tasks.
+pub fn wide_spine(p: &Puzzle, an: &Analysis, rng: &mut Rng) -> Option<Solution> {
+    let mut n = an.reagents_used.len() + p.products.len();
+    for g in ALL_GLYPHS { if an.need(g) { n += g.cells().len().min(2); } }
+    let cands: Vec<_> = shapes(an, n, true).into_iter().filter(|c| c.1.0 >= 3).collect();
+    if cands.is_empty() { return None; }
+    let (_, sh) = choose(&cands, None, rng, None, None);
+    let arms = make_arms(an, rng, sh, true);
+    spine_layout(p, an, rng, arms, 0.15)
 }
 
 /// Plan neighbourhood graph search (Nakhost & Müller 2010): expand breadth-first around every state of the
@@ -374,28 +384,34 @@ fn trim(sol: &mut Solution) {
 /// (arms, track hexes, arm length, piston?)
 type Shape = (usize, usize, i32, bool);
 fn shape_code(s: &Shape) -> String { format!("{}:{}:{}:{}", s.0, s.1, s.2, s.3) }
-fn shapes(an: &Analysis, stations: usize) -> Vec<(String, Shape)> {
+fn shapes(an: &Analysis, stations: usize, wide: bool) -> Vec<(String, Shape)> {
     let piston = an.arm_types.contains(&ArmType::Piston);
     let simple = an.arm_types.iter().any(|a| !a.piston());
     let mut v: Vec<Shape> = vec![];
     if simple { for len in [1, 2] { v.push((1, 0, len, false)); v.push((2, 0, len, false)); v.push((3, 0, len, false)); } }
+    if simple && wide { v.push((4, 0, 1, false)); v.push((5, 0, 1, false)); v.push((4, 0, 2, false)); }
     if piston { v.push((1, 0, 1, true)); v.push((2, 0, 1, true)); }
     if an.allowed_track && simple {
         for n in [2, 3, 4, 5, 6, 8] { v.push((1, n, 1, false)); }
         for n in [2, 3, 4, 6] { v.push((2, n, 1, false)); }
         v.push((1, 4, 2, false));
+        if wide { for n in [2, 3] { v.push((3, n, 1, false)); v.push((4, n, 1, false)); } }
     }
     if an.allowed_track && piston { for n in [2, 4] { v.push((1, n, 1, true)); } }
     if stations > 6 && v.len() > 1 { v.retain(|s| s.0 > 1 || s.1 > 0 || s.3); }
     v.into_iter().map(|s| (shape_code(&s), s)).collect()
 }
-fn make_arms(an: &Analysis, rng: &mut Rng, (n, tr, len, piston): Shape) -> Vec<ArmPart> {
+fn make_arms(an: &Analysis, rng: &mut Rng, (n, tr, len, piston): Shape, mixed: bool) -> Vec<ArmPart> {
+    // records mix arm kinds: hex arms as hubs, single grippers for the rest, pistons rarely
+    let weighted: Vec<(ArmType, f64)> = [(ArmType::Arm1, 5.0), (ArmType::Arm6, 3.0), (ArmType::Arm3, 1.5), (ArmType::Arm2, 1.5)].into_iter().filter(|x| an.arm_types.contains(&x.0)).collect();
+    let mixed = mixed && !piston && !weighted.is_empty();
+    let kinds: Vec<ArmType> = (0..n).map(|_| if mixed { rng.weighted(&weighted) } else { ArmType::Arm1 }).collect();
     let kind = if piston { ArmType::Piston } else { an.arm_types.iter().copied().find(|a| *a == ArmType::Arm1).or(an.arm_types.iter().copied().find(|a| !a.piston())).unwrap_or(ArmType::Arm1) };
-    let arm = |u: i32, v: i32, d: (i32, i32)| ArmPart { kind, u, v, rot: 0, len, start: 0, tape: String::new(), track: if tr > 0 { Some(Track { hexes: (0..tr as i32).map(|i| (u + d.0 * i, v + d.1 * i)).collect() }) } else { None } };
+    let arm = |i: i32, u: i32, v: i32, d: (i32, i32)| ArmPart { kind: if mixed { kinds[i as usize] } else { kind }, u, v, rot: 0, len, start: 0, tape: String::new(), track: if tr > 0 { Some(Track { hexes: (0..tr as i32).map(|i| (u + d.0 * i, v + d.1 * i)).collect() }) } else { None } };
     let d = if tr > 0 { DIRS[0] } else { (0, 0) };
     // arms in a row whose reach shares hexes: parallel tracks two rows apart, or hubs two arm lengths apart
     let step = if tr > 0 { DIRS[1] } else { *rng.pick(&DIRS) };
-    (0..n as i32).map(|i| arm(step.0 * i * 2 * len, step.1 * i * 2 * len, d)).collect()
+    (0..n as i32).map(|i| arm(i, step.0 * i * 2 * len, step.1 * i * 2 * len, d)).collect()
 }
 /// Which cells of a glyph must be reachable for it to work with loose atoms.
 fn work_cells(g: GlyphType) -> &'static [usize] {
@@ -419,7 +435,7 @@ fn place(rng: &mut Rng, cells: &[(i32, i32)], need: &[usize], anchors: &[(i32, i
     None
 }
 /// Stations around the arms: the awkward parts first, so glyphs get both cells on reachable hexes.
-fn spine_layout(p: &Puzzle, an: &Analysis, rng: &mut Rng, arms: Vec<ArmPart>) -> Option<Solution> {
+fn spine_layout(p: &Puzzle, an: &Analysis, rng: &mut Rng, arms: Vec<ArmPart>, spare: f64) -> Option<Solution> {
     let mut sol = Solution { arms, ..Default::default() };
     let mut anchors = vec![]; let mut set: FxHashSet<u32> = FxHashSet::default();
     for a in &sol.arms { for h in reach_list(a) { if set.insert(hex_key(h.0, h.1)) { anchors.push(h); } } }
@@ -429,6 +445,8 @@ fn spine_layout(p: &Puzzle, an: &Analysis, rng: &mut Rng, arms: Vec<ArmPart>) ->
     anchors.retain(|h| set.contains(&hex_key(h.0, h.1)));
     if anchors.is_empty() { return None; }
     let mut gl = glyph_list(rng, an, 0.25);
+    // a second copy of a station lets arms take turns on the slowest step
+    for g in gl.clone() { if rng.chance(spare) { gl.push(g); } }
     gl.sort_by_key(|g| std::cmp::Reverse(g.cells().len()));
     for g in gl {
         let pos = place(rng, g.cells(), work_cells(g), &anchors, &set, &mut occ)?;
@@ -465,6 +483,8 @@ fn repair(p: &Puzzle, rng: &mut Rng, src: &Solution) -> Option<Solution> {
 pub struct Width {
     pub base: Base,
     pub pool: Vec<(Solution, Score)>,
+    /// v2: mixed arm kinds, up to 5 arms, spare stations
+    wide: bool,
     pol: Policy,
     budget: u64,
     fails: u32,
@@ -473,8 +493,8 @@ pub struct Width {
     layouts: u64, plans: u64, generated: u64, top: i32,
 }
 impl Width {
-    pub fn new(p: &Puzzle, seed: u32) -> Width {
-        Width { base: Base::new(p, seed), pool: vec![], pol: Policy::default(), budget: 3000 + 1000 * p.products.iter().map(|m| m.atoms.len() as u64).sum::<u64>(), fails: 0, polisher: Polisher::new(), polished: Default::default(), layouts: 0, plans: 0, generated: 0, top: 0 }
+    pub fn new(p: &Puzzle, seed: u32, wide: bool) -> Width {
+        Width { base: Base::new(p, seed), pool: vec![], wide, pol: Policy::default(), budget: 3000 + 1000 * p.products.iter().map(|m| m.atoms.len() as u64).sum::<u64>(), fails: 0, polisher: Polisher::new(), polished: Default::default(), layouts: 0, plans: 0, generated: 0, top: 0 }
     }
     fn stations(&self) -> usize {
         let an = &self.base.an;
@@ -495,11 +515,11 @@ impl Width {
             let src = self.pool[k].0.clone();
             (repair(&self.base.p, &mut self.base.rng, &src), false)
         } else {
-            let cands = shapes(&self.base.an, self.stations());
+            let cands = shapes(&self.base.an, self.stations(), self.wide);
             if cands.is_empty() { return; }
             let (_, sh) = choose(&cands, Some(&self.pol), &mut self.base.rng, Some(&mut seq), None);
-            let arms = make_arms(&self.base.an, &mut self.base.rng, sh);
-            (spine_layout(&self.base.p, &self.base.an, &mut self.base.rng, arms), true)
+            let arms = make_arms(&self.base.an, &mut self.base.rng, sh, self.wide);
+            (spine_layout(&self.base.p, &self.base.an, &mut self.base.rng, arms, if self.wide { 0.15 } else { 0.0 }), true)
         };
         self.layouts += 1;
         let Some(sol) = lay else { return };
@@ -571,7 +591,7 @@ mod tests {
     fn solves_a_reshape_and_the_simulator_agrees() {
         let list = crate::gen::generate_puzzles(7, 24);
         let p = list.iter().find(|p| p.title.as_deref() == Some("Reshape")).unwrap();
-        let mut w = Width::new(p, 12345);
+        let mut w = Width::new(p, 12345, false);
         for _ in 0..200 { w.iterate(50.0); if w.base.best.is_some() { break; } }
         let b = w.base.best.as_ref().expect("no solution in 10 s");
         assert_eq!(evaluate(p, &b.sol, EvalOpts::default()).score.map(|s| s.sum), Some(b.score.sum));

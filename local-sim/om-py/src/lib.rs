@@ -23,15 +23,17 @@ fn err<E: std::fmt::Display>(e: E) -> PyErr { PyValueError::new_err(e.to_string(
 fn f32s(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) } }
 
-/// Up to `n` reachable layouts of a puzzle (see `make_layouts`).
-fn sample_layouts(p: &Puzzle, n: usize, seed: u32) -> Vec<Arc<Task>> {
+/// Up to `n` reachable layouts of a puzzle (see `make_layouts`); a share `wide` have three or more arms.
+fn sample_layouts(p: &Puzzle, n: usize, seed: u32, wide: f64) -> Vec<Arc<Task>> {
     let an = om_core::analyze_cached(p);
     let mut rng = om_core::geom::Rng::new(seed.max(1));
     let mut out = vec![];
     let mut tries = 0;
     while out.len() < n && tries < n * 60 {
         tries += 1;
-        let sol = if rng.chance(0.6) {
+        let sol = if wide > 0.0 && rng.chance(wide) {
+            om_core::solvers::width::wide_spine(p, &an, &mut rng)
+        } else if rng.chance(0.6) {
             om_core::solvers::layout::sample_hub_layout(p, &an, &mut rng, None, None, None, true)
         } else {
             let mut evo = om_core::solvers::evo::Evo::new(p, rng.int(1 << 30) as u32 + 1, om_core::solvers::evo::EvoOpts::v2());
@@ -121,7 +123,7 @@ impl Library {
     /// solved 0 of 2 256 such attempts on puzzles where it solves 8-79 % of the reachable ones.
     fn make_layouts(&self, py: Python<'_>, puzzle_id: &str, n: usize, seed: u32) -> PyResult<Vec<String>> {
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
-        let made = py.allow_threads(|| sample_layouts(&p, n, seed));
+        let made = py.allow_threads(|| sample_layouts(&p, n, seed, 0.0));
         let mut g = self.inner.write().unwrap();
         Ok(add_layouts(&mut g, puzzle_id, made))
     }
@@ -131,7 +133,8 @@ impl Library {
         for n in names { g.tasks.remove(&n); }
     }
     /// `make_layouts` for many puzzles on `threads` threads, the k-th with seed `seed + k`.
-    fn make_layouts_many(&self, py: Python<'_>, puzzle_ids: Vec<String>, n: usize, seed: u32, threads: usize) -> PyResult<Vec<String>> {
+    #[pyo3(signature = (puzzle_ids, n, seed, threads, wide=0.0))]
+    fn make_layouts_many(&self, py: Python<'_>, puzzle_ids: Vec<String>, n: usize, seed: u32, threads: usize, wide: f64) -> PyResult<Vec<String>> {
         let ps: Vec<Puzzle> = {
             let g = self.inner.read().unwrap();
             puzzle_ids.iter().map(|id| g.puzzles.get(id).cloned().ok_or_else(|| PyKeyError::new_err(id.clone()))).collect::<PyResult<_>>()?
@@ -143,7 +146,7 @@ impl Library {
                 sc.spawn(|| loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if k >= ps.len() { break; }
-                    *made[k].lock().unwrap() = sample_layouts(&ps[k], n, seed + k as u32);
+                    *made[k].lock().unwrap() = sample_layouts(&ps[k], n, seed + k as u32, wide);
                 });
             }
         }));

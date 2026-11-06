@@ -503,7 +503,7 @@ pub struct Evo3 {
 
 impl Evo3 {
     pub fn new(p: &Puzzle, seed: u32, version: u8) -> Evo3 {
-        Evo3 { base: Base::new(p, seed), ops: version as usize + 1, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
+        Evo3 { base: Base::new(p, seed), ops: version as usize + 1, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
                plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0, copies_tried: 0, copies_valid: 0 }
     }
     /// Simulate for at most `limit` cycles.

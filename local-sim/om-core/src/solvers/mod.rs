@@ -104,6 +104,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("nrpa@1", "Monte Carlo: nested rollout policy adaptation, planner warm start"),
     ("nrpa@2", "Monte Carlo v2: policy keyed on distance to the goal, 160 steps, tracks, Planner v4 warm start"),
     ("width@1", "Width: best-first width search over recipe landmarks, spine layouts, multi-arm pipelining"),
+    ("width@2", "Width v2: v1 + mixed arm kinds with hex hubs, up to 5 arms, spare stations"),
 ];
 pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> {
     Some(match key {
@@ -119,7 +120,8 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "hybrid@1" | "hybrid" => Box::new(hybrid::Hybrid::new(p, seed)),
         "nrpa@1" | "nrpa" => Box::new(nrpa::Nrpa::new(p, seed, false)),
         "nrpa@2" => Box::new(nrpa::Nrpa::new(p, seed, true)),
-        "width@1" | "width" => Box::new(width::Width::new(p, seed)),
+        "width@1" | "width" => Box::new(width::Width::new(p, seed, false)),
+        "width@2" => Box::new(width::Width::new(p, seed, true)),
         _ => return None,
     })
 }
