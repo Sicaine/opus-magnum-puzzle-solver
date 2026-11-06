@@ -130,7 +130,12 @@ solver machines alone make the network worse. Items below that predate it are hi
 `runs/solver-demos.jsonl` holds 18 155 solver machines, which load into replay at the solver share and into the
 self-play tasks. Run-6 tested that together with fresh layouts (`selfplay.fresh_layouts`) and is paused at step
 250 000: better Sum and solver-layout results, no gain on sampled layouts or the leaderboard (RL_REVIEW section 0).
-The learned layout scorer is built (`selfplay.layout_scorer`, same section); run-7 is paused at step 261 000 after checking it in the trainer.
+The learned layout scorer is built (`selfplay.layout_scorer`, same section); run-7 is paused at step 264 000 after checking it in the trainer.
+
+**Latest direction: `local-sim/reports/Opus Magnum optimization strategy.md` and `local-sim/docs/OPTIMIZATIONS.md`.** The
+classical gap to the records is mostly cycles, and time alone helps a lot: `python -m oml.budget` took supported
+leaderboard puzzles from 31 to 57 of 136 at 300 s. `evolution@4` (multi-gripper swaps) is not proven yet. `planner@4` and
+`nrpa@2` do not solve the remaining 79 yet: staged search gets stuck on landmarks, see `staged` in their progress.
 
 1. **The chemistry wall.** Self-play solves 85 % at difficulty 2 and ~60 % at 4, but ~1 % at 5, where Split
    pair and Project start (first use of the unbonder and of quicksilver). The ceiling bounces between 4 and 5.
