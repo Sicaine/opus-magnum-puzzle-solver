@@ -114,6 +114,8 @@ Any rule change must go into both `src/engine.js` and `om-core/src/sim.rs`.
 - **Batch mix.** A source's share is scaled by what it holds (`FULL_SOURCE`). A 30 % share of 360 solver
   decisions silently gave batches of 18–144 samples instead of 2048, because rejection sampling gave up.
 - **Don't run the race during training.** It takes every core; self-play lost about a third of its speed.
+- **The race comes back on restart.** `opus-lab-race.json` can hold `running: true`, so `start.sh` can restart it on every
+  core. Check it before any timed test; it spoiled one `evolution@4` comparison.
 - **Padding.** States average 30–70 tokens but batches contain a 160. Batches are split by length
   (`LENGTH_BUCKETS`), which with the other fixes took self-play from ~6 k to ~30 k evaluations/s.
 - **Evaluation across restarts.** `solver:` layout tasks are only created by the solver runs, so a cached

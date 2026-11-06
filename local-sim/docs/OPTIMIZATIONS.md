@@ -11,7 +11,7 @@ Origin: **E** expert guides and records, **R** the strategy report, **O** our ow
 
 - More time is the cheapest gain so far: 60 s closed 29.4 % of the gap on the 31 solved puzzles, and 300 s solved 26 of
   the 105 unsolved ones, all with `evolution@3` and `width@1`. Polishing stored machines closed 0.3 %. `planner@3` and
-  `nrpa@1` solved 0 of the remaining 79 at 300 s.
+  `nrpa@1` solved 0 of the remaining 79 at 300 s, though the race may have shared the machine during that run.
 - A move must change the machine's shape to matter. Local descent cannot add an arm or a station.
 - Buy parallelism until the next part stops paying. A 20 g arm pays at 4 cycles off the interval, a 10 g upgrade at 2.
 - Frontier tricks (batching, surgery, input stealing) are worth nothing on Sum.
@@ -20,7 +20,7 @@ Origin: **E** expert guides and records, **R** the strategy report, **O** our ow
 
 | # | Optimization | From | Verdict | Status |
 |---:|---|---|---|---|
-| 1 | **Reset to multi-gripper arm.** Shrink each empty walk modulo the gripper spacing | E | Build first | `evolution@4` (`regrip`). Against v3 at 60 s, 3 seeds, 31 puzzles: best machines with a multi-gripper arm 3 → 13, median gap 162 → 144, total gap 2.5 % worse, 12 wins, 9 losses, held-out median flat. Not proven |
+| 1 | **Reset to multi-gripper arm.** Shrink each empty walk modulo the gripper spacing | E | Build first | `evolution@4` (`regrip`). Against v3 at 60 s, 3 seeds, 31 puzzles: best machines with a multi-gripper arm 3 → 12, median gap 162 → 144 (11 %), total gap closed 3.1 %, 16 wins, 9 losses, held-out median 125 → 60 on 7 puzzles. Helps, below the 15 % bar |
 | 2 | **Arm for the busiest arm.** Aim splits at the arm with the fewest blanks | E | v3 does this 80 % of the time | Done |
 | 3 | **Duplicate a station** when one glyph is the bottleneck, then alternate uses | E, R | Build. 86 of 136 records duplicate a glyph | Open |
 | 4 | **Two arms per input** when input grabs limit the rate | E | Build as a split target | Open |
