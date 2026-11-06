@@ -108,6 +108,7 @@ async fn serve(args: &[String]) {
         .route("/api/state", get(api_state))
         .route("/api/control", post(api_control))
         .route("/api/import", post(api_import))
+        .route("/api/results/add", post(api_results_add))
         .route("/api/solution", get(api_solution))
         .route("/api/train/solution", get(api_train_solution))
         .with_state(app);
@@ -204,6 +205,13 @@ async fn api_import(State(app): State<Arc<App>>, Json(q): Json<ImportQ>) -> Resp
     let file_id = q.name.trim_end_matches(".puzzle").to_string();
     match om_core::files::parse_puzzle(&bytes, &file_id) {
         Ok(mut p) => { if p.name.is_empty() { p.name = file_id.clone(); } let id = p.id.clone(); app.pool.add_puzzles("imported", vec![p]); Json(serde_json::json!({ "id": id })).into_response() }
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+#[derive(Deserialize)] struct AddResultQ { rid: String, pid: String, solution: om_core::Solution, ms: f64, how: String }
+async fn api_results_add(State(app): State<Arc<App>>, Json(q): Json<AddResultQ>) -> Response {
+    match app.pool.add_result(&q.rid, &q.pid, q.solution, q.ms, &q.how) {
+        Ok(kept) => Json(serde_json::json!({ "kept": kept })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
     }
 }

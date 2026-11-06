@@ -37,7 +37,9 @@ by resolved path), lets the trainer save a checkpoint and the server save its st
 
 - The UI is at `http://<host>:8765`, with Race and Training tabs.
 - Training state lives in `local-sim/opus-lab-training.json`.
-- Classical results live in `local-sim/opus-lab-results.json`.
+- Classical results live in `local-sim/opus-lab-results.json`. Machines found outside the race reach it through
+  `POST /api/results/add` (`python -m oml.budget publish`), which re-checks each one and keeps it only if it is that
+  runner's best. The trainer leaves held-out puzzles out of this file.
 - Race settings (running, mode, focus, threads, solvers) live in `local-sim/opus-lab-race.json`; the race
   is off until someone starts it, and otherwise comes back the way it was left.
 - Logs: `local-sim/logs/{server,trainer}.log` (previous run: `*.1.log`).

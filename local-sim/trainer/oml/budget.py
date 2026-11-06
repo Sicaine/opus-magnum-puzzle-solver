@@ -2,6 +2,7 @@
 
     python -m oml.budget run --threads 20     # about 70 minutes, resumes where it stopped
     python -m oml.budget report               # results; every machine that counts is checked with omsim
+    python -m oml.budget publish              # add the machines to the Race results; repeats do no harm
 
 Three parts, on the supported leaderboard puzzles:
   polish    the polisher over every stored machine, since planner@3 and nrpa@1 output never received it
@@ -9,7 +10,8 @@ Three parts, on the supported leaderboard puzzles:
   unsolved  the puzzles we have none for, 300 s
 
 Writes to runs/budget-test.jsonl, which the trainer does not load. It covers held-out puzzles, so keep these
-machines out of replay.
+machines out of replay. `run` also adds each machine to the server's results as it goes, when a server is up;
+the trainer leaves held-out puzzles out of those.
 """
 from __future__ import annotations
 
@@ -22,6 +24,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -60,6 +64,21 @@ def stored_machines(lib):
     return out
 
 
+def publish(url, row):
+    """Hand one machine to the server, which checks it and keeps it if it is the runner's best. True if kept."""
+    ms = {"polish": POLISH_MS, "solved": SOLVED_MS, "unsolved": UNSOLVED_MS}[row["kind"]]
+    body = {"rid": row["rid"], "pid": row["pid"], "solution": row["solution"], "ms": ms, "how": f"budget test {row['kind']}"}
+    req = urllib.request.Request(url + "/api/results/add", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())["kept"]
+
+
+def publish_all(a):
+    rows = [json.loads(line) for line in Path(a.out).read_text().splitlines() if line.strip().endswith("}")]
+    rows = [r for r in rows if "solution" in r]
+    print(f"{sum(publish(a.server, r) for r in rows)} of {len(rows)} machines kept")
+
+
 def setup():
     lib = om.Library()
     lib.load_leaderboard(str(REPO / "src" / "leaderboard.json"))
@@ -96,6 +115,11 @@ def run(a):
             pid, rid, seed = job[1:]
             r = lib.solve(pid, rid, SOLVED_MS if kind == "solved" else UNSOLVED_MS, seed)
             row = {"pid": pid, "rid": rid, "seed": seed, **(json.loads(r) if r else {})}
+        if "solution" in row:
+            try:
+                publish(a.server, {"kind": kind, **row})
+            except (OSError, urllib.error.URLError):
+                pass  # no server, or an older one: `publish` catches up later
         with lock:
             with open(out, "a") as f:
                 f.write(json.dumps({"job": "/".join(map(str, job)), "kind": kind, **row}) + "\n")
@@ -179,11 +203,12 @@ def report(a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["run", "report"])
+    p.add_argument("command", choices=["run", "report", "publish"])
     p.add_argument("--threads", type=int, default=20)
     p.add_argument("--out", default=str(RUNS / "budget-test.jsonl"))
+    p.add_argument("--server", default="http://127.0.0.1:8765")
     a = p.parse_args(argv)
-    (run if a.command == "run" else report)(a)
+    {"run": run, "report": report, "publish": publish_all}[a.command](a)
 
 
 if __name__ == "__main__":

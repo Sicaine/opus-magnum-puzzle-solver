@@ -221,6 +221,21 @@ impl Pool {
             }
         }
     }
+    /// A machine found outside the race, such as by `oml.budget`. It stays only if it beats this runner's best.
+    pub fn add_result(&self, rid: &str, pid: &str, sol: om_core::Solution, ms: f64, how: &str) -> Result<bool, String> {
+        if !RUNNERS.iter().any(|r| r.0 == rid) { return Err(format!("unknown runner {rid}")); }
+        let p = self.puzzles.read().unwrap().get(pid).cloned().ok_or_else(|| format!("unknown puzzle {pid}"))?;
+        let score = om_core::evaluate(&p, &sol, om_core::EvalOpts::default()).score.ok_or("the machine does not work")?;
+        let mut res = self.results.lock().unwrap();
+        let r = res.entry((rid.to_string(), pid.to_string())).or_default();
+        if r.best.as_ref().map_or(false, |x| x.score.sum <= score.sum) { return Ok(false); }
+        r.restored_elapsed += ms;
+        self.dirty.store(true, Ordering::Relaxed);
+        let t = r.elapsed();
+        r.best = Some(Best { sol, score, at: t, how: how.to_string() });
+        r.history.push(HistPoint { t, sum: score.sum });
+        Ok(true)
+    }
     pub fn stop(&self) { self.shutdown.store(true, Ordering::Relaxed); self.save(); }
 
     // ---------------------------------------------------------------- persistence
