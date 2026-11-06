@@ -384,6 +384,48 @@ fn rehome(sol: &Solution, m: &Mach, ai: usize) -> Option<(Solution, Mach)> {
     Some((s, n))
 }
 
+/// Give a one-gripper arm more grippers: the empty walk between a drop and the next grab shrinks to what is left
+/// modulo the gripper spacing, because another gripper is already in place. Grabs and drops keep their slots, so
+/// other arms stay in step and `tighten` collects the blanks. The arm no longer returns to its start rotation.
+/// `late` walks just before the grab instead of just after the drop.
+fn regrip(sol: &Solution, m: &Mach, ai: usize, kind: ArmType, late: bool) -> Option<(Solution, Mach)> {
+    let a = &sol.arms[ai];
+    if a.kind != ArmType::Arm1 { return None; }
+    let (poses, holds) = trace(a, &m.tapes[ai])?;
+    let first = holds.first()?.t0;
+    let home = poses[first];
+    let mut b = a.clone();
+    (b.u, b.v) = home.base(a);
+    b.rot = mod6(home.rot);
+    b.len = home.len;
+    b.kind = kind;
+    let mut tape = m.tapes[ai][first..].to_vec();
+    tape.extend_from_slice(&m.tapes[ai][..first]);
+    let single = ArmPart { kind: ArmType::Arm1, ..b.clone() };
+    let (poses, holds) = trace(&single, &tape)?;
+    let step = 6 / kind.grips().len() as i32;
+    let mut shorter = false;
+    for (i, h) in holds.iter().enumerate() {
+        let (next, to) = holds.get(i + 1).map_or((tape.len(), poses[0]), |n| (n.t0, poses[n.t0]));
+        let from = poses[h.t1];
+        let left = mod6(to.rot - from.rot) % step;
+        let turn = if left * 2 > step { left - step } else { left };
+        let walk = from.path(&Pose { rot: from.rot + turn, ..to });
+        let gap = next - h.t1 - 1;
+        if walk.len() > gap { return None; }
+        shorter |= walk.len() < tape[h.t1 + 1..next].iter().filter(|&&c| c != b'O').count();
+        let at = h.t1 + 1 + if late { gap - walk.len() } else { 0 };
+        for x in &mut tape[h.t1 + 1..next] { *x = b'O'; }
+        tape[at..at + walk.len()].copy_from_slice(&walk);
+    }
+    if !shorter { return None; }
+    let (mut out, mut n) = (sol.clone(), m.clone());
+    out.arms[ai] = b;
+    n.tapes[ai] = tape;
+    n.starts[ai] += first as i32;
+    Some((out, n))
+}
+
 // ---------------------------------------------------------------- the archive
 /// Machine shape: number of arms, any track, the period in coarse steps, and which seed it descends from.
 /// The lineage makes each seed an island: machines on different layouts do not compete until the end.
@@ -396,11 +438,13 @@ struct Elite { sol: Solution, score: Score, line: u32 }
 const LINES: u32 = 6;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Op { Split, Tighten, Reroute, Polish }
-const OPS: [Op; 4] = [Op::Split, Op::Tighten, Op::Reroute, Op::Polish];
+enum Op { Split, Tighten, Reroute, Polish, Regrip }
+const OPS: [Op; 5] = [Op::Split, Op::Tighten, Op::Reroute, Op::Polish, Op::Regrip];
 
 pub struct Evo3 {
     pub base: Base,
+    /// operators in use: v3 has the first four
+    ops: usize,
     planner: Planner,
     width: Width,
     seen: FxHashSet<String>,
@@ -408,16 +452,17 @@ pub struct Evo3 {
     seeds: u32,
     archive: FxHashMap<Cell, Elite>,
     /// bandit state per operator: discounted tries and rewards (ME-MAP-Elites)
-    plays: [f64; 4], wins: [f64; 4],
+    plays: [f64; OPS.len()], wins: [f64; OPS.len()],
     polisher: Polisher,
     polished: FxHashSet<String>,
     splits_valid: u64, splits_tried: u64, best_arms: usize,
+    regrips_valid: u64,
 }
 
 impl Evo3 {
-    pub fn new(p: &Puzzle, seed: u32) -> Evo3 {
-        Evo3 { base: Base::new(p, seed), planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
-               plays: [1.0; 4], wins: [1.0; 4], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0 }
+    pub fn new(p: &Puzzle, seed: u32, v4: bool) -> Evo3 {
+        Evo3 { base: Base::new(p, seed), ops: if v4 { 5 } else { 4 }, planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
+               plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0 }
     }
     /// Simulate for at most `limit` cycles.
     fn run(&mut self, sol: &Solution, limit: u32) -> Option<Score> {
@@ -546,6 +591,24 @@ impl Evo3 {
         }
         changed
     }
+    /// Swap a one-gripper arm for a multi-gripper one where that drops its empty walks.
+    fn do_regrip(&mut self, sol: &Solution, sc: Score, line: u32) -> bool {
+        let m = Mach::of(sol);
+        let kinds: Vec<ArmType> = [ArmType::Arm2, ArmType::Arm3, ArmType::Arm6].into_iter().filter(|k| self.base.an.arm_types.contains(k)).collect();
+        let mut list: Vec<(usize, ArmType, bool)> = (0..sol.arms.len()).flat_map(|ai| kinds.iter().flat_map(move |&k| [(ai, k, false), (ai, k, true)])).collect();
+        self.base.rng.shuffle(&mut list);
+        let mut changed = false;
+        for (ai, kind, late) in list.into_iter().take(12) {
+            let Some((c, cm)) = regrip(sol, &m, ai, kind, late) else { continue };
+            let cand = cm.apply(&c);
+            let Some(r) = self.run(&cand, sc.cycles + 2 * cm.period as u32 + 20) else { continue };
+            self.regrips_valid += 1;
+            let (t, r) = self.tighten(&cand, r, 240);
+            let (t, r) = self.tidy(t, r);
+            changed |= self.offer(&t, r, line, "regrip");
+        }
+        changed
+    }
     /// Replace a stretch of one tape by the shortest way between its ends, keeping grips and pivots.
     fn do_reroute(&mut self, sol: &Solution, sc: Score, line: u32) -> bool {
         let m = Mach::of(sol);
@@ -590,12 +653,13 @@ impl Evo3 {
         // UCB1 on discounted counts: operators stop paying as the machines improve
         let n: f64 = self.plays.iter().sum();
         let score = |k: usize| self.wins[k] / self.plays[k] + (2.0 * n.ln() / self.plays[k]).sqrt() * 0.5;
-        let k = (0..OPS.len()).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap();
+        let k = (0..self.ops).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap();
         let hit = match OPS[k] {
             Op::Split => self.do_split(&sol, sc, line),
             Op::Tighten => { let (s, r) = self.tighten(&sol, sc, 120); let (s, r) = self.tidy(s, r); self.offer(&s, r, line, "tighten") }
             Op::Reroute => self.do_reroute(&sol, sc, line),
             Op::Polish => self.do_polish(line),
+            Op::Regrip => self.do_regrip(&sol, sc, line),
         };
         for x in 0..OPS.len() { self.plays[x] *= 0.995; self.wins[x] *= 0.995; }
         self.plays[k] += 1.0;
@@ -626,7 +690,7 @@ impl Solver for Evo3 {
         Some(r)
     }
     fn progress(&self) -> serde_json::Value {
-        serde_json::json!({ "evals": self.base.evals, "cells": self.archive.len(), "splitsTried": self.splits_tried, "splitsValid": self.splits_valid, "bestArms": self.best_arms, "plans": self.planner.progress()["plans"] })
+        serde_json::json!({ "evals": self.base.evals, "cells": self.archive.len(), "splitsTried": self.splits_tried, "splitsValid": self.splits_valid, "regripsValid": self.regrips_valid, "bestArms": self.best_arms, "plans": self.planner.progress()["plans"] })
     }
 }
 
@@ -640,6 +704,18 @@ mod tests {
         for _ in 0..400 { w.iterate(50.0); if w.base.best.is_some() { break; } }
         let b = w.base.best.clone().expect("no seed");
         (p, b.sol, b.score)
+    }
+    #[test]
+    fn regrip_drops_the_walk_back() {
+        // grab, one turn, drop, one turn back: a hex arm has the next gripper in place after the drop
+        let a = ArmPart { kind: ArmType::Arm1, u: 0, v: 0, rot: 0, len: 1, start: 0, tape: String::new(), track: None };
+        let sol = Solution { arms: vec![a], ..Default::default() };
+        let m = Mach { tapes: vec![b"fard".to_vec()], starts: vec![0], period: 4 };
+        let (s, n) = regrip(&sol, &m, 0, ArmType::Arm6, false).unwrap();
+        assert_eq!(s.arms[0].kind, ArmType::Arm6);
+        assert_eq!(n.tapes[0], b"farO".to_vec());
+        // a double arm is half a turn out: the walk stays
+        assert!(regrip(&sol, &m, 0, ArmType::Arm2, false).is_none());
     }
     #[test]
     fn period_form_keeps_the_machine() {
@@ -671,7 +747,7 @@ mod tests {
     fn the_best_machine_is_valid() {
         let list = crate::gen::generate_puzzles(7, 24);
         let p = list.iter().find(|p| p.title.as_deref() == Some("Bond 2")).unwrap();
-        let mut e = Evo3::new(p, 12345);
+        let mut e = Evo3::new(p, 12345, false);
         for _ in 0..60 { e.iterate(50.0); }
         let b = e.base.best.as_ref().expect("no solution in 3 s");
         assert_eq!(evaluate(p, &b.sol, EvalOpts::default()).score.map(|s| s.sum), Some(b.score.sum));

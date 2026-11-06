@@ -1,0 +1,87 @@
+# Optimization list
+
+Everything we could build to lower Sum or solve more puzzles, with a verdict on each. Evidence and sources are in
+`reports/Opus Magnum optimization strategy.md` and `research_notes/`. Sum = cost + cycles + area, and cycles are about
+first output + 5 × interval, so one cycle off the interval is worth about 6 Sum.
+
+Origin: **E** expert guides and records, **R** the strategy report, **O** our own idea, not from any source. Verdicts for
+**O** items and all expected effects are judgment until the Status says measured.
+
+## Rules that decide the order
+
+- More time is the cheapest gain so far: 60 s closed 29.4 % of the gap on the 31 solved puzzles, and 300 s solved 26 of
+  the 105 unsolved ones. Polishing stored machines closed 0.3 %.
+- A move must change the machine's shape to matter. Local descent cannot add an arm or a station.
+- Buy parallelism until the next part stops paying. A 20 g arm pays at 4 cycles off the interval, a 10 g upgrade at 2.
+- Frontier tricks (batching, surgery, input stealing) are worth nothing on Sum.
+
+## Throughput: the interval between outputs
+
+| # | Optimization | From | Verdict | Status |
+|---:|---|---|---|---|
+| 1 | **Reset to multi-gripper arm.** Shrink each empty walk modulo the gripper spacing | E | Build first | `evolution@4` (`regrip`) |
+| 2 | **Arm for the busiest arm.** Aim splits at the arm with the fewest blanks | E | v3 does this 80 % of the time | Done |
+| 3 | **Duplicate a station** when one glyph is the bottleneck, then alternate uses | E, R | Build. 86 of 136 records duplicate a glyph | Open |
+| 4 | **Two arms per input** when input grabs limit the rate | E | Build as a split target | Open |
+| 5 | **Rate floor per puzzle.** Stop adding arms once the interval reaches the input limit | E | Cheap and saves search | Open |
+| 6 | **Regrip after a split.** New arms from `split` are one-gripper too, so the same move applies | O | Free once 1 works | Automatic |
+| 7 | **Turn-direction flip.** If a swing and its return are both long, go the other way round with a multi-gripper arm | O | Part of 1 through the shortest turn | Done in 1 |
+| 8 | **Pipeline duplication.** Copy a whole working chain beside itself to halve the interval | O | Costly, strong on simple products | Open |
+| 9 | **Rotating output wheel.** A hex arm that only moves products off the assembly point frees the builder | O | Try after 3 | Open |
+
+## Latency: time to the first output
+
+| # | Optimization | From | Verdict | Status |
+|---:|---|---|---|---|
+| 10 | **Last reagent never rests.** Remove blanks on its path | E | Worth it after throughput; latency is 16 % of the gap | Open |
+| 11 | **Handoff removal.** Each handoff costs a cycle | E | Build as a merge of adjacent transfers | Open |
+| 12 | **Startup order and stagger search** | E | `slide` and `phase` cover part of it | Partly |
+| 13 | **Move a glyph onto the swing path** so a molecule bonds on the way | E, O | Good: saves stops, needs a part move plus re-plan | Open |
+| 14 | **Pre-grab.** Grab before the atom's arrival is needed | E | Low value on Sum | Later |
+
+## Cost and area
+
+| # | Optimization | From | Verdict | Status |
+|---:|---|---|---|---|
+| 15 | **Cost-peephole pass for constructed machines.** Trim track, remove idle arms, share glyphs | E | Needed on the 105, where machines are 2.85 × record | Partly (`tidy`, `drop_idle`) |
+| 16 | **Arm merge.** Two lightly used arms become one | O | Written and removed before, unbenchmarked. Retry on the new machines | Open |
+| 17 | **Replace pistons by plain arms** | R, O | Pistons are 37 % of sampled arms, 0.3 % of record arms | Sampler fix |
+| 18 | **Layout compaction.** Slide parts towards the arm while the simulator agrees | E | Area is 4.8 % of the gap: low | Later |
+
+## Search and budget
+
+| # | Optimization | From | Verdict | Status |
+|---:|---|---|---|---|
+| 19 | **Longer budgets** | R | Proven | Measured |
+| 20 | **Successive halving over puzzles.** Give time to puzzles whose best attempt got furthest (`Width.top`) | O | Should beat equal 300 s runs | Open |
+| 21 | **Machines cross runners.** Evolution starts from the best of any runner on that puzzle, not only its own | O | Cheap, likely strong: Width finds, Evolution improves | Open |
+| 22 | **Keep working machines between runs.** Every run continues from the best known | O | The race does this; budget runs do not | Open |
+| 23 | **Predict before simulating.** Skip a move if its gold cannot pay back at 6 Sum per interval cycle | O | Saves evaluations | Open |
+| 24 | **Neutral walks.** Accept equal Sum in the polisher to drift off plateaus | R, O | Cheap test, `tighten` already drifts | Open |
+| 25 | **Sampler weights.** Less piston, more hex, 3-4 arm shapes, any duplicate glyph | R | Report step 3 | Open |
+| 26 | **Layouts learned from records.** Mine relative part placements per recipe from non-held-out records | O | Strong for coverage, must stay out of held-out tests | Open |
+| 27 | **Sum-based stop.** Stop an arm once the simulated rate meets the floor | O | Same as 5 | Open |
+| 28 | **Transfer between puzzles.** Reuse a sub-assembly from a solved puzzle with the same product piece | O | Large build | Later |
+
+## The unsolved puzzles
+
+| # | Optimization | From | Verdict | Status |
+|---:|---|---|---|---|
+| 29 | **`planner@4`: staged search.** Plan landmark by landmark, so programs can exceed 64 instructions | R, O | Build once the 300 s Planner result is in | Open |
+| 30 | **`nrpa@2`.** Longer playouts on landmark progress, with tracks | R, O | Build with 29 | Open |
+| 31 | **Constructive seeds (OpusSolver)** | R | Trial next; check the licence first | Open |
+| 32 | **Van Berlo's wheel in the simulator** | R | Only if 18 wheel records block us | Later |
+
+## The network
+
+| # | Optimization | From | Verdict | Status |
+|---:|---|---|---|---|
+| 33 | **Polish network machines and feed them back** through `Replay.add_solution` | R | Small | Open |
+| 34 | **New solver machines as training data** (held-out puzzles excluded) | O | Multi-arm examples the network has never seen; do before resuming run-7 | Open |
+| 35 | **Multi-arm sampled layouts** for self-play, from 25 | R | Needed: 0 % sampled against 84 % of records | Open |
+| 36 | **Network as repair tool** for the optimiser | R | Only if it beats `do_reroute` | Later |
+
+## Dropped
+
+End-game tricks, overlap (illegal in the standard categories), an optimiser action inside the search tree, reward
+shaping, and a finer operator bandit. Reasons are in the report.
