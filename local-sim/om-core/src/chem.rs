@@ -298,21 +298,21 @@ pub fn division_levels(l: usize) -> (usize, usize) {
 }
 /// Breadth-first over metal counts for glyphs that also lower metals or copy them: the fewest reactions, tried in a
 /// fixed order so the JS engine agrees. Waste counts spare metals and quicksilver.
-fn metal_search(avail: &[i32; 6], need: &[i32; 6], qs: i32, al: [bool; 5], disposal: bool, ravari: bool) -> Option<MetalPlan> {
+fn metal_search(avail: &[i32; 6], need: &[i32; 6], qs: i32, need_qs: i32, al: [bool; 5], disposal: bool, ravari: bool) -> Option<MetalPlan> {
     type S = ([i32; 6], i32, [i32; 5]);
-    let start: S = (*avail, qs.max(0), [0; 5]);
+    let start: S = (*avail, qs, [0; 5]);
     let mut seen = std::collections::HashSet::new();
     seen.insert((start.0, start.1));
     let mut layer = vec![start];
     for _ in 0..=14 {
         let mut next: Vec<S> = vec![];
         for s in &layer {
-            if (0..6).all(|l| s.0[l] >= need[l]) {
+            if (0..6).all(|l| s.0[l] >= need[l]) && s.1 >= need_qs {
                 let w: i32 = (0..6).map(|l| s.0[l] - need[l]).sum();
-                let total = w + s.1;
+                let total = w + s.1 - need_qs;
                 if total == 0 || disposal {
                     let [p, u, r, d, f] = s.2;
-                    return Some(MetalPlan { cost: 0, proj: p, purif: u, rej: r, div: d, prol: f, waste: total - (qs.max(0) - p) });
+                    return Some(MetalPlan { cost: 0, proj: p, purif: u, rej: r, div: d, prol: f, waste: total - (qs - need_qs - p) });
                 }
             }
             let mut push = |c: [i32; 6], q: i32, k: usize| {
@@ -360,13 +360,13 @@ fn balance(avail: &[i32; 17], need: &[i32; 17], allowed: &[bool; N_GLYPHS], rava
         if bad || salt < need[1] { continue; }
         waste += salt - need[1];
         let qs_budget = a[6] - need[6];
-        if qs_budget < 0 { continue; }
+        let extra = al(G::Reject) || al(G::Divide) || al(G::Prolif);
+        if qs_budget < 0 && !al(G::Reject) { continue; }
         let mut av = [0; 6]; let mut nd = [0; 6];
         for l in 0..6 { av[l] = a[12 - l]; nd[l] = need[12 - l]; }
-        let extra = al(G::Reject) || al(G::Divide) || al(G::Prolif);
-        let plain = metal_plan(&av, &nd, qs_budget, al(G::Proj), al(G::Purif));
+        let plain = if qs_budget < 0 { None } else { metal_plan(&av, &nd, qs_budget, al(G::Proj), al(G::Purif)) };
         let plain = plain.filter(|m| !extra || al(G::Disposal) || m.waste + qs_budget - m.proj == 0);
-        let Some(mp) = plain.or_else(|| if extra && *searches > 0 { *searches -= 1; metal_search(&av, &nd, qs_budget, [al(G::Proj), al(G::Purif), al(G::Reject), al(G::Divide), al(G::Prolif)], al(G::Disposal), ravari) } else { None }) else { continue };
+        let Some(mp) = plain.or_else(|| if extra && *searches > 0 { *searches -= 1; metal_search(&av, &nd, a[6], need[6], [al(G::Proj), al(G::Purif), al(G::Reject), al(G::Divide), al(G::Prolif)], al(G::Disposal), ravari) } else { None }) else { continue };
         waste += mp.waste + (qs_budget - mp.proj);
         if waste > 0 && !al(G::Disposal) { continue; }
         // every extra glyph type costs a part and layout room, weighted by the glyph's size

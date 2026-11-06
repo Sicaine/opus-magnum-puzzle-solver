@@ -202,18 +202,17 @@ function metalPlan(avail, need, qsBudget, allow) {
 function divisionLevels(l) { let a = l - 1, b = 0; while (a > b) { a--; b++; } return [a, b]; }
 // Breadth-first over metal counts for glyphs that also lower metals or copy them: the fewest reactions, tried in a
 // fixed order so the Rust engine agrees. Waste counts spare metals and quicksilver.
-function metalSearch(avail, need, qs0, allow, ravari) {
-  const qs = Math.max(0, qs0);
+function metalSearch(avail, need, qs, needQs, allow, ravari) {
   const seen = new Set([avail.join() + '|' + qs]);
   let layer = [{ c: avail.slice(), q: qs, n: [0, 0, 0, 0, 0] }];
   for (let depth = 0; depth <= 14; depth++) {
     const next = [];
     for (const s of layer) {
-      if (s.c.every((x, l) => x >= need[l])) {
-        const total = s.c.reduce((x, y, l) => x + y - need[l], 0) + s.q;
+      if (s.c.every((x, l) => x >= need[l]) && s.q >= needQs) {
+        const total = s.c.reduce((x, y, l) => x + y - need[l], 0) + s.q - needQs;
         if (total === 0 || allow.disposal) {
           const [proj, purif, rej, div, prol] = s.n;
-          return { cost: 0, proj, purif, rej, div, prol, waste: total - (qs - proj) };
+          return { cost: 0, proj, purif, rej, div, prol, waste: total - (qs - needQs - proj) };
         }
       }
       const push = (c, q, k) => {
@@ -260,13 +259,13 @@ function balance(avail, need, allow, ravari, budget) {
     if (salt < need[1]) continue;
     waste += salt - need[1];
     const qsBudget = a[6] - need[6];
-    if (qsBudget < 0) continue;
+    if (qsBudget < 0 && !allow.reject) continue;
     const av = [], nd = [];
     for (let L = 0; L <= 5; L++) { av.push(a[12 - L]); nd.push(need[12 - L]); }
     const extra = allow.reject || allow.divide || allow.prolif;
-    let mp = metalPlan(av, nd, qsBudget, allow);
+    let mp = qsBudget < 0 ? null : metalPlan(av, nd, qsBudget, allow);
     if (mp && extra && !allow.disposal && mp.waste + qsBudget - mp.proj !== 0) mp = null;
-    if (!mp && extra && budget.searches > 0) { budget.searches--; mp = metalSearch(av, nd, qsBudget, allow, ravari); }
+    if (!mp && extra && budget.searches > 0) { budget.searches--; mp = metalSearch(av, nd, a[6], need[6], allow, ravari); }
     if (!mp) continue;
     waste += mp.waste + (qsBudget - mp.proj);
     if (waste > 0 && !allow.disposal) continue;
