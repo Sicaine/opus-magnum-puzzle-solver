@@ -7,7 +7,7 @@
 Three parts, on the supported leaderboard puzzles:
   polish    the polisher over every stored machine, since planner@3 and nrpa@1 output never received it
   solved    the puzzles we have a machine for, 60 s and 3 seeds
-  unsolved  the puzzles we have none for, 300 s
+  unsolved  the puzzles we have none for and no earlier part solved, 300 s
 
 Writes to runs/budget-test.jsonl, which the trainer does not load. It covers held-out puzzles, so keep these
 machines out of replay. `run` also adds each machine to the server's results as it goes, when a server is up;
@@ -49,7 +49,7 @@ def stored_machines(lib):
     found = []
     for f in (LOCAL / "opus-lab-results.json", RUNS / "results-train.json"):
         if f.exists():
-            found += [(x["pid"], x["rid"], x["best"]["sol"]) for x in json.loads(f.read_text())]
+            found += [(x["pid"], x["rid"], x["best"]["sol"]) for x in json.loads(f.read_text()) if not x["best"]["how"].startswith("budget test")]
     for f in (RUNS / "solver-demos.jsonl", RUNS / "eval-solvers.jsonl"):
         if f.exists():
             for x in map(json.loads, f.read_text().splitlines()):
@@ -98,9 +98,14 @@ def run(a):
                 done.add(json.loads(line)["job"])
             except ValueError:
                 pass  # a line cut short by a stop
-    jobs = [("polish", i) for i in range(len(machines))]
-    jobs += [("solved", pid, rid, seed) for pid in solved for rid in RUNNERS for seed in SOLVED_SEEDS]
-    jobs += [("unsolved", pid, rid, 1) for pid in unsolved for rid in RUNNERS]
+    if out.exists():
+        rows = map(json.loads, (x for x in out.read_text().splitlines() if x.strip().endswith("}")))
+        unsolved = sorted(set(unsolved) - {r["pid"] for r in rows if "solution" in r})
+    parts = a.parts.split(",")
+    runners = a.runners.split(",")
+    jobs = [("polish", i) for i in range(len(machines))] if "polish" in parts else []
+    jobs += [("solved", pid, rid, seed) for pid in solved for rid in runners for seed in SOLVED_SEEDS] if "solved" in parts else []
+    jobs += [("unsolved", pid, rid, 1) for pid in unsolved for rid in runners] if "unsolved" in parts else []
     jobs = [j for j in jobs if "/".join(map(str, j)) not in done]
     print(f"{len(machines)} machines, {len(solved)} solved, {len(unsolved)} unsolved puzzles, {len(jobs)} jobs on {a.threads} threads", flush=True)
     lock, t0, count = threading.Lock(), time.time(), Counter()
@@ -207,6 +212,8 @@ def main(argv=None):
     p.add_argument("--threads", type=int, default=20)
     p.add_argument("--out", default=str(RUNS / "budget-test.jsonl"))
     p.add_argument("--server", default="http://127.0.0.1:8765")
+    p.add_argument("--runners", default=",".join(RUNNERS))
+    p.add_argument("--parts", default="polish,solved,unsolved")
     a = p.parse_args(argv)
     {"run": run, "report": report, "publish": publish_all}[a.command](a)
 
