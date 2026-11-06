@@ -499,12 +499,13 @@ pub struct Evo3 {
     splits_valid: u64, splits_tried: u64, best_arms: usize,
     regrips_valid: u64,
     copies_tried: u64, copies_valid: u64,
+    total_plays: [u64; OPS.len()], total_wins: [u64; OPS.len()],
 }
 
 impl Evo3 {
     pub fn new(p: &Puzzle, seed: u32, version: u8) -> Evo3 {
         Evo3 { base: Base::new(p, seed), ops: version as usize + 1, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
-               plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0, copies_tried: 0, copies_valid: 0 }
+               plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0, copies_tried: 0, copies_valid: 0, total_plays: Default::default(), total_wins: Default::default() }
     }
     /// Simulate for at most `limit` cycles.
     fn run(&mut self, sol: &Solution, limit: u32) -> Option<Score> {
@@ -729,6 +730,8 @@ impl Evo3 {
         for x in 0..OPS.len() { self.plays[x] *= 0.995; self.wins[x] *= 0.995; }
         self.plays[k] += 1.0;
         if hit { self.wins[k] += 1.0; }
+        self.total_plays[k] += 1;
+        self.total_wins[k] += hit as u64;
     }
     fn slice(&mut self, ms: f64) {
         let end = deadline(ms);
@@ -761,7 +764,7 @@ impl Solver for Evo3 {
         Some(r)
     }
     fn progress(&self) -> serde_json::Value {
-        serde_json::json!({ "evals": self.base.evals, "cells": self.archive.len(), "splitsTried": self.splits_tried, "splitsValid": self.splits_valid, "regripsValid": self.regrips_valid, "copiesTried": self.copies_tried, "copiesValid": self.copies_valid, "bestArms": self.best_arms, "plans": self.planner.progress()["plans"] })
+        serde_json::json!({ "evals": self.base.evals, "cells": self.archive.len(), "splitsTried": self.splits_tried, "splitsValid": self.splits_valid, "regripsValid": self.regrips_valid, "copiesTried": self.copies_tried, "copiesValid": self.copies_valid, "plays": self.total_plays, "wins": self.total_wins, "bestArms": self.best_arms, "plans": self.planner.progress()["plans"] })
     }
 }
 

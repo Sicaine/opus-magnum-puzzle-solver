@@ -8,6 +8,7 @@ Three parts, on the supported leaderboard puzzles:
   polish    the polisher over every stored machine, since planner@3 and nrpa@1 output never received it
   solved    the puzzles we have a machine for, 60 s and 3 seeds
   unsolved  the puzzles we have none for and no earlier part solved, 300 s
+  fresh     the puzzles an earlier run of this test solved first, 60 s and 3 seeds
 
 Writes to runs/budget-test.jsonl, which the trainer does not load. It covers held-out puzzles, so keep these
 machines out of replay. `run` also adds each machine to the server's results as it goes, when a server is up;
@@ -66,7 +67,7 @@ def stored_machines(lib):
 
 def publish(url, row):
     """Hand one machine to the server, which checks it and keeps it if it is the runner's best. True if kept."""
-    ms = {"polish": POLISH_MS, "solved": SOLVED_MS, "unsolved": UNSOLVED_MS}[row["kind"]]
+    ms = {"polish": POLISH_MS, "solved": SOLVED_MS, "fresh": SOLVED_MS, "unsolved": UNSOLVED_MS}[row["kind"]]
     body = {"rid": row["rid"], "pid": row["pid"], "solution": row["solution"], "ms": ms, "how": f"budget test {row['kind']}"}
     req = urllib.request.Request(url + "/api/results/add", json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as r:
@@ -98,15 +99,18 @@ def run(a):
                 done.add(json.loads(line)["job"])
             except ValueError:
                 pass  # a line cut short by a stop
+    fresh = set()
     for f in {out, RUNS / "budget-test.jsonl"}:
         if f.exists():
             rows = map(json.loads, (x for x in f.read_text().splitlines() if x.strip().endswith("}")))
-            unsolved = sorted(set(unsolved) - {r["pid"] for r in rows if "solution" in r})
+            fresh |= {r["pid"] for r in rows if "solution" in r}
+    fresh, unsolved = sorted(fresh & set(unsolved)), sorted(set(unsolved) - fresh)
     parts = a.parts.split(",")
     runners = a.runners.split(",")
     jobs = [("polish", i) for i in range(len(machines))] if "polish" in parts else []
     jobs += [("solved", pid, rid, seed) for pid in solved for rid in runners for seed in SOLVED_SEEDS] if "solved" in parts else []
     jobs += [("unsolved", pid, rid, 1) for pid in unsolved for rid in runners] if "unsolved" in parts else []
+    jobs += [("fresh", pid, rid, seed) for pid in fresh for rid in runners for seed in SOLVED_SEEDS] if "fresh" in parts else []
     jobs = [j for j in jobs if "/".join(map(str, j)) not in done]
     print(f"{len(machines)} machines, {len(solved)} solved, {len(unsolved)} unsolved puzzles, {len(jobs)} jobs on {a.threads} threads", flush=True)
     known = defaultdict(list)
@@ -127,7 +131,7 @@ def run(a):
             row = {"pid": pid, "rid": rid, "before": before, **(json.loads(r) if r else {})}
         else:
             pid, rid, seed = job[1:]
-            r = lib.solve(pid, rid, SOLVED_MS if kind == "solved" else a.unsolved_s * 1000, seed, known.get(pid, []) if a.seed_known else None)
+            r = lib.solve(pid, rid, a.unsolved_s * 1000 if kind == "unsolved" else SOLVED_MS, seed, known.get(pid, []) if a.seed_known else None)
             row = {"pid": pid, "rid": rid, "seed": seed, **(json.loads(r) if r else {})}
         if "solution" in row:
             try:

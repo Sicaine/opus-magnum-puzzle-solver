@@ -186,7 +186,7 @@ impl Library {
         Ok(py.allow_threads(|| {
             let t0 = std::time::Instant::now();
             while t0.elapsed().as_secs_f64() * 1000.0 < ms { s.iterate(50.0); }
-            s.base().best.as_ref().map(|b| json!({ "sum": b.score.sum, "solution": b.sol }).to_string())
+            s.base().best.as_ref().map(|b| json!({ "sum": b.score.sum, "how": b.how, "progress": s.progress(), "solution": b.sol }).to_string())
         }))
     }
     /// Descend from a working solution with the classical polisher until no neighbour improves Sum or `ms` runs out.
