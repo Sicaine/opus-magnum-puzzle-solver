@@ -183,6 +183,22 @@ impl Library {
             s.base().best.as_ref().map(|b| json!({ "sum": b.score.sum, "solution": b.sol }).to_string())
         }))
     }
+    /// Descend from a working solution with the classical polisher until no neighbour improves Sum or `ms` runs out.
+    /// Returns JSON {"sum", "evals", "improvements", "solution"}, or None when the solution does not work.
+    fn polish(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str, ms: f64) -> PyResult<Option<String>> {
+        let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
+        Ok(py.allow_threads(|| {
+            let score = evaluate(&p, &sol, EvalOpts::default()).score?;
+            let an = om_core::analyze_cached(&p);
+            let mut po = om_core::solvers::evo::Polisher::new();
+            po.reset(&p, &an, &sol, score);
+            let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(ms / 1000.0);
+            while !po.done && std::time::Instant::now() < end { po.run(&p, &an, end); }
+            let (s, sc) = po.cur.as_ref()?;
+            Some(json!({ "sum": sc.sum, "evals": po.evals, "improvements": po.improvements, "solution": s }).to_string())
+        }))
+    }
     /// Reachability of a task's layout: [inputs, outputs, bonder, unbonder, projection].
     fn task_reach(&self, name: &str) -> PyResult<Vec<bool>> {
         let g = self.inner.read().unwrap();
