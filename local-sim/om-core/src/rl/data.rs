@@ -37,8 +37,9 @@ pub const SOURCE_NAMES: [&str; 4] = ["leaderboard", "solver", "hindsight", "self
 /// wraps past the period the sequence ends with END and replays to exactly the same program;
 /// otherwise the first `period + latest start` cycles are kept as plain demonstrations.
 pub fn demo_from_solution(key: &str, p: &Puzzle, sol: &Solution, max_len: u32, value: f32, source: u8) -> Result<Episode, String> {
-    let rt = compile(p, sol, CompileOpts::default())?;
+    let mut rt = compile(p, sol, CompileOpts::default())?;
     if rt.arms.iter().any(|a| a.halts) { return Err("a halting arm has no loop to learn".into()); }
+    for a in &mut rt.arms { for c in &mut a.tape { if *c == b'o' { *c = b'O'; } } }
     let period = rt.period.max(1) as u32;
     let max_start = rt.arms.iter().map(|a| a.start).max().unwrap_or(0).max(0) as u32;
     let exact = rt.arms.iter().all(|a| a.tape.is_empty() || a.start as u32 + a.tape.len() as u32 <= period);

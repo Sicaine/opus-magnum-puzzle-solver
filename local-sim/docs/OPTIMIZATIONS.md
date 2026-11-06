@@ -72,7 +72,7 @@ Origin: **E** expert guides and records, **R** the strategy report, **O** our ow
 | 30 | **`nrpa@2`.** Longer playouts on landmark progress, with tracks | R, O | Built. 0 of 79 at 60 s; it depends on the 29 warm start | Failed so far |
 | 31 | **OpusSolver as a program** | R | Rejected after reading it: its machines are built for coverage, wheel recipes cannot run in our simulator, and it adds .NET, C# and `lp_solve`. MIT, kept in `data/opussolver` as reference | Dropped |
 | 37 | **`pipeline@1`: build by construction.** Our own solver from OpusSolver's idea: take reagents apart, convert, then add product atoms one at a time, with a short arm search between fixed stations | E, O | Best remaining route to the hard puzzles: chemistry needs no search | Next |
-| 32 | **Missing parts: both wheels, rejection, division, proliferation, equilibrium** | R, O | Simulated and checked against records, with halt and disjoint bonds: 17 275 replay, 98.9 % exact, 11 fail. Polymers (41 puzzles) and partial triplex (2) are still missing | Done |
+| 32 | **Missing parts: both wheels, rejection, division, proliferation, equilibrium** | R, O | Simulated and checked against records, with halt and disjoint bonds: of 17 275 records none fail, 99.0 % are exact, 3 differ on cycles. Polymers (41 puzzles) and partial triplex (2) are still missing | Done |
 
 ## The network
 

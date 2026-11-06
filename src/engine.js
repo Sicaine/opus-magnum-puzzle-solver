@@ -932,6 +932,7 @@ function solutionCost(sol) {
     if (a.track && a.track.hexes) { const sig = a.track.hexes.map((h) => h[0] + ',' + h[1]).join(';'); if (!seen.has(sig)) { seen.add(sig); c += TRACK_COST * a.track.hexes.length; } }
   }
   for (const g of sol.glyphs) c += GLYPHS[g.type].cost;
+  c += TRACK_COST * (sol.spare_track || []).length;
   return c;
 }
 function instructionCount(sol) {

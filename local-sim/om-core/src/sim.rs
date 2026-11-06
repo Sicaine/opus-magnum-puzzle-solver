@@ -29,6 +29,8 @@ pub struct Solution {
     #[serde(default)] pub glyphs: Vec<GlyphPart>,
     #[serde(default)] pub inputs: Vec<IoPart>,
     #[serde(default)] pub outputs: Vec<IoPart>,
+    /// track hexes no arm rides: only records have them, and they still cost gold and take room
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub spare_track: Vec<(i32, i32)>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -139,6 +141,7 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
         for &(u, v) in &cells { claim(&mut occ, u, v, -1, &mut rt)?; }
         rt.glyphs.push(RtGlyph { kind: g.kind, cells, d: mod6(g.rot) as usize });
     }
+    for &(u, v) in &sol.spare_track { claim(&mut occ, u, v, -1, &mut rt)?; }
     let mut claimed_tracks: Vec<&Vec<(i32, i32)>> = vec![];
     for (_i, a) in sol.arms.iter().enumerate() {
         let mut track = None; let mut track_idx = -1;
@@ -706,7 +709,7 @@ pub fn solution_cost(sol: &Solution) -> u32 {
         if let Some(t) = &a.track { if !seen.contains(&&t.hexes) { seen.push(&t.hexes); c += TRACK_COST * t.hexes.len() as u32; } }
     }
     for g in &sol.glyphs { c += g.kind.cost(); }
-    c
+    c + TRACK_COST * sol.spare_track.len() as u32
 }
 pub fn instruction_count(sol: &Solution) -> u32 { sol.arms.iter().map(|a| a.tape.bytes().filter(|&c| c != b'O').count() as u32).sum() }
 

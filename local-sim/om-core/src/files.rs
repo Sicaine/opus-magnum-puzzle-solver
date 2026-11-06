@@ -68,7 +68,7 @@ pub fn write_solution(p: &Puzzle, sol: &Solution, name: &str, score: Option<&Sco
         loop { let mut x = (n & 0x7f) as u8; n >>= 7; if n > 0 { x |= 0x80; } b.push(x); if n == 0 { break; } }
         b.extend_from_slice(s.as_bytes());
     };
-    let file_instr = |c: u8| match c { b'B' => b'B', b'd' => b'R', b'a' => b'r', b'w' => b'E', b's' => b'e', b'f' => b'G', b'r' => b'g', b'e' => b'P', b'q' => b'p', b'g' => b'A', b't' => b'a', _ => b'O' };
+    let file_instr = |c: u8| match c { b'B' => b'B', b'o' => b'O', b'd' => b'R', b'a' => b'r', b'w' => b'E', b's' => b'e', b'f' => b'G', b'r' => b'g', b'e' => b'P', b'q' => b'p', b'g' => b'A', b't' => b'a', _ => b'O' };
     u32w(&mut b, 7);
     strw(&mut b, p.file_id.as_deref().unwrap_or(&p.id));
     strw(&mut b, name);
@@ -245,6 +245,9 @@ fn decode_tape(part: &RawPart, tm: &TrackMap) -> Result<(Vec<u8>, i32), String> 
         j += 1;
     }
     tape.truncate(tape_length);
+    // an explicit no-op at either end still counts toward the shared period, so it stays: 'o' is a blank nothing strips
+    if tape.first() == Some(&b' ') { tape[0] = b'o'; }
+    if tape.last() == Some(&b' ') { *tape.last_mut().unwrap() = b'o'; }
     Ok((tape.into_iter().map(|c| if c == 0 || c == b' ' { b'O' } else { c }).collect(), min_tape))
 }
 
@@ -276,6 +279,7 @@ pub fn to_solution(p: &Puzzle, f: &SolutionFile) -> Result<(Solution, u32), Stri
             return Err(format!("part {n} is not simulated"));
         }
     }
+    sol.spare_track = tracks.iter().filter(|t| !sol.arms.iter().any(|a| t.contains(&(a.u, a.v)))).flatten().copied().collect();
     let _ = p;
     Ok((sol, instr))
 }
