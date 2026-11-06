@@ -41,9 +41,9 @@ pub fn parse_puzzle(bytes: &[u8], file_id: &str) -> Result<Puzzle, String> {
             let b = m.atoms.iter().position(|x| x.u == tu && x.v == tv);
             match (a, b) {
                 (Some(a), Some(b)) if crate::geom::hex_dist(tu - fu, tv - fv) == 1 => {
-                    if t == 1 { m.bonds.push(Bond { i: a, j: b, triplex: false }); }
-                    else if t == 14 { m.bonds.push(Bond { i: a, j: b, triplex: true }); }
-                    else { unsupported.get_or_insert("partial or mixed triplex bonds are not simulated".into()); }
+                    if t & 1 != 0 { m.bonds.push(Bond { i: a, j: b, triplex: false, colors: 0 }); }
+                    // the file orders the colours red, black, yellow; the simulator red, yellow, black
+                    if t & 14 != 0 { m.bonds.push(Bond { i: a, j: b, triplex: true, colors: (t >> 1 & 1) | (t >> 3 & 1) << 1 | (t >> 2 & 1) << 2 }); }
                 }
                 _ => { unsupported.get_or_insert("unusual bonds".into()); }
             }
@@ -272,7 +272,7 @@ pub fn to_solution(p: &Puzzle, f: &SolutionFile) -> Result<(Solution, u32), Stri
             sol.glyphs.push(GlyphPart { kind: *g, u: part.u, v: part.v, rot: part.rot });
         } else if n == "input" {
             sol.inputs.push(IoPart { idx: part.io, u: part.u, v: part.v, rot: part.rot });
-        } else if n == "out-std" {
+        } else if n == "out-std" || n == "out-rep" {
             sol.outputs.push(IoPart { idx: part.io, u: part.u, v: part.v, rot: part.rot });
         } else if n == "track" || n == "glyph-marker" { // the equilibrium glyph does nothing
         } else {

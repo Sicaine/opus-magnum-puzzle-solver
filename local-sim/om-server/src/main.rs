@@ -339,7 +339,8 @@ fn verify(args: &[String]) {
                 let Ok(bytes) = std::fs::read(repo.join(dp)) else { skip("solution file missing"); continue };
                 let sf = match om_core::files::parse_solution(&bytes) { Ok(s) => s, Err(e) => { skip(&format!("parse: {e}")); continue } };
                 let Some(p) = by_file.get(&sf.puzzle) else { skip("puzzle not in Sum set"); continue };
-                if p.production || p.unsupported_feature.is_some() { skip("puzzle not simulated"); continue; }
+                let polymer = p.products.iter().any(|m| m.atoms.iter().any(|a| a.el == om_core::chem::REPEAT));
+                if p.production || (p.unsupported_feature.is_some() && !polymer) { skip("puzzle not simulated"); continue; }
                 let (sol, _instr) = match om_core::files::to_solution(p, &sf) { Ok(x) => x, Err(e) => { skip(&format!("convert: {e}")); continue } };
                 if trace {
                     for part in &sf.parts { println!("part {} ({},{}) size {} rot {} instr {:?}", part.name, part.u, part.v, part.size, part.rot, part.instr.iter().map(|(i, c)| format!("{}{}", i, *c as char)).collect::<Vec<_>>()); }
@@ -353,7 +354,7 @@ fn verify(args: &[String]) {
                         println!("c{} arms {} atoms {}", st.cycle, arms.join(" "), atoms.join(" "));
                         st.step(&rt, None);
                     }
-                    println!("end: cycle {} err {:?} at {:?}", st.cycle, st.err, st.err_at);
+                    println!("end: cycle {} err {:?} at {:?} outputs {:?}", st.cycle, st.err, st.err_at, st.out_count);
                 }
                 let r = om_core::evaluate(p, &sol, om_core::EvalOpts { max_cycles: cycles as u32 + 5, ..Default::default() });
                 let mut t = tally.lock().unwrap();

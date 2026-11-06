@@ -113,13 +113,14 @@ pub struct MolAtom { pub el: u8, pub u: i32, pub v: i32 }
 
 /// A bond between atom indices; `triplex` = full triplex bond. JSON: [i, j] or [i, j, "t"].
 #[derive(Clone, Debug, PartialEq)]
-pub struct Bond { pub i: usize, pub j: usize, pub triplex: bool }
+pub struct Bond { pub i: usize, pub j: usize, pub triplex: bool, pub colors: u8 }
 impl Serialize for Bond {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
-        let mut q = s.serialize_seq(Some(if self.triplex { 3 } else { 2 }))?;
+        let mut q = s.serialize_seq(Some(if !self.triplex { 2 } else if self.colors == 7 { 3 } else { 4 }))?;
         q.serialize_element(&self.i)?; q.serialize_element(&self.j)?;
         if self.triplex { q.serialize_element("t")?; }
+        if self.triplex && self.colors != 7 { q.serialize_element(&self.colors)?; }
         q.end()
     }
 }
@@ -128,7 +129,8 @@ impl<'de> Deserialize<'de> for Bond {
         let v: Vec<serde_json::Value> = Vec::deserialize(d)?;
         let i = v.first().and_then(|x| x.as_u64()).ok_or_else(|| serde::de::Error::custom("bond"))? as usize;
         let j = v.get(1).and_then(|x| x.as_u64()).ok_or_else(|| serde::de::Error::custom("bond"))? as usize;
-        Ok(Bond { i, j, triplex: v.get(2).and_then(|x| x.as_str()) == Some("t") })
+        let triplex = v.get(2).and_then(|x| x.as_str()) == Some("t");
+        Ok(Bond { i, j, triplex, colors: v.get(3).and_then(|x| x.as_u64()).unwrap_or(if triplex { 7 } else { 0 }) as u8 })
     }
 }
 
@@ -146,7 +148,7 @@ pub fn mol_masks(m: &Molecule) -> (Vec<u8>, Vec<u32>) {
         let (a, c) = (&m.atoms[b.i], &m.atoms[b.j]);
         let Some(d) = dir_of(c.u - a.u, c.v - a.v) else { continue };
         let e = (d + 3) % 6;
-        if b.triplex { tri[b.i] |= TRI_FULL << (3 * d); tri[b.j] |= TRI_FULL << (3 * e); }
+        if b.triplex { tri[b.i] |= (b.colors as u32) << (3 * d); tri[b.j] |= (b.colors as u32) << (3 * e); }
         else { masks[b.i] |= 1 << d; masks[b.j] |= 1 << e; }
     }
     (masks, tri)

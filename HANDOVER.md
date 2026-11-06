@@ -11,7 +11,7 @@ running locally on the GPU machine.
 | Width solver (`width@1`): best-first width search, Rust only | `local-sim/om-core/src/solvers/width.rs` | done, in the race; 18 of the first 40 leaderboard puzzles at 5 s (A\*: 8), see RESEARCH.md |
 | Evolution v3 (`evolution@3`): MAP-Elites over working machines with arm-splitting, Rust only | `local-sim/om-core/src/solvers/evo3.rs` | done, in the race; lowest shared median Sum at 5 s (113 generated, 166 leaderboard); 17 of 17 solutions match omsim, see RESEARCH.md |
 | Rust port: simulator, solvers, server with Race and Training tabs | `local-sim/om-core`, `local-sim/om-server`, `local-sim/web` | done |
-| Simulator fidelity vs omsim | `opus-lab verify --repo <om-leaderboard>` | 99.0 % of 17 275 simulable leaderboard records exact, none fail, 3 differ on cycles |
+| Simulator fidelity vs omsim | `opus-lab verify --repo <om-leaderboard>` | 98.3 % of 20 923 replayed leaderboard records exact, 152 fail on 4 polymer puzzles (Xylem Substitute, Guipure Lace, Durable Stitching, Mirroring Amalgam), 3 differ on cycles |
 | RL: environment, Gumbel AlphaZero search, replay, hindsight data | `local-sim/om-core/src/rl` | done, tested |
 | Python bindings | `local-sim/om-py` (PyO3, abi3, module `om`) | done |
 | Trainer: imitation → self-play, Training-tab protocol, tests, ONNX export | `local-sim/trainer/oml` | runs; first GPU run under way on the user's box |
@@ -156,9 +156,9 @@ leaderboard puzzles from 31 to 57 of 136 at 300 s. `evolution@4` (multi-gripper 
 4. **Neural runner in the Race tab.** Load the ONNX export in `om-server` (`ort` crate), add `neural@1`
    to the runner list, and use it in Compare.
 5. **Simulator gaps.** Not simulated:
-   - polymers, production puzzles (41 leaderboard puzzles have polymers);
-   - partial or mixed triplex bonds (2 puzzles);
-   - the PASS_THROUGH_ALLOY tournament puzzle, whose rules we don't reproduce.
+   - production puzzles and conduits;
+   - polymers in the JS engine and the solvers: `om-core/src/sim.rs` simulates them, but they stay unsupported for
+     solving, so the page cannot replay one yet.
 
    Any candidate record must be confirmed with omsim (`local-sim/data/omsim`) before it counts.
 6. **Look-ahead tuning.** Automatic now (trainer README, *Auto look-aheads*). Population-based training

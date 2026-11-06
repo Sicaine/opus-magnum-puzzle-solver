@@ -103,18 +103,19 @@ const INSTR = {
 const MOTION = 'adqewsgt';
 
 // ---------------------------------------------------------------- molecules
-// molecule: { atoms:[{el,u,v}], bonds:[[i,j]] or [[i,j,'t']] } (bonds between adjacent atoms; 't' = full triplex)
+// molecule: { atoms:[{el,u,v}], bonds:[[i,j]] or [[i,j,'t']] } (bonds between adjacent atoms; 't' = triplex, a fourth
+// value lists its colours when it is partial)
 // Placed atoms carry b (6-bit normal-bond mask) and t (18-bit triplex mask: 3 colour bits R,Y,K per direction).
 const TRI_FULL = 7;
 function rotTri(t, k) { k = mod6(k); if (!k || !t) return t; const s = 3 * k; return ((t << s) | (t >>> (18 - s))) & 0x3FFFF; }
 const triDir = (t, d) => (t >>> (3 * d)) & 7;
 function molMasks(mol) {
   const masks = mol.atoms.map(() => 0), tri = mol.atoms.map(() => 0);
-  for (const [i, j, kind] of mol.bonds) {
+  for (const [i, j, kind, colors] of mol.bonds) {
     const a = mol.atoms[i], b = mol.atoms[j];
     const d = dirOf(b.u - a.u, b.v - a.v);
     if (d < 0) continue;
-    if (kind === 't') { tri[i] |= TRI_FULL << (3 * d); tri[j] |= TRI_FULL << (3 * ((d + 3) % 6)); }
+    if (kind === 't') { const c = colors === undefined ? TRI_FULL : colors; tri[i] |= c << (3 * d); tri[j] |= c << (3 * ((d + 3) % 6)); }
     else { masks[i] |= 1 << d; masks[j] |= 1 << ((d + 3) % 6); }
   }
   return { masks, tri };
@@ -1050,9 +1051,9 @@ function parsePuzzleFile(buf, fileId) {
       const t = r.u8(), fu = r.i8(), fv = r.i8(), tu = r.i8(), tv = r.i8();
       const a = atoms.findIndex((x) => x.u === fu && x.v === fv), b = atoms.findIndex((x) => x.u === tu && x.v === tv);
       if (a < 0 || b < 0 || hexDist(tu - fu, tv - fv) !== 1) { unsupported = unsupported || 'unusual bonds'; continue; }
-      if (t === 1) bonds.push([a, b]);
-      else if (t === 14) bonds.push([a, b, 't']);
-      else { unsupported = unsupported || 'partial or mixed triplex bonds are not simulated'; }
+      if (t & 1) bonds.push([a, b]);
+      if (t === 14 || (t & 1 && (t & 14) === 14)) bonds.push([a, b, 't']);
+      else if (t & 14) bonds.push([a, b, 't', ((t >> 1) & 1) | (((t >> 3) & 1) << 1) | (((t >> 2) & 1) << 2)]); // the simulator orders colours red, yellow, black
     }
     return { atoms, bonds };
   };

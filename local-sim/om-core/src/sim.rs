@@ -44,7 +44,99 @@ pub struct RtArm { pub kind: ArmType, pub grips: &'static [i32], pub piston: boo
 #[derive(Clone, Debug)]
 pub struct RtGlyph { pub kind: GlyphType, pub cells: Vec<(i32, i32)>, pub d: usize }
 #[derive(Clone, Debug)]
-pub struct RtOutput { pub cells: Vec<Cell>, pub map: FxHashMap<u32, Cell>, pub idx: usize }
+pub struct RtOutput { pub cells: Vec<Cell>, pub map: FxHashMap<u32, Cell>, pub idx: usize, pub poly: Option<Polymer> }
+/// An output that is not consumed: the chain stays and each new monomer that checks out counts.
+#[derive(Clone, Debug)]
+pub struct Polymer { center: (i32, i32), origin: (i32, i32), du: (i32, i32), dv: (i32, i32), width: i32, atoms: Vec<Cell>, n: usize, min_v: i32, rows: Vec<(i32, i32)>, ends: Vec<(i32, i32)> }
+const NO_LIMIT: (i32, i32) = (i32::MIN, i32::MAX);
+impl Polymer {
+    fn new(cells: &[Cell], u: i32, v: i32) -> Option<Polymer> {
+        let holder = cells.iter().find(|c| c.el == REPEAT)?;
+        let first: Vec<Cell> = cells.iter().copied().filter(|c| c.el != REPEAT).collect();
+        fn gcd(a: i32, b: i32) -> i32 { if b == 0 { a } else { gcd(b, a % b) } }
+        let origin = (u, v);
+        let off = (holder.u - u, holder.v - v);
+        let g = gcd(off.0, off.1).abs();
+        if g == 0 { return None; }
+        let du = (off.0 / g, off.1 / g);
+        let dv = (-du.1, du.0 + du.1);
+        let center = first.iter().find(|c| (c.u, c.v) == (u, v)).or(first.first()).map(|c| (c.u, c.v))?;
+        let mut p = Polymer { center, origin, du, dv, width: 0, atoms: vec![], n: first.len(), min_v: 0, rows: vec![], ends: vec![] };
+        p.width = p.local(holder.u, holder.v).0;
+        for r in 0..6 { for c in &first { p.atoms.push(Cell { u: c.u + r * off.0, v: c.v + r * off.1, ..*c }); } }
+        // bonds between monomers are only written on one side
+        for i in 0..p.atoms.len() { for j in i + 1..p.atoms.len() {
+            let (a, b) = (p.atoms[i], p.atoms[j]);
+            let Some(d) = DIRS.iter().position(|&x| x == (b.u - a.u, b.v - a.v)) else { continue };
+            let e = (d + 3) % 6;
+            p.atoms[j].b |= ((a.b >> d) & 1) << e;
+            p.atoms[j].t |= ((a.t >> (3 * d)) & 7) << (3 * e);
+        }}
+        // where the sixth monomer's bonds to the next one point, or one past the chain
+        for c in &first { for d in 0..6 {
+            if c.b & (1 << d) == 0 && tri_dir(c.t, d) == 0 { continue; }
+            let at = (c.u + DIRS[d].0 - off.0, c.v + DIRS[d].1 - off.1);
+            if first.iter().any(|q| (q.u, q.v) == at) { p.ends.push((at.0 + 6 * off.0, at.1 + 6 * off.1)); }
+        }}
+        if p.ends.is_empty() { p.ends.push((holder.u + 5 * off.0, holder.v + 5 * off.1)); }
+        let vs: Vec<i32> = p.atoms.iter().map(|c| p.local(c.u, c.v).1).collect();
+        p.min_v = *vs.iter().min()?;
+        p.rows = vec![(i32::MAX, i32::MIN); (vs.iter().max()? - p.min_v + 1) as usize];
+        for i in 0..first.len() {
+            let a = p.local(first[i].u, first[i].v);
+            for c in &first[i + 1..] {
+                if !DIRS.contains(&(c.u - first[i].u, c.v - first[i].v)) { continue; }
+                let b = p.local(c.u, c.v);
+                let (x, y) = if a.1 > b.1 { (b, a) } else { (a, b) };
+                for v in x.1 + 1..y.1 {
+                    let r = &mut p.rows[(v - p.min_v) as usize];
+                    let u = x.0 + (y.0 - x.0) * (v - x.1) / (y.1 - x.1);
+                    r.0 = r.0.min(u); r.1 = r.1.max(u);
+                }
+            }
+            let r = &mut p.rows[(a.1 - p.min_v) as usize];
+            r.0 = r.0.min(a.0); r.1 = r.1.max(a.0);
+        }
+        // a row with no atom is infinitely wide
+        for r in &mut p.rows { if *r == (i32::MAX, i32::MIN) { *r = NO_LIMIT; } }
+        Some(p)
+    }
+    /// Coordinates along and across the chain.
+    fn local(&self, u: i32, v: i32) -> (i32, i32) {
+        let (x, y) = (u - self.origin.0, v - self.origin.1);
+        (self.dv.1 * x - self.dv.0 * y, -self.du.1 * x + self.du.0 * y)
+    }
+    fn ignored(&self, u: i32, v: i32, count: i32) -> bool {
+        let (x, y) = self.local(u, v);
+        if y < self.min_v || y >= self.min_v + self.rows.len() as i32 { return false; }
+        let r = self.rows[(y - self.min_v) as usize];
+        x < r.0 || (r.1 != i32::MAX && x > r.1 + self.width * (count - 1))
+    }
+    fn matches(&self, st: &State, comp: &[u32], count: i32) -> bool {
+        let mut spare = comp.len() as i32 - count * self.n as i32;
+        if spare < 0 { return false; }
+        for &s in comp {
+            let a = st.atoms[s as usize];
+            if self.ignored(a.u, a.v, count) { spare -= 1; if spare < 0 { return false; } continue; }
+            let (au, av) = self.local(a.u, a.v);
+            let target = (0..self.n).map(|j| self.atoms[j + self.n]).find(|m| {
+                let (mu, mv) = self.local(m.u, m.v);
+                if av != mv || (au - mu) % self.width != 0 { return false; }
+                let k = 1 + (au - mu) / self.width;
+                k >= 0 && k < count
+            });
+            let Some(t) = target else { return false };
+            if a.el != t.el { return false; }
+            let mut wrong_b = a.b ^ t.b;
+            let mut wrong_t = a.t ^ t.t;
+            for d in 0..6 {
+                if self.ignored(a.u + DIRS[d].0, a.v + DIRS[d].1, count) { wrong_b &= !(1 << d); wrong_t &= !(7 << (3 * d)); }
+            }
+            if wrong_b != 0 || wrong_t != 0 { return false; }
+        }
+        true
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Runtime {
     pub arms: Vec<RtArm>, pub glyphs: Vec<RtGlyph>, pub inputs: Vec<Vec<Cell>>, pub outputs: Vec<RtOutput>,
@@ -128,9 +220,14 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
         if sol.outputs[..i].iter().any(|x| x.idx == o.idx) { return Err("a product can only be placed once".into()); }
         let mol = p.products.get(o.idx).ok_or("bad product index")?;
         let cells = place_molecule(mol, o.u, o.v, o.rot);
+        let poly = Polymer::new(&cells, o.u, o.v);
         let mut map = FxHashMap::default();
-        for c in &cells { claim(&mut occ, c.u, c.v, -1, &mut rt)?; map.insert(hex_key(c.u, c.v), *c); }
-        rt.outputs.push(RtOutput { cells, map, idx: o.idx });
+        for c in cells.iter().filter(|c| c.el != REPEAT) { claim(&mut occ, c.u, c.v, -1, &mut rt)?; map.insert(hex_key(c.u, c.v), *c); }
+        // the rest of the chain is visible on the board but blocks nothing
+        if let Some(p) = &poly {
+            for k in p.atoms[p.n..].iter().map(|c| (c.u, c.v)).chain(p.ends.iter().copied()).map(|h| hex_key(h.0, h.1)) { if !rt.footprint.contains(&k) { rt.footprint.push(k); } }
+        }
+        rt.outputs.push(RtOutput { cells, map, idx: o.idx, poly });
     }
     if !p.products.is_empty() && !opts.partial {
         let mut seen: Vec<usize> = sol.outputs.iter().map(|o| o.idx).collect(); seen.sort(); seen.dedup();
@@ -450,6 +547,14 @@ impl State {
 
     fn consume_outputs(&mut self, rt: &Runtime) {
         for (i, o) in rt.outputs.iter().enumerate() {
+            if let Some(p) = &o.poly {
+                let Some(a) = self.at(p.center.0, p.center.1) else { continue };
+                let comp = self.component(a);
+                let scale = rt.target / 6;
+                let mut count = 1 + self.out_count[i] / scale;
+                while count <= 1000 && p.matches(self, &comp, count as i32) { self.out_count[i] = count * scale; count += 1; }
+                continue;
+            }
             let c = o.cells[0];
             let Some(a) = self.at(c.u, c.v).filter(|&a| !self.atoms[a as usize].wheel) else { continue };
             let comp = self.component(a);
