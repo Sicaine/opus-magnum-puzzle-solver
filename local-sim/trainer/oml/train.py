@@ -832,7 +832,11 @@ class Trainer:
     # ------------------------------------------------------------------ evaluation
     def build_eval(self):
         prof = self.prof
-        ids = self.eval_gen + [i for i in self.holdout_lb if self.puzzles[i]["supported"]][: self.a.eval_lb]
+        # the leaderboard part is frozen: newly simulated parts must not change what the test contains
+        frozen = self.out / "eval-lb.json"
+        if not frozen.exists():
+            frozen.write_text(json.dumps([i for i in self.holdout_lb if self.puzzles[i]["supported"]][: self.a.eval_lb]))
+        ids = self.eval_gen + json.loads(frozen.read_text())
         cache = self.out / "classical.json"
         self.classical = json.loads(cache.read_text()) if cache.exists() else {}
         # the solver runs also create the `solver:` layout tasks, which are not saved: run them on every

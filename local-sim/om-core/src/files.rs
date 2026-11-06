@@ -271,7 +271,7 @@ pub fn to_solution(p: &Puzzle, f: &SolutionFile) -> Result<(Solution, u32), Stri
             sol.inputs.push(IoPart { idx: part.io, u: part.u, v: part.v, rot: part.rot });
         } else if n == "out-std" {
             sol.outputs.push(IoPart { idx: part.io, u: part.u, v: part.v, rot: part.rot });
-        } else if n == "track" {
+        } else if n == "track" || n == "glyph-marker" { // the equilibrium glyph does nothing
         } else {
             return Err(format!("part {n} is not simulated"));
         }

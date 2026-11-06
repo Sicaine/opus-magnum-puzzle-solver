@@ -153,7 +153,7 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
 // ---------------------------------------------------------------- state
 pub const NO_ATOM: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug)]
-pub struct Atom { pub id: u32, pub u: i32, pub v: i32, pub el: u8, pub b: u8, pub t: u32, pub g: u8, pub alive: bool }
+pub struct Atom { pub id: u32, pub u: i32, pub v: i32, pub el: u8, pub b: u8, pub t: u32, pub g: u8, pub alive: bool, pub wheel: bool }
 #[derive(Clone, Debug)]
 pub struct ArmState { pub u: i32, pub v: i32, pub rot: i32, pub len: i32, pub track_idx: i32, pub grabbing: bool, pub held: [u32; 6] }
 
@@ -187,6 +187,7 @@ impl State {
             ev: if events { Some([0; 12]) } else { None },
             producing: vec![],
         };
+        st.mount_wheels(rt);
         st.spawn_inputs(rt);
         st.mark_arm_area(rt);
         st
@@ -200,7 +201,7 @@ impl State {
     fn fail(&mut self, msg: &str, u: i32, v: i32) { if self.err.is_none() { self.err = Some(msg.to_string()); self.err_at = Some((u, v)); } }
     fn evt(&mut self, g: GlyphType) { if let Some(e) = self.ev.as_mut() { e[g.idx()] += 1; } }
     fn insert_atom(&mut self, u: i32, v: i32, el: u8, b: u8, t: u32) {
-        let a = Atom { id: self.next_id, u, v, el, b, t, g: 0, alive: true };
+        let a = Atom { id: self.next_id, u, v, el, b, t, g: 0, alive: true, wheel: false };
         self.next_id += 1;
         let slot = if let Some(s) = self.free.pop() { self.atoms[s as usize] = a; s } else { self.atoms.push(a); (self.atoms.len() - 1) as u32 };
         self.grid.insert(hex_key(u, v), slot);
@@ -214,6 +215,21 @@ impl State {
     }
     pub fn alive_atoms(&self) -> impl Iterator<Item = (u32, &Atom)> { self.atoms.iter().enumerate().filter(|(_, a)| a.alive).map(|(i, a)| (i as u32, a)) }
 
+    /// Van Berlo's wheel holds six atoms for good. Only a glyph of duplication can see them, as its source.
+    fn mount_wheels(&mut self, rt: &Runtime) {
+        for (i, arm) in rt.arms.iter().enumerate() {
+            if arm.kind != ArmType::Wheel { continue; }
+            self.arms[i].grabbing = true;
+            for (gi, el) in [SALT, WATER, AIR, SALT, FIRE, EARTH].into_iter().enumerate() {
+                let (u, v) = Self::grip_pos(arm, &self.arms[i], gi);
+                self.insert_atom(u, v, el, 0, 0);
+                let a = self.at(u, v).unwrap();
+                self.atoms[a as usize].g = 1;
+                self.atoms[a as usize].wheel = true;
+                self.arms[i].held[gi] = a;
+            }
+        }
+    }
     fn spawn_inputs(&mut self, rt: &Runtime) {
         for cells in &rt.inputs {
             if cells.iter().any(|c| self.grid.contains_key(&hex_key(c.u, c.v))) { continue; }
@@ -285,7 +301,7 @@ impl State {
         }
         for g in &rt.glyphs {
             let c = &g.cells;
-            let at = |s: &State, i: usize| s.at(c[i].0, c[i].1);
+            let at = |s: &State, i: usize| s.at(c[i].0, c[i].1).filter(|&x| !s.atoms[x as usize].wheel);
             let is_free = |s: &State, x: Option<u32>| x.map_or(false, |x| { let a = s.atoms[x as usize]; a.b == 0 && a.t == 0 && a.g == 0 });
             let el = |s: &State, x: u32| s.atoms[x as usize].el;
             match g.kind {
@@ -316,7 +332,7 @@ impl State {
                 }
                 G::Calc => { if let Some(a) = at(self, 0) { if is_cardinal(el(self, a)) { self.atoms[a as usize].el = SALT; self.evt(G::Calc); } } }
                 G::Dup => {
-                    if let (Some(a), Some(b)) = (at(self, 0), at(self, 1)) {
+                    if let (Some(a), Some(b)) = (self.at(c[0].0, c[0].1), at(self, 1)) {
                         if is_cardinal(el(self, a)) && el(self, b) == SALT { self.atoms[b as usize].el = el(self, a); self.evt(G::Dup); }
                     }
                 }
@@ -375,7 +391,7 @@ impl State {
     fn consume_outputs(&mut self, rt: &Runtime) {
         for (i, o) in rt.outputs.iter().enumerate() {
             let c = o.cells[0];
-            let Some(a) = self.at(c.u, c.v) else { continue };
+            let Some(a) = self.at(c.u, c.v).filter(|&a| !self.atoms[a as usize].wheel) else { continue };
             let comp = self.component(a);
             if comp.len() != o.cells.len() { continue; }
             let ok = comp.iter().all(|&x| {
@@ -411,11 +427,12 @@ impl State {
         for i in 0..rt.arms.len() {
             let c = self.inst_for(rt, i, ov);
             let arm = &rt.arms[i];
+            if arm.kind == ArmType::Wheel { continue; }
             if c == b'f' && !self.arms[i].grabbing {
                 self.arms[i].grabbing = true;
                 for gi in 0..arm.grips.len() {
                     let (u, v) = Self::grip_pos(arm, &self.arms[i], gi);
-                    if let Some(a) = self.at(u, v) { self.atoms[a as usize].g += 1; self.arms[i].held[gi] = a; }
+                    if let Some(a) = self.at(u, v).filter(|&a| !self.atoms[a as usize].wheel) { self.atoms[a as usize].g += 1; self.arms[i].held[gi] = a; }
                 }
             } else if c == b'r' && self.arms[i].grabbing {
                 self.arms[i].grabbing = false;

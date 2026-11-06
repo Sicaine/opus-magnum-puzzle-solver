@@ -74,7 +74,8 @@ pub fn arm_acts(rt: &Runtime, st: &State, i: usize) -> Vec<u8> {
     let arm = &rt.arms[i];
     let s = &st.arms[i];
     let mut out = vec![b'a', b'd'];
-    if !s.grabbing {
+    if arm.kind == crate::chem::ArmType::Wheel {
+    } else if !s.grabbing {
         if (0..arm.grips.len()).any(|gi| { let (u, v) = State::grip_pos(arm, s, gi); st.at(u, v).is_some() }) { out.push(b'f'); }
     } else {
         out.push(b'r');

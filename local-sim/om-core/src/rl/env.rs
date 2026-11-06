@@ -82,7 +82,7 @@ impl Env {
 
     /// Arms not yet back at their start pose with empty grippers: 0 means the loop can close here.
     pub fn open_arms(&self) -> usize {
-        self.st.arms.iter().zip(&self.arm0).filter(|(s, s0)| s.grabbing || mod6(s.rot - s0.rot) != 0 || s.len != s0.len || s.track_idx != s0.track_idx).count()
+        self.st.arms.iter().zip(&self.arm0).enumerate().filter(|(i, (s, s0))| (s.grabbing && self.task.rt.arms[*i].kind != ArmType::Wheel) || mod6(s.rot - s0.rot) != 0 || s.len != s0.len || s.track_idx != s0.track_idx).count()
     }
 
     /// Legal without simulating: excludes instructions that would do nothing.
@@ -90,7 +90,8 @@ impl Env {
         if self.done { return false; }
         if a == END { return self.k == 0 && self.t >= 1 && self.grid.iter().any(|r| r.iter().any(|&c| c != b'O')); }
         let (arm, s) = (&self.task.rt.arms[self.k], &self.st.arms[self.k]);
-        let holds = s.grabbing && s.held.iter().any(|&h| h != NO_ATOM);
+        let wheel = arm.kind == ArmType::Wheel;
+        let holds = !wheel && s.grabbing && s.held.iter().any(|&h| h != NO_ATOM);
         match ACTIONS[a] {
             b'O' | b'a' | b'd' => true,
             b'q' | b'e' => holds,
@@ -101,7 +102,7 @@ impl Env {
                 Some(tr) => tr.looped || { let j = s.track_idx + if ACTIONS[a] == b'g' { 1 } else { -1 }; j >= 0 && (j as usize) < tr.hexes.len() }
             },
             b'f' => !s.grabbing && (0..arm.grips.len()).any(|g| { let (u, v) = State::grip_pos(arm, s, g); self.st.at(u, v).is_some() }),
-            b'r' => s.grabbing,
+            b'r' => !wheel && s.grabbing,
             _ => false,
         }
     }

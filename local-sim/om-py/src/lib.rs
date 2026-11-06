@@ -99,7 +99,7 @@ impl Library {
         let mut v: Vec<Value> = g.puzzles.values().map(|p| {
             let an = om_core::analyze_cached(p);
             let m = g.meta.get(&p.id).cloned().unwrap_or(json!({}));
-            json!({ "id": p.id, "name": p.name, "group": m["group"], "difficulty": p.difficulty, "supported": an.supported, "record_sum": m["record_sum"], "products": p.products.len() })
+            json!({ "id": p.id, "name": p.name, "group": m["group"], "difficulty": p.difficulty, "supported": an.supported, "reason": an.reason, "record_sum": m["record_sum"], "products": p.products.len() })
         }).collect();
         v.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         Value::Array(v).to_string()

@@ -75,15 +75,15 @@ impl GlyphType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ArmType { Arm1, Arm2, Arm3, Arm6, Piston }
+pub enum ArmType { Arm1, Arm2, Arm3, Arm6, Piston, Wheel }
 pub const ALL_ARMS: [ArmType; 5] = [ArmType::Arm1, ArmType::Arm2, ArmType::Arm3, ArmType::Arm6, ArmType::Piston];
 impl ArmType {
-    pub fn name(self) -> &'static str { match self { ArmType::Arm1 => "arm1", ArmType::Arm2 => "arm2", ArmType::Arm3 => "arm3", ArmType::Arm6 => "arm6", ArmType::Piston => "piston" } }
-    pub fn from_name(s: &str) -> Option<Self> { ALL_ARMS.iter().copied().find(|a| a.name() == s) }
+    pub fn name(self) -> &'static str { match self { ArmType::Arm1 => "arm1", ArmType::Arm2 => "arm2", ArmType::Arm3 => "arm3", ArmType::Arm6 => "arm6", ArmType::Piston => "piston", ArmType::Wheel => "baron" } }
+    pub fn from_name(s: &str) -> Option<Self> { ALL_ARMS.iter().copied().chain([ArmType::Wheel]).find(|a| a.name() == s) }
     pub fn cost(self) -> u32 { match self { ArmType::Arm1 => 20, ArmType::Piston => 40, _ => 30 } }
-    pub fn grips(self) -> &'static [i32] { match self { ArmType::Arm2 => &[0, 3], ArmType::Arm3 => &[0, 2, 4], ArmType::Arm6 => &[0, 1, 2, 3, 4, 5], _ => &[0] } }
+    pub fn grips(self) -> &'static [i32] { match self { ArmType::Arm2 => &[0, 3], ArmType::Arm3 => &[0, 2, 4], ArmType::Arm6 | ArmType::Wheel => &[0, 1, 2, 3, 4, 5], _ => &[0] } }
     pub fn piston(self) -> bool { self == ArmType::Piston }
-    pub fn bit(self) -> u32 { match self { ArmType::Arm1 => 0, ArmType::Piston => 2, _ => 1 } }
+    pub fn bit(self) -> u32 { match self { ArmType::Arm1 => 0, ArmType::Piston => 2, ArmType::Wheel => 28, _ => 1 } }
 }
 pub const TRACK_COST: u32 = 5;
 
@@ -226,6 +226,7 @@ pub struct Analysis {
     pub allowed_glyph: [bool; 12],
     pub allowed_arm: [bool; 5],
     pub allowed_track: bool,
+    pub wheel: bool,
     pub recipe: Option<Recipe>,
     pub reagents_used: Vec<usize>,
     pub arm_types: Vec<ArmType>,
@@ -325,6 +326,7 @@ pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
     for g in ALL_GLYPHS { res.allowed_glyph[g.idx()] = allow(g.bit()); }
     for (i, a) in ALL_ARMS.iter().enumerate() { res.allowed_arm[i] = allow(a.bit()); }
     res.allowed_track = allow(3);
+    res.wheel = allow(ArmType::Wheel.bit());
     if p.production { res.supported = false; res.reason = "production puzzles are not simulated".into(); return res; }
     if let Some(f) = &p.unsupported_feature { res.supported = false; res.reason = f.clone(); return res; }
     let (nr, np) = (p.reagents.len(), p.products.len());
@@ -354,7 +356,7 @@ pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
         let mut need = [0i32; 17];
         for (j, prod) in p.products.iter().enumerate() { for at in &prod.atoms { need[at.el as usize] += pmv[j]; } }
         let need_atoms: i32 = need.iter().sum();
-        let cap = 80.min(need_atoms * 2 + 6);
+        let cap = 80.max(need_atoms * 2 + 6);
         let mut t = 1;
         while t <= cap && best.is_none() && t0.elapsed().as_millis() < 1500 {
             fn rec(gi: usize, left: i32, t: i32, groups: &[Group], mult: &mut Vec<i32>, need: &[i32; 17], allowed: &[bool; 12], nr: usize, pmv: &[i32], best: &mut Option<Recipe>) {

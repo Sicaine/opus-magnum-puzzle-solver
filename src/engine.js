@@ -86,6 +86,7 @@ const ARMS = {
   arm3:   { label: 'Tri-arm', cost: 30, grips: [0, 2, 4], bit: 1 },
   arm6:   { label: 'Hexa-arm', cost: 30, grips: [0, 1, 2, 3, 4, 5], bit: 1 },
   piston: { label: 'Piston', cost: 40, grips: [0], piston: true, bit: 2 },
+  baron:  { label: "Van Berlo's Wheel", cost: 30, grips: [0, 1, 2, 3, 4, 5], wheel: true, bit: 28 },
 };
 const TRACK_COST = 5;
 // Internal instruction chars follow omsim's keyboard letters:
@@ -267,7 +268,7 @@ function analyzePuzzle(p) {
     const need = new Array(17).fill(0);
     p.products.forEach((prod, j) => { for (const at of prod.atoms) need[at.el] += pmv[j]; });
     const needAtoms = need.reduce((x, y) => x + y, 0);
-    const cap = Math.min(80, needAtoms * 2 + 6);
+    const cap = Math.max(80, needAtoms * 2 + 6);
     // grow the total number of reagent atoms; the first total with a balanced recipe is the cheapest
     for (let T = 1; T <= cap && !best && Date.now() - t0 < 1500; T++) {
       const rec = (gi, left) => {
@@ -444,13 +445,14 @@ function initState(rt, opts) {
     ev: opts.events ? {} : null,
     producing: [], // conversion-glyph outputs between the two half-cycles
   };
+  mountWheels(rt, st);
   spawnInputs(rt, st);
   markArmArea(rt, st);
   return st;
 }
 function cloneState(st) {
   const atoms = new Map(), remap = new Map();
-  for (const [k, a] of st.atoms) { const b = { id: a.id, u: a.u, v: a.v, el: a.el, b: a.b, t: a.t, g: a.g }; atoms.set(k, b); remap.set(a, b); }
+  for (const [k, a] of st.atoms) { const b = { id: a.id, u: a.u, v: a.v, el: a.el, b: a.b, t: a.t, g: a.g, wheel: a.wheel }; atoms.set(k, b); remap.set(a, b); }
   return {
     cycle: st.cycle, atoms, nextId: st.nextId, err: null, errAt: null, done: st.done,
     arms: st.arms.map((s) => ({ u: s.u, v: s.v, rot: s.rot, len: s.len, trackIdx: s.trackIdx, grabbing: s.grabbing, held: s.held.map((h) => (h ? remap.get(h) : null)) })),
@@ -462,6 +464,20 @@ function atomAt(st, u, v) { return st.atoms.get(hexKey(u, v)); }
 function fail(st, msg, u, v) { if (!st.err) { st.err = msg; st.errAt = u == null ? null : [u, v]; } }
 function mark(st, u, v) { if (st.area) st.area.add(hexKey(u, v)); }
 
+// Van Berlo's wheel holds six atoms for good. Only a glyph of duplication can see them, as its source.
+function mountWheels(rt, st) {
+  rt.arms.forEach((arm, i) => {
+    if (!arm.def.wheel) return;
+    const s = st.arms[i];
+    s.grabbing = true;
+    [EL.SALT, EL.WATER, EL.AIR, EL.SALT, EL.FIRE, EL.EARTH].forEach((el, gi) => {
+      const [u, v] = gripPos(arm, s, gi);
+      const a = { id: st.nextId++, u, v, el, b: 0, t: 0, g: 1, wheel: true };
+      st.atoms.set(hexKey(u, v), a); mark(st, u, v);
+      s.held[gi] = a;
+    });
+  });
+}
 function spawnInputs(rt, st) {
   for (const inp of rt.inputs) {
     let free = true;
@@ -516,7 +532,7 @@ function applyGlyphs(rt, st, half) {
     }
     st.producing = [];
   }
-  const at = (c) => atomAt(st, c[0], c[1]);
+  const at = (c) => { const a = atomAt(st, c[0], c[1]); return a && !a.wheel ? a : undefined; };
   for (const g of rt.glyphs) {
     const C = g.cells;
     switch (g.type) {
@@ -541,7 +557,7 @@ function applyGlyphs(rt, st, half) {
         break;
       }
       case 'calc': { const a = at(C[0]); if (a && isCardinal(a.el)) { a.el = EL.SALT; evt(st, 'calc'); } break; }
-      case 'dup': { const a = at(C[0]), b = at(C[1]); if (a && b && isCardinal(a.el) && b.el === EL.SALT) { b.el = a.el; evt(st, 'dup'); } break; }
+      case 'dup': { const a = atomAt(st, C[0][0], C[0][1]), b = at(C[1]); if (a && b && isCardinal(a.el) && b.el === EL.SALT) { b.el = a.el; evt(st, 'dup'); } break; }
       case 'proj': {
         const q = at(C[0]), m = at(C[1]);
         if (q && m && q.el === EL.QS && !q.b && !q.t && !q.g && isMetal(m.el) && m.el !== EL.GOLD) { removeAtom(st, q); m.el -= 1; evt(st, 'proj'); }
@@ -574,7 +590,7 @@ function consumeOutputs(rt, st) {
   rt.outputs.forEach((o, i) => {
     const c = o.cells[0];
     const a = atomAt(st, c.u, c.v);
-    if (!a) return;
+    if (!a || a.wheel) return;
     const comp = component(st, a);
     if (comp.length !== o.cells.length) return;
     for (const x of comp) {
@@ -606,12 +622,13 @@ function grabPhase(rt, st, override) {
   for (let i = 0; i < rt.arms.length; i++) {
     const c = instFor(rt, st, i, override);
     const s = st.arms[i], arm = rt.arms[i];
+    if (arm.def.wheel) continue;
     if (c === 'f' && !s.grabbing) {
       s.grabbing = true;
       for (let gi = 0; gi < arm.grips.length; gi++) {
         const [u, v] = gripPos(arm, s, gi);
         const a = atomAt(st, u, v);
-        if (a) { a.g++; s.held[gi] = a; }
+        if (a && !a.wheel) { a.g++; s.held[gi] = a; }
       }
     } else if (c === 'r' && s.grabbing) {
       s.grabbing = false;
