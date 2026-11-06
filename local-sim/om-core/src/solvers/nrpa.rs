@@ -14,6 +14,8 @@ struct Frame { pol: Policy, best: Res, i: usize }
 pub struct Nrpa {
     pub base: Base,
     level: usize, n: usize, alpha: f64, max_depth: usize,
+    /// v2: the policy keys on distance to the goal, not on time, so long programs share what they learn; tracks; v4 planner
+    v2: bool,
     stack: Vec<Frame>,
     playouts: u64, solved_playouts: u64, runs: u64, warm_starts: u64,
     planner: Option<Planner>, planner_gave_up: bool, phase: &'static str,
@@ -21,21 +23,25 @@ pub struct Nrpa {
 fn neg() -> Res { Res { score: f64::NEG_INFINITY, seq: vec![] } }
 
 impl Nrpa {
-    pub fn new(p: &Puzzle, seed: u32) -> Nrpa {
-        Nrpa { base: Base::new(p, seed), level: 3, n: 24, alpha: 1.0, max_depth: 36, stack: vec![], playouts: 0, solved_playouts: 0, runs: 0, warm_starts: 0, planner: None, planner_gave_up: false, phase: "searching" }
+    pub fn new(p: &Puzzle, seed: u32, v2: bool) -> Nrpa {
+        Nrpa { base: Base::new(p, seed), level: 3, n: 24, alpha: 1.0, max_depth: if v2 { 160 } else { 36 }, v2, stack: vec![], playouts: 0, solved_playouts: 0, runs: 0, warm_starts: 0, planner: None, planner_gave_up: false, phase: "searching" }
     }
+    /// Where a step sits for the policy.
+    fn slot(&self, ctx: &CycleCtx, st: &State, mask: u32, t: usize) -> usize { if self.v2 { ctx.heur(st, mask).round() as usize } else { t } }
     fn playout(&mut self, pol: &Policy) -> Res {
         self.playouts += 1;
         let mut seq = vec![];
-        let Some(mut sol) = sample_hub_layout(&self.base.p, &self.base.an, &mut self.base.rng, Some(pol), Some(&mut seq), None, false) else { return Res { score: -1e9, seq } };
+        let Some(mut sol) = sample_hub_layout(&self.base.p, &self.base.an, &mut self.base.rng, Some(pol), Some(&mut seq), None, self.v2) else { return Res { score: -1e9, seq } };
         let Some(ctx) = CycleCtx::new(&self.base.p, &sol) else { return Res { score: -1e9, seq } };
         let mut st = ctx.s0.clone();
         let mut path = String::new();
         let mut min_h = ctx.heur(&st, 0);
         let mut seen_mask = 0u32;
+        let mut mask = 0u32;
         for t in 0..self.max_depth {
             let g = st.arms[0].grabbing as u8;
-            let mut cands: Vec<(String, u8)> = ctx.acts(&st).into_iter().map(|a| (format!("S:{t}:{g}:{}", a as char), a)).collect();
+            let at = self.slot(&ctx, &st, mask, t);
+            let mut cands: Vec<(String, u8)> = ctx.acts(&st).into_iter().map(|a| (format!("S:{at}:{g}:{}", a as char), a)).collect();
             let mut next = None;
             while !cands.is_empty() {
                 let (code, a) = choose(&cands, Some(pol), &mut self.base.rng, None, None);
@@ -45,7 +51,7 @@ impl Nrpa {
             }
             let Some(n) = next else { break };
             st = n;
-            let mask = ctx.mask(&st);
+            mask = ctx.mask(&st);
             if mask == ctx.full && board_key(&st) == ctx.key0 {
                 sol.arms[0].tape = path;
                 let ev = self.base.eval(&sol);
@@ -59,17 +65,21 @@ impl Nrpa {
     }
     /// The decision sequence a playout would have made to build `sol` (for policy warm starts).
     fn seq_for(&mut self, sol: &Solution) -> Option<Vec<Decision>> {
-        if sol.arms.len() != 1 || sol.arms[0].tape.bytes().any(|c| !b"adqewsfr".contains(&c)) { return None; }
+        let tape_ok: &[u8] = if self.v2 { b"adqewsfrgt" } else { b"adqewsfr" };
+        if sol.arms.len() != 1 || sol.arms[0].tape.bytes().any(|c| !tape_ok.contains(&c)) { return None; }
         let mut seq = vec![];
-        let lay = sample_hub_layout(&self.base.p, &self.base.an, &mut self.base.rng, None, Some(&mut seq), Some(sol), false)?;
+        let lay = sample_hub_layout(&self.base.p, &self.base.an, &mut self.base.rng, None, Some(&mut seq), Some(sol), self.v2)?;
         let ctx = CycleCtx::new(&self.base.p, &lay)?;
         let mut st = ctx.s0.clone();
+        let mut mask = 0u32;
         for (t, c) in sol.arms[0].tape.bytes().enumerate() {
             let g = st.arms[0].grabbing as u8;
+            let at = self.slot(&ctx, &st, mask, t);
             let legal = ctx.acts(&st);
             if !legal.contains(&c) { return None; }
-            seq.push(Decision { code: format!("S:{t}:{g}:{}", c as char), legal: legal.iter().map(|&a| format!("S:{t}:{g}:{}", a as char)).collect() });
+            seq.push(Decision { code: format!("S:{at}:{g}:{}", c as char), legal: legal.iter().map(|&a| format!("S:{at}:{g}:{}", a as char)).collect() });
             st = ctx.apply(&st, c);
+            mask = ctx.mask(&st);
             if st.err.is_some() { return None; }
         }
         Some(seq)
@@ -90,14 +100,16 @@ impl Nrpa {
     }
     fn work(&mut self) {
         if self.stack.is_empty() {
-            // after a fruitless run, borrow a seed from an embedded A* planner (up to ~6 s of planning)
+            // after a fruitless run, borrow a seed from an embedded planner (up to ~6 s, or 60 s in v2)
             if self.base.best.is_none() && self.runs >= 1 && !self.planner_gave_up {
                 let seed = self.base.rng.int(1 << 30) as u32;
                 let p = self.base.p.clone();
-                let pl = self.planner.get_or_insert_with(|| Planner::new(&p, seed, Version::V2));
+                let v = if self.v2 { Version::V4 } else { Version::V2 };
+                let limit = if self.v2 { 60000.0 } else { 6000.0 };
+                let pl = self.planner.get_or_insert_with(|| Planner::new(&p, seed, v));
                 self.phase = "seeding";
                 pl.iterate(20.0);
-                if pl.base.best.is_none() && pl.base.elapsed < 6000.0 { return; }
+                if pl.base.best.is_none() && pl.base.elapsed < limit { return; }
                 match pl.base.best.clone() { None => self.planner_gave_up = true, Some(b) => { self.base.record(&b.sol, b.score, "planner warm start"); self.warm_starts += 1; } }
             }
             self.start_run();

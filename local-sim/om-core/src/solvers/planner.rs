@@ -2,6 +2,7 @@
 //! makes every product once and returns the board to its start state (a cyclic, steady-state program).
 
 use super::layout::*;
+use super::width::{random_spine, staged_machine};
 use super::*;
 use crate::geom::*;
 use crate::sim::*;
@@ -131,7 +132,7 @@ pub fn plan_cycle(p: &Puzzle, sol: &Solution, budget: u64, w: f64, max_depth: u3
 
 // ---------------------------------------------------------------- the solver
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Version { V1, V2, V3 }
+pub enum Version { V1, V2, V3, V4 }
 
 pub struct Planner {
     pub base: Base,
@@ -143,17 +144,24 @@ pub struct Planner {
     tracks: bool,
     max_depth: u32,
     track_p: f64,
+    /// v4: plan in stages on spine layouts part of the time, for programs too long for A*
+    staged: bool,
+    stations: usize,
+    stage_budget: u64,
+    top: i32,
+    why: FxHashMap<&'static str, u64>,
     layouts: u64, plans: u64, expansions: u64, learned_n: u64, policy_updates: u64,
 }
 impl Planner {
     pub fn new(p: &Puzzle, seed: u32, v: Version) -> Planner {
         let base = Base::new(p, seed);
-        let mut pl = Planner { base, pool: vec![], budget: 1500, fails: 0, lpol: Policy::default(), learned: v != Version::V1, tracks: v == Version::V3, max_depth: if v == Version::V3 { 64 } else { 44 }, track_p: 0.6, layouts: 0, plans: 0, expansions: 0, learned_n: 0, policy_updates: 0 };
-        if v == Version::V3 {
+        let mut pl = Planner { base, pool: vec![], budget: 1500, fails: 0, lpol: Policy::default(), learned: v != Version::V1, tracks: matches!(v, Version::V3 | Version::V4), max_depth: if v == Version::V1 || v == Version::V2 { 44 } else { 64 }, track_p: 0.6, staged: v == Version::V4, stations: 0, stage_budget: 2000, top: 0, why: Default::default(), layouts: 0, plans: 0, expansions: 0, learned_n: 0, policy_updates: 0 };
+        if pl.tracks {
             // stations the recipe needs; one ring around one arm holds 6
             let an = &pl.base.an;
             let mut n = an.reagents_used.len() + p.products.len();
             for g in ALL_GLYPHS { if an.need(g) { n += g.cells().len().min(2); } }
+            pl.stations = n;
             pl.track_p = if n > 6 { 0.6 } else { 0.12 };
             if n <= 6 { pl.lpol.insert("T:0".into(), 2.0); } else { pl.lpol.insert("T:2".into(), 0.6); pl.lpol.insert("T:3".into(), 0.6); }
         }
@@ -184,7 +192,26 @@ impl Planner {
         let len = if rng.chance(0.5) { a.len } else { 0 };
         hub_layout(p, an, rng, Some(a.kind), len, a.track.as_ref().map_or(0, |t| t.hexes.len()))
     }
+    fn work_staged(&mut self) {
+        self.layouts += 1;
+        let (p, an) = (self.base.p.clone(), self.base.an.clone());
+        let sol = if self.base.rng.chance(0.5) { random_spine(&p, &an, &mut self.base.rng, self.stations) } else { hub_layout(&p, &an, &mut self.base.rng, None, 0, 0) };
+        let Some(sol) = sol else { return };
+        let (found, gen, top, why) = staged_machine(&p, &an, &sol, self.stage_budget, 600);
+        self.top = self.top.max(top);
+        *self.why.entry(why).or_insert(0) += 1;
+        self.expansions += gen;
+        self.base.evals += gen;
+        let Some((s, _)) = found else {
+            self.fails += 1;
+            if self.fails > 30 && self.stage_budget < 200_000 { self.stage_budget = self.stage_budget * 3 / 2; self.fails = 0; }
+            return;
+        };
+        self.fails = 0; self.plans += 1;
+        self.consider(s);
+    }
     fn work(&mut self) {
+        if self.staged && self.base.rng.chance(if self.base.best.is_none() { 0.8 } else { 0.3 }) { return self.work_staged(); }
         let mut seq: Vec<Decision> = vec![];
         let mut used_seq = false;
         let r = self.base.rng.next_f64();
@@ -227,7 +254,7 @@ impl Planner {
             let mut t = sol.clone(); t.glyphs.remove(i);
             if let Some(s2) = self.base.eval(&t).score { if s2.sum < score.sum { sol = t; score = s2; } }
         }
-        if !self.pool.iter().any(|(s, sc)| sc.sum == score.sum && *s == sol) {
+        if sol.arms.len() == 1 && !self.pool.iter().any(|(s, sc)| sc.sum == score.sum && *s == sol) {
             self.pool.push((sol.clone(), score));
             self.pool.sort_by_key(|x| x.1.sum);
             self.pool.truncate(16);
@@ -246,6 +273,6 @@ impl Solver for Planner {
         Some(r)
     }
     fn progress(&self) -> serde_json::Value {
-        serde_json::json!({ "evals": self.base.evals, "layouts": self.layouts, "plans": self.plans, "expansions": self.expansions, "budget": self.budget, "learned": self.learned_n, "policyUpdates": self.policy_updates })
+        serde_json::json!({ "evals": self.base.evals, "layouts": self.layouts, "plans": self.plans, "expansions": self.expansions, "budget": self.budget, "learned": self.learned_n, "policyUpdates": self.policy_updates, "stageBudget": self.stage_budget, "top": self.top, "staged": self.why })
     }
 }

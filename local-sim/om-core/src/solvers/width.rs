@@ -14,7 +14,7 @@ use super::*;
 use crate::geom::*;
 use crate::sim::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 
 type Plan = Vec<(u8, u8)>;
 const REACTIONS: [GlyphType; 8] = [GlyphType::Unbonder, GlyphType::Calc, GlyphType::Dup, GlyphType::Proj, GlyphType::Purif, GlyphType::Anim, GlyphType::Disp, GlyphType::Unif];
@@ -176,6 +176,78 @@ fn search(cx: &mut Ctx, budget: u64) -> (Option<Plan>, u64, i32) {
         }
     }
     (None, gen, top)
+}
+
+/// Serialized width search (Lipovetzky & Geffner 2012): a breadth-first novelty search that commits to the first state
+/// gaining a landmark and starts again from there. It forgets everything between stages, so plan length is limited
+/// by `max_len` and not by memory, at the price of dead ends after a bad commitment.
+fn staged(cx: &mut Ctx, stage_budget: u64, max_len: usize) -> (Option<Plan>, u64, i32) {
+    let mut cur = cx.s0.clone();
+    let mut level = cx.progress(&cur);
+    let mut plan: Plan = vec![];
+    let mut gen = 0u64;
+    let n_arms = cx.rt.arms.len();
+    while plan.len() < max_len {
+        let mut nodes = vec![Nd { parent: 0, arm: 0, act: 0, st: Some(cur.clone()) }];
+        let mut queue = VecDeque::from([0u32]);
+        let (mut seen, mut nov): (FxHashSet<u64>, FxHashSet<u64>) = Default::default();
+        seen.insert(cx.key(&cur));
+        let path = |nodes: &[Nd], mut i: usize| { let mut v = vec![]; while i != 0 { v.push((nodes[i].arm, nodes[i].act)); i = nodes[i].parent as usize; } v.reverse(); v };
+        let (mut spent, mut next) = (0u64, None);
+        'stage: while let Some(idx) = queue.pop_front() {
+            if spent >= stage_budget { break; }
+            let st = nodes[idx as usize].st.take().unwrap();
+            for arm in 0..n_arms {
+                for act in arm_acts(&cx.rt, &st, arm) {
+                    let n = cx.apply(&st, arm, act);
+                    spent += 1;
+                    if n.err.is_some() { continue; }
+                    let bonded = n.ev.as_ref().zip(st.ev.as_ref()).map_or(false, |(a, b)| a[GlyphType::Bonder.idx()] > b[GlyphType::Bonder.idx()] || a[GlyphType::Triplex.idx()] > b[GlyphType::Triplex.idx()]);
+                    if cx.dead(&n, act, bonded) { continue; }
+                    if cx.closes(&n) {
+                        plan.extend(path(&nodes, idx as usize));
+                        plan.push((arm as u8, act));
+                        return (Some(plan), gen + spent, level);
+                    }
+                    if !seen.insert(cx.key(&n)) { continue; }
+                    let l = cx.progress(&n);
+                    if l > level {
+                        plan.extend(path(&nodes, idx as usize));
+                        plan.push((arm as u8, act));
+                        next = Some((n, l));
+                        break 'stage;
+                    }
+                    if novelty(&mut nov, &n, 0) > 2 { continue; }
+                    nodes.push(Nd { parent: idx, arm: arm as u8, act, st: Some(n) });
+                    queue.push_back(nodes.len() as u32 - 1);
+                }
+            }
+        }
+        gen += spent;
+        let Some((n, l)) = next else { return (None, gen, level) };
+        cur = n;
+        level = l;
+    }
+    (None, gen, level)
+}
+/// Plan a layout in stages and schedule the plan; the working machine and the states generated.
+pub fn staged_machine(p: &Puzzle, an: &Analysis, sol: &Solution, stage_budget: u64, max_len: usize) -> (Option<(Solution, Score)>, u64, i32, &'static str) {
+    let Some(mut cx) = Ctx::new(p, an, sol) else { return (None, 0, 0, "no compile") };
+    let (plan, gen, top) = staged(&mut cx, stage_budget, max_len);
+    let Some(mut plan) = plan else { return (None, gen, top, "stuck") };
+    shorten(&cx, &mut plan, 6000, deadline(25.0));
+    let Some((mut s, _)) = compress(p, sol, &plan, deadline(40.0)) else { return (None, gen, top, "plan does not run") };
+    trim(&mut s);
+    let sc = evaluate(p, &s, EvalOpts::default()).score;
+    (sc.map(|c| (s, c)), gen, top, "ok")
+}
+/// A random spine layout for this puzzle.
+pub fn random_spine(p: &Puzzle, an: &Analysis, rng: &mut Rng, stations: usize) -> Option<Solution> {
+    let cands = shapes(an, stations);
+    if cands.is_empty() { return None; }
+    let (_, sh) = choose(&cands, None, rng, None, None);
+    let arms = make_arms(an, rng, sh);
+    spine_layout(p, an, rng, arms)
 }
 
 /// Plan neighbourhood graph search (Nakhost & Müller 2010): expand breadth-first around every state of the
