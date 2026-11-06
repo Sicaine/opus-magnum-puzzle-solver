@@ -318,6 +318,7 @@ fn verify(args: &[String]) {
     walk(&repo, &mut files);
     if let Some(o) = arg(args, "--only") { files.retain(|f| f.to_string_lossy().contains(&o)); }
     let trace = args.iter().any(|a| a == "--trace");
+    let max_examples = if args.iter().any(|a| a == "--all") { usize::MAX } else { 12 };
     files.sort(); files.truncate(limit);
     println!("verify: {} records under {}", files.len(), repo.display());
     #[derive(Default)] struct Tally { total: usize, skipped: BTreeMap<String, usize>, exact: usize, cyc_cost_ok_area_off: usize, mismatch: usize, failed: BTreeMap<String, usize>, area_diff: Vec<i64>, examples: Vec<String> }
@@ -365,13 +366,13 @@ fn verify(args: &[String]) {
                         else if c_ok && g_ok { t.cyc_cost_ok_area_off += 1; t.area_diff.push(s.area as i64 - a_rec); }
                         else {
                             t.mismatch += 1;
-                            if t.examples.len() < 12 { t.examples.push(format!("{} {}: ours {}c {}g {}a, record {}c {}g {}a", sf.puzzle, dp, s.cycles, s.cost, s.area, cycles, sc["cost"], a_rec)); }
+                            if t.examples.len() < max_examples { t.examples.push(format!("{} {}: ours {}c {}g {}a, record {}c {}g {}a", sf.puzzle, dp, s.cycles, s.cost, s.area, cycles, sc["cost"], a_rec)); }
                         }
                     }
                     None => {
                         let e = r.err.unwrap_or_default();
                         *t.failed.entry(e.clone()).or_default() += 1;
-                        if t.examples.len() < 12 { t.examples.push(format!("{} {}: FAILED at cycle {}: {}", sf.puzzle, dp, r.cycles, e)); }
+                        if t.examples.len() < max_examples { t.examples.push(format!("{} {}: FAILED at cycle {}: {}", sf.puzzle, dp, r.cycles, e)); }
                     }
                 }
             });

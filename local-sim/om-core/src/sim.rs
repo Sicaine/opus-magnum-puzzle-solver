@@ -46,6 +46,8 @@ pub struct RtOutput { pub cells: Vec<Cell>, pub map: FxHashMap<u32, Cell>, pub i
 #[derive(Clone, Debug)]
 pub struct Runtime {
     pub arms: Vec<RtArm>, pub glyphs: Vec<RtGlyph>, pub inputs: Vec<Vec<Cell>>, pub outputs: Vec<RtOutput>,
+    /// per input: one cell of each disconnected part, when it has several
+    pub rings: Vec<Vec<usize>>,
     pub footprint: Vec<u32>, pub target: u32, pub period: i32,
 }
 
@@ -85,8 +87,28 @@ pub fn expand_tape(arm: &ArmPart) -> (Vec<u8>, i32) {
 #[derive(Default, Clone, Copy)]
 pub struct CompileOpts { pub allow_empty: bool, pub partial: bool }
 
+/// One cell per bonded part of a molecule that has several. Such parts are held together by invisible links.
+fn disjoint_ring(cells: &[Cell]) -> Vec<usize> {
+    let mut seen = vec![false; cells.len()];
+    let mut ring = vec![];
+    for i in 0..cells.len() {
+        if seen[i] { continue; }
+        seen[i] = true;
+        ring.push(i);
+        let mut stack = vec![i];
+        while let Some(k) = stack.pop() {
+            let c = cells[k];
+            for d in 0..6 {
+                if c.b & (1 << d) == 0 && tri_dir(c.t, d) == 0 { continue; }
+                let (u, v) = (c.u + DIRS[d].0, c.v + DIRS[d].1);
+                if let Some(j) = cells.iter().position(|x| x.u == u && x.v == v) { if !seen[j] { seen[j] = true; stack.push(j); } }
+            }
+        }
+    }
+    if ring.len() > 1 { ring } else { vec![] }
+}
 pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime, String> {
-    let mut rt = Runtime { arms: vec![], glyphs: vec![], inputs: vec![], outputs: vec![], footprint: vec![], target: 6 * p.output_scale.max(1), period: 0 };
+    let mut rt = Runtime { arms: vec![], glyphs: vec![], inputs: vec![], rings: vec![], outputs: vec![], footprint: vec![], target: 6 * p.output_scale.max(1), period: 0 };
     let mut occ: FxHashMap<u32, i32> = FxHashMap::default(); // tag: -1 part, >=0 track of arm i
     fn claim(occ: &mut FxHashMap<u32, i32>, u: i32, v: i32, tag: i32, rt: &mut Runtime) -> Result<(), String> {
         let k = hex_key(u, v);
@@ -97,6 +119,7 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
         let mol = p.reagents.get(inp.idx).ok_or("bad reagent index")?;
         let cells = place_molecule(mol, inp.u, inp.v, inp.rot);
         for c in &cells { claim(&mut occ, c.u, c.v, -1, &mut rt)?; }
+        rt.rings.push(disjoint_ring(&cells));
         rt.inputs.push(cells);
     }
     for (i, o) in sol.outputs.iter().enumerate() {
@@ -155,7 +178,7 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
 // ---------------------------------------------------------------- state
 pub const NO_ATOM: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug)]
-pub struct Atom { pub id: u32, pub u: i32, pub v: i32, pub el: u8, pub b: u8, pub t: u32, pub g: u8, pub alive: bool, pub wheel: bool }
+pub struct Atom { pub id: u32, pub u: i32, pub v: i32, pub el: u8, pub b: u8, pub t: u32, pub g: u8, pub alive: bool, pub wheel: bool, pub link: u32 }
 #[derive(Clone, Debug)]
 pub struct ArmState { pub u: i32, pub v: i32, pub rot: i32, pub len: i32, pub track_idx: i32, pub grabbing: bool, pub held: [u32; 6] }
 
@@ -203,7 +226,7 @@ impl State {
     fn fail(&mut self, msg: &str, u: i32, v: i32) { if self.err.is_none() { self.err = Some(msg.to_string()); self.err_at = Some((u, v)); } }
     fn evt(&mut self, g: GlyphType) { if let Some(e) = self.ev.as_mut() { e[g.idx()] += 1; } }
     fn insert_atom(&mut self, u: i32, v: i32, el: u8, b: u8, t: u32) {
-        let a = Atom { id: self.next_id, u, v, el, b, t, g: 0, alive: true, wheel: false };
+        let a = Atom { id: self.next_id, u, v, el, b, t, g: 0, alive: true, wheel: false, link: NO_ATOM };
         self.next_id += 1;
         let slot = if let Some(s) = self.free.pop() { self.atoms[s as usize] = a; s } else { self.atoms.push(a); (self.atoms.len() - 1) as u32 };
         self.grid.insert(hex_key(u, v), slot);
@@ -234,9 +257,14 @@ impl State {
         }
     }
     fn spawn_inputs(&mut self, rt: &Runtime) {
-        for cells in &rt.inputs {
+        for (cells, ring) in rt.inputs.iter().zip(&rt.rings) {
             if cells.iter().any(|c| self.grid.contains_key(&hex_key(c.u, c.v))) { continue; }
             for c in cells { self.insert_atom(c.u, c.v, c.el, c.b, c.t); }
+            for (k, &i) in ring.iter().enumerate() {
+                let (a, b) = (cells[i], cells[ring[(k + 1) % ring.len()]]);
+                let (x, y) = (self.at(a.u, a.v).unwrap(), self.at(b.u, b.v).unwrap());
+                self.atoms[x as usize].link = y;
+            }
         }
     }
     fn mark_arm_area(&mut self, rt: &Runtime) {
@@ -257,6 +285,7 @@ impl State {
         while i < out.len() {
             let a = self.atoms[out[i] as usize];
             i += 1;
+            if a.link != NO_ATOM && !out.contains(&a.link) { out.push(a.link); }
             if a.b == 0 && a.t == 0 { continue; }
             for d in 0..6 {
                 if a.b & (1 << d) == 0 && tri_dir(a.t, d) == 0 { continue; }
@@ -305,7 +334,7 @@ impl State {
         for g in &rt.glyphs {
             let c = &g.cells;
             let at = |s: &State, i: usize| s.at(c[i].0, c[i].1).filter(|&x| !s.atoms[x as usize].wheel);
-            let is_free = |s: &State, x: Option<u32>| x.map_or(false, |x| { let a = s.atoms[x as usize]; a.b == 0 && a.t == 0 && a.g == 0 });
+            let is_free = |s: &State, x: Option<u32>| x.map_or(false, |x| { let a = s.atoms[x as usize]; a.b == 0 && a.t == 0 && a.g == 0 && a.link == NO_ATOM });
             let el = |s: &State, x: u32| s.atoms[x as usize].el;
             match g.kind {
                 G::Bonder => { if let (Some(a), Some(b)) = (at(self, 0), at(self, 1)) { self.add_bond(a, b, g.d, 0); } }
@@ -328,6 +357,8 @@ impl State {
                         let aa = self.atoms[a as usize];
                         if aa.b & (1 << d) != 0 || tri_dir(aa.t, d) != 0 {
                             self.evt(G::Unbonder);
+                            // breaking any bond also breaks the molecule's invisible links
+                            for x in self.component(a) { self.atoms[x as usize].link = NO_ATOM; }
                             self.atoms[a as usize].b &= !(1 << d); self.atoms[b as usize].b &= !(1 << e);
                             self.atoms[a as usize].t &= !(7 << (3 * d)); self.atoms[b as usize].t &= !(7 << (3 * e));
                         }
@@ -342,7 +373,7 @@ impl State {
                 G::Proj => {
                     if let (Some(q), Some(m)) = (at(self, 0), at(self, 1)) {
                         let (qa, me) = (self.atoms[q as usize], el(self, m));
-                        if qa.el == QS && qa.b == 0 && qa.t == 0 && qa.g == 0 && is_metal(me) && me != GOLD { self.remove_atom(q); self.atoms[m as usize].el -= 1; self.evt(G::Proj); }
+                        if qa.el == QS && qa.b == 0 && qa.t == 0 && qa.g == 0 && qa.link == NO_ATOM && is_metal(me) && me != GOLD { self.remove_atom(q); self.atoms[m as usize].el -= 1; self.evt(G::Proj); }
                     }
                 }
                 G::Disposal => { if let Some(a) = at(self, 0) { if is_free(self, Some(a)) { self.remove_atom(a); self.evt(G::Disposal); } } }

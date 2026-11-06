@@ -399,6 +399,24 @@ function expandTape(arm, def) {
   return { tape: out.slice(s, e), lead: s };
 }
 
+// One cell per bonded part of a molecule that has several. Such parts are held together by invisible links.
+function disjointRing(cells) {
+  const seen = new Set(), ring = [];
+  cells.forEach((c0, i) => {
+    if (seen.has(i)) return;
+    seen.add(i); ring.push(i);
+    const stack = [i];
+    while (stack.length) {
+      const c = cells[stack.pop()];
+      for (let d = 0; d < 6; d++) {
+        if (!(c.b & (1 << d)) && !triDir(c.t, d)) continue;
+        const j = cells.findIndex((x) => x.u === c.u + DIRS[d][0] && x.v === c.v + DIRS[d][1]);
+        if (j >= 0 && !seen.has(j)) { seen.add(j); stack.push(j); }
+      }
+    }
+  });
+  return ring.length > 1 ? ring : [];
+}
 function compileSolution(puzzle, sol, opts) {
   opts = opts || {};
   const rt = { puzzle, err: null, arms: [], glyphs: [], inputs: [], outputs: [], footprint: [], target: 6 * (puzzle.outputScale || 1), period: 0 };
@@ -413,7 +431,7 @@ function compileSolution(puzzle, sol, opts) {
     if (!mol) { rt.err = 'bad reagent index'; return rt; }
     const cells = placeMolecule(mol, inp.u, inp.v, inp.rot);
     for (const c of cells) if (!claim(c.u, c.v, 'in')) return rt;
-    rt.inputs.push({ cells });
+    rt.inputs.push({ cells, ring: disjointRing(cells) });
   }
   for (const o of sol.outputs) {
     const mol = puzzle.products[o.idx];
@@ -500,7 +518,8 @@ function initState(rt, opts) {
 }
 function cloneState(st) {
   const atoms = new Map(), remap = new Map();
-  for (const [k, a] of st.atoms) { const b = { id: a.id, u: a.u, v: a.v, el: a.el, b: a.b, t: a.t, g: a.g, wheel: a.wheel }; atoms.set(k, b); remap.set(a, b); }
+  for (const [k, a] of st.atoms) { const b = { id: a.id, u: a.u, v: a.v, el: a.el, b: a.b, t: a.t, g: a.g, wheel: a.wheel, link: a.link }; atoms.set(k, b); remap.set(a, b); }
+  for (const a of atoms.values()) if (a.link) a.link = remap.get(a.link);
   return {
     cycle: st.cycle, atoms, nextId: st.nextId, err: null, errAt: null, done: st.done,
     arms: st.arms.map((s) => ({ u: s.u, v: s.v, rot: s.rot, len: s.len, trackIdx: s.trackIdx, grabbing: s.grabbing, held: s.held.map((h) => (h ? remap.get(h) : null)) })),
@@ -533,6 +552,10 @@ function spawnInputs(rt, st) {
     for (const c of inp.cells) if (st.atoms.has(hexKey(c.u, c.v))) { free = false; break; }
     if (!free) continue;
     for (const c of inp.cells) { st.atoms.set(hexKey(c.u, c.v), { id: st.nextId++, u: c.u, v: c.v, el: c.el, b: c.b, t: c.t, g: 0 }); mark(st, c.u, c.v); }
+    inp.ring.forEach((i, k) => {
+      const a = inp.cells[i], b = inp.cells[inp.ring[(k + 1) % inp.ring.length]];
+      atomAt(st, a.u, a.v).link = atomAt(st, b.u, b.v);
+    });
   }
 }
 function markArmArea(rt, st) {
@@ -550,6 +573,7 @@ function component(st, start) {
   const out = [start], seen = new Set([start]);
   for (let i = 0; i < out.length; i++) {
     const a = out[i];
+    if (a.link && !seen.has(a.link)) { seen.add(a.link); out.push(a.link); }
     if (!a.b && !a.t) continue;
     for (let d = 0; d < 6; d++) {
       if (!(a.b & (1 << d)) && !triDir(a.t, d)) continue;
@@ -562,7 +586,7 @@ function component(st, start) {
 function removeAtom(st, a) { st.atoms.delete(hexKey(a.u, a.v)); }
 
 const evt = (st, k) => { if (st.ev) st.ev[k] = (st.ev[k] || 0) + 1; };
-const free = (a) => a && !a.b && !a.t && !a.g; // conversion glyphs only see unbonded, ungrabbed atoms
+const free = (a) => a && !a.b && !a.t && !a.g && !a.link; // conversion glyphs only see unbonded, ungrabbed atoms
 // add a bond between atoms at cells p and q (q = p + direction d); kind 'n' normal or a triplex colour bit
 function addBond(st, a, b, d, colour) {
   const e = (d + 3) % 6;
@@ -602,17 +626,17 @@ function applyGlyphs(rt, st, half) {
       }
       case 'unbonder': {
         const a = at(C[0]), b = at(C[1]), d = g.d, e = (d + 3) % 6;
-        if (a && b && ((a.b & (1 << d)) || triDir(a.t, d))) { evt(st, 'unbonder'); a.b &= ~(1 << d); b.b &= ~(1 << e); a.t &= ~(7 << (3 * d)); b.t &= ~(7 << (3 * e)); }
+        if (a && b && ((a.b & (1 << d)) || triDir(a.t, d))) { evt(st, 'unbonder'); for (const x of component(st, a)) x.link = null; a.b &= ~(1 << d); b.b &= ~(1 << e); a.t &= ~(7 << (3 * d)); b.t &= ~(7 << (3 * e)); }
         break;
       }
       case 'calc': { const a = at(C[0]); if (a && isCardinal(a.el)) { a.el = EL.SALT; evt(st, 'calc'); } break; }
       case 'dup': { const a = atomAt(st, C[0][0], C[0][1]), b = at(C[1]); if (a && b && isCardinal(a.el) && b.el === EL.SALT) { b.el = a.el; evt(st, 'dup'); } break; }
       case 'proj': {
         const q = at(C[0]), m = at(C[1]);
-        if (q && m && q.el === EL.QS && !q.b && !q.t && !q.g && isMetal(m.el) && m.el !== EL.GOLD) { removeAtom(st, q); m.el -= 1; evt(st, 'proj'); }
+        if (q && m && q.el === EL.QS && !q.b && !q.t && !q.g && !q.link && isMetal(m.el) && m.el !== EL.GOLD) { removeAtom(st, q); m.el -= 1; evt(st, 'proj'); }
         break;
       }
-      case 'disposal': { const a = at(C[0]); if (a && !a.b && !a.t && !a.g) { removeAtom(st, a); evt(st, 'disposal'); } break; }
+      case 'disposal': { const a = at(C[0]); if (a && !a.b && !a.t && !a.g && !a.link) { removeAtom(st, a); evt(st, 'disposal'); } break; }
       case 'reject': {
         const a = at(C[0]), c = C[1];
         const free = !st.atoms.has(hexKey(c[0], c[1])) && !st.producing.some((p) => p.u === c[0] && p.v === c[1]);
@@ -626,10 +650,10 @@ function applyGlyphs(rt, st, half) {
         const consume = (list, outs) => { for (const a of list) removeAtom(st, a); for (const [c, el] of outs) st.producing.push({ u: c[0], v: c[1], el }); evt(st, g.type); };
         if (g.type === 'divide') {
           const a = at(C[0]);
-          if (a && !a.b && !a.t && !a.g && isMetal(a.el) && a.el !== EL.LEAD && outFree(C[1]) && outFree(C[2])) { const [x, y] = divisionLevels(12 - a.el); consume([a], [[C[1], 12 - x], [C[2], 12 - y]]); }
+          if (a && !a.b && !a.t && !a.g && !a.link && isMetal(a.el) && a.el !== EL.LEAD && outFree(C[1]) && outFree(C[2])) { const [x, y] = divisionLevels(12 - a.el); consume([a], [[C[1], 12 - x], [C[2], 12 - y]]); }
         } else if (g.type === 'prolif') {
           const m = atomAt(st, C[0][0], C[0][1]), q = at(C[1]);
-          if (m && isMetal(m.el) && q && !q.b && !q.t && !q.g && q.el === EL.QS && outFree(C[2])) consume([q], [[C[2], m.el]]);
+          if (m && isMetal(m.el) && q && !q.b && !q.t && !q.g && !q.link && q.el === EL.QS && outFree(C[2])) consume([q], [[C[2], m.el]]);
         } else if (g.type === 'purif') {
           const a = at(C[0]), b = at(C[1]);
           if (free(a) && free(b) && a.el === b.el && isMetal(a.el) && a.el !== EL.GOLD && outFree(C[2])) consume([a, b], [[C[2], a.el - 1]]);
