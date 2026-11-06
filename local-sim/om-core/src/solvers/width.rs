@@ -181,12 +181,13 @@ fn search(cx: &mut Ctx, budget: u64) -> (Option<Plan>, u64, i32) {
 /// Serialized width search (Lipovetzky & Geffner 2012): a breadth-first novelty search that commits to the first state
 /// gaining a landmark and starts again from there. It forgets everything between stages, so plan length is limited
 /// by `max_len` and not by memory, at the price of dead ends after a bad commitment.
-fn staged(cx: &mut Ctx, stage_budget: u64, max_len: usize) -> (Option<Plan>, u64, i32) {
+fn staged(cx: &mut Ctx, rng: &mut Rng, stage_budget: u64, max_len: usize) -> (Option<Plan>, u64, i32) {
     let mut cur = cx.s0.clone();
     let mut level = cx.progress(&cur);
     let mut plan: Plan = vec![];
     let mut gen = 0u64;
     let n_arms = cx.rt.arms.len();
+    let (mut commits, mut retries, mut top) = (vec![(cur.clone(), level, 0usize)], 8, level);
     while plan.len() < max_len {
         let mut nodes = vec![Nd { parent: 0, arm: 0, act: 0, st: Some(cur.clone()) }];
         let mut queue = VecDeque::from([0u32]);
@@ -198,7 +199,9 @@ fn staged(cx: &mut Ctx, stage_budget: u64, max_len: usize) -> (Option<Plan>, u64
             if spent >= stage_budget { break; }
             let st = nodes[idx as usize].st.take().unwrap();
             for arm in 0..n_arms {
-                for act in arm_acts(&cx.rt, &st, arm) {
+                let mut acts = arm_acts(&cx.rt, &st, arm);
+                rng.shuffle(&mut acts);
+                for act in acts {
                     let n = cx.apply(&st, arm, act);
                     spent += 1;
                     if n.err.is_some() { continue; }
@@ -207,7 +210,7 @@ fn staged(cx: &mut Ctx, stage_budget: u64, max_len: usize) -> (Option<Plan>, u64
                     if cx.closes(&n) {
                         plan.extend(path(&nodes, idx as usize));
                         plan.push((arm as u8, act));
-                        return (Some(plan), gen + spent, level);
+                        return (Some(plan), gen + spent, top);
                     }
                     if !seen.insert(cx.key(&n)) { continue; }
                     let l = cx.progress(&n);
@@ -224,16 +227,26 @@ fn staged(cx: &mut Ctx, stage_budget: u64, max_len: usize) -> (Option<Plan>, u64
             }
         }
         gen += spent;
-        let Some((n, l)) = next else { return (None, gen, level) };
+        let Some((n, l)) = next else {
+            // a commitment led nowhere: go back a few and take a different way
+            if retries == 0 { return (None, gen, top); }
+            retries -= 1;
+            for _ in 0..rng.range(1, 3) { if commits.len() > 1 { commits.pop(); } }
+            let c = commits.last().unwrap();
+            cur = c.0.clone(); level = c.1; plan.truncate(c.2);
+            continue;
+        };
+        commits.push((n.clone(), l, plan.len()));
         cur = n;
         level = l;
+        top = top.max(l);
     }
-    (None, gen, level)
+    (None, gen, top)
 }
 /// Plan a layout in stages and schedule the plan; the working machine and the states generated.
-pub fn staged_machine(p: &Puzzle, an: &Analysis, sol: &Solution, stage_budget: u64, max_len: usize) -> (Option<(Solution, Score)>, u64, i32, &'static str) {
+pub fn staged_machine(p: &Puzzle, an: &Analysis, rng: &mut Rng, sol: &Solution, stage_budget: u64, max_len: usize) -> (Option<(Solution, Score)>, u64, i32, &'static str) {
     let Some(mut cx) = Ctx::new(p, an, sol) else { return (None, 0, 0, "no compile") };
-    let (plan, gen, top) = staged(&mut cx, stage_budget, max_len);
+    let (plan, gen, top) = staged(&mut cx, rng, stage_budget, max_len);
     let Some(mut plan) = plan else { return (None, gen, top, "stuck") };
     shorten(&cx, &mut plan, 6000, deadline(25.0));
     let Some((mut s, _)) = compress(p, sol, &plan, deadline(40.0)) else { return (None, gen, top, "plan does not run") };

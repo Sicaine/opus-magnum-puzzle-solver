@@ -7,7 +7,7 @@
 //! The result does the same work on the same schedule, and `tighten` then shortens the shared period.
 //! Operators are chosen by a bandit on archive improvements. Every machine is checked by the simulator.
 
-use super::evo::Polisher;
+use super::evo::{neighbourhood, Polisher};
 use super::layout::*;
 use super::planner::{Planner, Version};
 use super::width::Width;
@@ -465,6 +465,18 @@ fn copies(sol: &Solution, c: (i32, i32), turns: &[i32], period: i32) -> Solution
     s
 }
 
+/// Hold on instead of dropping and grabbing again where the arm ends up in the same pose: every hand-off costs cycles.
+fn keep_hold(sol: &Solution, m: &Mach, ai: usize, i: usize) -> Option<Mach> {
+    let (poses, holds) = trace(&sol.arms[ai], &m.tapes[ai])?;
+    let (a, b) = (holds.get(i)?, holds.get(i + 1)?);
+    if a.to != b.from || !poses[a.t1].same(&poses[b.t0]) { return None; }
+    let mut n = m.clone();
+    for x in &mut n.tapes[ai][a.t1..=b.t0] { *x = b'O'; }
+    Some(n)
+}
+/// Cycles per output no machine can beat: with two arms on an input, one reagent a cycle.
+fn rate_floor(an: &Analysis) -> usize { an.recipe.as_ref().map_or(1, |r| r.reagents.iter().copied().max().unwrap_or(1).max(1) as usize) }
+
 // ---------------------------------------------------------------- the archive
 /// Machine shape: number of arms, any track, the period in coarse steps, and which seed it descends from.
 /// The lineage makes each seed an island: machines on different layouts do not compete until the end.
@@ -477,12 +489,12 @@ struct Elite { sol: Solution, score: Score, line: u32 }
 const LINES: u32 = 6;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Op { Split, Tighten, Reroute, Polish, Regrip, Copy }
-const OPS: [Op; 6] = [Op::Split, Op::Tighten, Op::Reroute, Op::Polish, Op::Regrip, Op::Copy];
+enum Op { Split, Tighten, Reroute, Polish, Regrip, Copy, KeepHold, Neutral }
+const OPS: [Op; 8] = [Op::Split, Op::Tighten, Op::Reroute, Op::Polish, Op::Regrip, Op::Copy, Op::KeepHold, Op::Neutral];
 
 pub struct Evo3 {
     pub base: Base,
-    /// operators in use: v3 has the first four, v4 five, v5 all
+    /// operators in use: v3 has the first four, then v4 five, v5 six, v6 all
     ops: usize,
     copied: FxHashSet<String>,
     foreign: Vec<Solution>,
@@ -504,7 +516,7 @@ pub struct Evo3 {
 
 impl Evo3 {
     pub fn new(p: &Puzzle, seed: u32, version: u8) -> Evo3 {
-        Evo3 { base: Base::new(p, seed), ops: version as usize + 1, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
+        Evo3 { base: Base::new(p, seed), ops: match version { 3 => 4, 4 => 5, 5 => 6, _ => OPS.len() }, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
                plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0, copies_tried: 0, copies_valid: 0, total_plays: Default::default(), total_wins: Default::default() }
     }
     /// Simulate for at most `limit` cycles.
@@ -602,6 +614,7 @@ impl Evo3 {
     /// Try ways to hand work to a new arm until two run; each one that runs gets its period tightened.
     fn do_split(&mut self, sol: &Solution, sc: Score, line: u32) -> bool {
         let m = Mach::of(sol);
+        if self.ops > 6 && m.period <= rate_floor(&self.base.an) * self.base.p.output_scale.max(1) as usize { return false; }
         let mut list: Vec<(Option<(Split, Vec<PartRef>)>, Option<Reseat>)> = splits(&self.base.p, sol, &m).into_iter().map(|x| (Some(x), None)).collect();
         list.extend(reseats(&self.base.p, sol, &m).into_iter().map(|x| (None, Some(x))));
         self.base.rng.shuffle(&mut list);
@@ -651,6 +664,36 @@ impl Evo3 {
             changed |= self.offer(&t, r, line, "regrip");
         }
         changed
+    }
+    /// Remove hand-offs that may not be needed.
+    fn do_keep_hold(&mut self, sol: &Solution, sc: Score, line: u32) -> bool {
+        let m = Mach::of(sol);
+        let mut changed = false;
+        for ai in 0..sol.arms.len() {
+            for i in 0..trace(&sol.arms[ai], &m.tapes[ai]).map_or(0, |t| t.1.len()) {
+                let Some(n) = keep_hold(sol, &m, ai, i) else { continue };
+                let cand = n.apply(sol);
+                let Some(r) = self.run(&cand, sc.cycles + 3) else { continue };
+                let (t, r) = self.tighten(&cand, r, 120);
+                changed |= self.offer(&t, r, line, "keep hold");
+            }
+        }
+        changed
+    }
+    /// Take sideways steps: a neighbour with equal Sum replaces its parent, so the search can leave a plateau.
+    fn do_neutral(&mut self, sol: &Solution, sc: Score, line: u32) -> bool {
+        let mut list = neighbourhood(&self.base.p, &self.base.an, sol);
+        self.base.rng.shuffle(&mut list);
+        for cand in list.into_iter().take(32) {
+            if cand == *sol { continue; }
+            let Some(r) = self.run(&cand, sc.cycles + 3) else { continue };
+            if r.sum < sc.sum { return self.offer(&cand, r, line, "neutral walk"); }
+            if r.sum == sc.sum {
+                let cell = cell_of(&cand, line);
+                if self.archive.get(&cell).map_or(false, |e| e.score.sum == r.sum) { self.archive.insert(cell, Elite { sol: cand, score: r, line }); return false; }
+            }
+        }
+        false
     }
     /// Run turned copies of a machine into its output.
     fn do_copy(&mut self, sol: &Solution, sc: Score, line: u32) -> bool {
@@ -726,6 +769,8 @@ impl Evo3 {
             Op::Polish => self.do_polish(line),
             Op::Regrip => self.do_regrip(&sol, sc, line),
             Op::Copy => self.do_copy(&sol, sc, line),
+            Op::KeepHold => self.do_keep_hold(&sol, sc, line),
+            Op::Neutral => self.do_neutral(&sol, sc, line),
         };
         for x in 0..OPS.len() { self.plays[x] *= 0.995; self.wins[x] *= 0.995; }
         self.plays[k] += 1.0;
@@ -793,6 +838,17 @@ mod tests {
         let two = copies(&sol, at, &[3], 8);
         assert_eq!((two.arms.len(), two.outputs.len()), (2 * sol.arms.len(), 1));
         assert_eq!(two.arms[sol.arms.len()].start, sol.arms[0].start + 4);
+    }
+    #[test]
+    fn a_hand_off_in_place_goes() {
+        let a = ArmPart { kind: ArmType::Arm1, u: 0, v: 0, rot: 0, len: 1, start: 0, tape: String::new(), track: None };
+        let sol = Solution { arms: vec![a], ..Default::default() };
+        // grab, turn, drop, grab again, turn, drop, walk home
+        let m = Mach { tapes: vec![b"farfardd".to_vec()], starts: vec![0], period: 8 };
+        assert_eq!(keep_hold(&sol, &m, 0, 0).unwrap().tapes[0], b"faOOardd".to_vec());
+        // the second hold starts somewhere else
+        let m = Mach { tapes: vec![b"faraOfrdd".to_vec()], starts: vec![0], period: 9 };
+        assert!(keep_hold(&sol, &m, 0, 0).is_none());
     }
     #[test]
     fn regrip_drops_the_walk_back() {

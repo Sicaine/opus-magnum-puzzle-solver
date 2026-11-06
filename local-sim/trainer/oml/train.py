@@ -61,6 +61,8 @@ LOOKAHEAD_WINDOW = 2000  # recent attempts on generated puzzles that an auto loo
 LOOKAHEAD_STEPS = 4000  # training steps between decisions: the network must have learned from the last change
 LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
 FRESH_LAYOUT_STEPS = 2000  # training steps between new sampled layouts for self-play
+POLISH_PER_BATCH, POLISH_MS = 4, 100  # a new best per puzzle is polished, at most this many per batch of finished attempts
+SRC_SOLVER = 1
 WIDE_LAYOUTS = 0.25  # share of training layouts with 3+ arms; the fixed evaluation layouts stay as they are
 SCORER_KEEP = 60_000  # finished attempts the layout scorer learns from
 SCORER_BATCH = 128
@@ -164,7 +166,7 @@ class Trainer:
         self.outbox: dict = {}
         self.messages: list[str] = []
         self.ema = EMA()
-        self.rates = {k: Rate() for k in ("train_steps", "samples_consumed", "evals", "attempts", "samples_produced", "hindsight")}
+        self.rates = {k: Rate() for k in ("train_steps", "polished", "samples_consumed", "evals", "attempts", "samples_produced", "hindsight")}
         self.sp = None
         self.sp_dirty = True
         self.best_sums: dict[str, int] = {}
@@ -757,6 +759,7 @@ class Trainer:
         if where == "selfplay":
             self.adapt_curriculum(fin)
             self.adapt_lookaheads(fin)
+        polish_left = POLISH_PER_BATCH
         for f in fin:
             o = f["outcome"]
             pid = f["task"]
@@ -772,6 +775,9 @@ class Trainer:
                 self.episodes.append((pid.startswith("lb:"), self.puzzles.get(pid, {}).get("difficulty"), o["ok"], o.get("err"), o["period"], f["decisions"], f["reward"], o.get("progress", 0.0), sum(vals) / len(vals) if vals else None, o.get("last_closed", 0), self.family(pid)))
             if o["ok"] and (pid not in self.best_sums or o["sum"] < self.best_sums[pid]):
                 self.best_sums[pid] = o["sum"]
+                if where == "selfplay" and polish_left > 0 and pid in self.puzzles and f.get("solution"):
+                    polish_left -= 1
+                    self.polish_best(pid, f["solution"])
                 rec = self.puzzles.get(pid, {}).get("record_sum")
                 if rec and o["sum"] < rec:
                     name = f"{pid.replace(':', '_')}-{o['sum']}"
@@ -783,6 +789,13 @@ class Trainer:
                     self.log(f"NEW RECORD? {pid}: Sum {o['sum']} < {rec} (saved for omsim verification)")
             if o["ok"] and f.get("solution") and (pid.startswith("lb:") or pid.startswith(f"g{EVAL_GEN_SEED}-")):
                 self.set_sample(f, where)
+
+    def polish_best(self, pid, solution):
+        """Search machines get no polish of their own: a better one is worth showing to the network."""
+        r = self.lib.polish(pid, json.dumps(solution), POLISH_MS)
+        if r and json.loads(r)["improvements"]:
+            self.replay.add_solution(self.lib, pid, json.dumps(json.loads(r)["solution"]), 1.0, SRC_SOLVER, self.a.max_len)
+            self.rates["polished"].add()
 
     def family(self, pid):
         """Puzzle family from a generated puzzle's name, e.g. "Split pair"."""
