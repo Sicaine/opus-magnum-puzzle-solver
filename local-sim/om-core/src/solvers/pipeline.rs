@@ -620,23 +620,28 @@ fn trim(sol: &mut Solution, tape: &[u8]) {
     if let Some(t) = &mut sol.arms[0].track { t.hexes = t.hexes[lo.max(0) as usize..=(hi as usize).min(t.hexes.len() - 1)].to_vec(); }
 }
 
+/// The analysis this solver works from: the other solvers cannot make polymers, this one needs only the chemistry
+/// of one monomer.
+pub fn analysis(p: &Puzzle) -> Analysis {
+    let an = crate::analyze_cached(p);
+    if an.supported || p.production || !p.products.iter().any(|m| m.atoms.iter().any(|a| a.el == REPEAT)) { return an; }
+    let mut q = p.clone();
+    q.unsupported_feature = None;
+    for m in &mut q.products {
+        let keep: Vec<usize> = (0..m.atoms.len()).filter(|&i| m.atoms[i].el != REPEAT).collect();
+        let at = |i: usize| keep.iter().position(|&k| k == i);
+        m.bonds = m.bonds.iter().filter_map(|b| Some(Bond { i: at(b.i)?, j: at(b.j)?, triplex: b.triplex, colors: b.colors })).collect();
+        m.atoms = keep.iter().map(|&i| m.atoms[i].clone()).collect();
+        m.open.clear();
+    }
+    crate::analyze_cached(&q)
+}
+
 pub struct Pipeline { base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32, loops: u32 }
 impl Pipeline {
     pub fn new(p: &Puzzle, seed: u32) -> Pipeline {
         let mut base = Base::new(p, seed);
-        // the other solvers cannot make polymers, this one needs only the chemistry of one monomer
-        if !base.an.supported && p.products.iter().any(|m| m.atoms.iter().any(|a| a.el == REPEAT)) && !p.production {
-            let mut q = p.clone();
-            q.unsupported_feature = None;
-            for m in &mut q.products {
-                let keep: Vec<usize> = (0..m.atoms.len()).filter(|&i| m.atoms[i].el != REPEAT).collect();
-                let at = |i: usize| keep.iter().position(|&k| k == i);
-                m.bonds = m.bonds.iter().filter_map(|b| Some(Bond { i: at(b.i)?, j: at(b.j)?, triplex: b.triplex, colors: b.colors })).collect();
-                m.atoms = keep.iter().map(|&i| m.atoms[i].clone()).collect();
-                m.open.clear();
-            }
-            base.an = analyze_puzzle(&q);
-        }
+        base.an = analysis(p);
         Pipeline { base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0 }
     }
     fn attempt(&mut self) {

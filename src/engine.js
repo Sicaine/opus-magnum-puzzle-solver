@@ -118,6 +118,11 @@ function molMasks(mol) {
     if (kind === 't') { const c = colors === undefined ? TRI_FULL : colors; tri[i] |= c << (3 * d); tri[j] |= c << (3 * ((d + 3) % 6)); }
     else { masks[i] |= 1 << d; masks[j] |= 1 << ((d + 3) % 6); }
   }
+  // a polymer's bonds that end on an empty hex, where the next monomer goes: [atom, direction, normal, triplex colours]
+  for (const [i, d, normal, colors] of mol.open || []) {
+    if (normal) masks[i] |= 1 << d;
+    tri[i] |= colors << (3 * d);
+  }
   return { masks, tri };
 }
 function placeMolecule(mol, u0, v0, rot) {
@@ -126,6 +131,89 @@ function placeMolecule(mol, u0, v0, rot) {
     const [ru, rv] = rotHex(a.u, a.v, rot);
     return { u: u0 + ru, v: v0 + rv, el: a.el, b: rotMask(masks[i], rot), t: rotTri(tri[i], rot) };
   });
+}
+// A polymer output is not consumed: the chain stays, and each new monomer that checks out counts (after omsim).
+const NO_LIMIT = [-Infinity, Infinity];
+function gcd(a, b) { return b === 0 ? a : gcd(b, a % b); }
+function makePolymer(cells, u, v) {
+  const holder = cells.find((c) => c.el === EL.REPEAT);
+  if (!holder) return null;
+  const first = cells.filter((c) => c.el !== EL.REPEAT);
+  const off = [holder.u - u, holder.v - v], g = Math.abs(gcd(off[0], off[1]));
+  if (g === 0 || !first.length) return null;
+  const du = [off[0] / g, off[1] / g], dv = [-du[1], du[0] + du[1]];
+  const c0 = first.find((c) => c.u === u && c.v === v) || first[0];
+  const p = { center: [c0.u, c0.v], origin: [u, v], du, dv, width: 0, atoms: [], n: first.length, minV: 0, rows: [], ends: [] };
+  p.width = polyLocal(p, holder.u, holder.v)[0];
+  for (let r = 0; r < 6; r++) for (const c of first) p.atoms.push({ ...c, u: c.u + r * off[0], v: c.v + r * off[1] });
+  // bonds between monomers are only written on one side
+  for (let i = 0; i < p.atoms.length; i++) for (let j = i + 1; j < p.atoms.length; j++) {
+    const a = p.atoms[i], b = p.atoms[j], d = dirOf(b.u - a.u, b.v - a.v);
+    if (d < 0) continue;
+    const e = (d + 3) % 6;
+    b.b |= ((a.b >> d) & 1) << e;
+    b.t |= triDir(a.t, d) << (3 * e);
+  }
+  // where the sixth monomer's bonds to the next one point, or one past the chain
+  for (const c of first) for (let d = 0; d < 6; d++) {
+    if (!(c.b & (1 << d)) && !triDir(c.t, d)) continue;
+    const at = [c.u + DIRS[d][0] - off[0], c.v + DIRS[d][1] - off[1]];
+    if (first.some((q) => q.u === at[0] && q.v === at[1])) p.ends.push([at[0] + 6 * off[0], at[1] + 6 * off[1]]);
+  }
+  if (!p.ends.length) p.ends.push([holder.u + 5 * off[0], holder.v + 5 * off[1]]);
+  const vs = p.atoms.map((c) => polyLocal(p, c.u, c.v)[1]);
+  p.minV = Math.min(...vs);
+  p.rows = Array.from({ length: Math.max(...vs) - p.minV + 1 }, () => [Infinity, -Infinity]);
+  first.forEach((c0, i) => {
+    const a = polyLocal(p, c0.u, c0.v);
+    for (const c of first.slice(i + 1)) {
+      if (dirOf(c.u - c0.u, c.v - c0.v) < 0) continue;
+      const b = polyLocal(p, c.u, c.v);
+      const [x, y] = a[1] > b[1] ? [b, a] : [a, b];
+      for (let w = x[1] + 1; w < y[1]; w++) {
+        const r = p.rows[w - p.minV], k = x[0] + Math.trunc((y[0] - x[0]) * (w - x[1]) / (y[1] - x[1]));
+        r[0] = Math.min(r[0], k); r[1] = Math.max(r[1], k);
+      }
+    }
+    const r = p.rows[a[1] - p.minV];
+    r[0] = Math.min(r[0], a[0]); r[1] = Math.max(r[1], a[0]);
+  });
+  // a row with no atom is infinitely wide
+  p.rows = p.rows.map((r) => (r[0] === Infinity ? NO_LIMIT : r));
+  return p;
+}
+// Coordinates along and across the chain.
+function polyLocal(p, u, v) {
+  const x = u - p.origin[0], y = v - p.origin[1];
+  return [p.dv[1] * x - p.dv[0] * y, -p.du[1] * x + p.du[0] * y];
+}
+function polyIgnored(p, u, v, count) {
+  const [x, y] = polyLocal(p, u, v);
+  if (y < p.minV || y >= p.minV + p.rows.length) return false;
+  const r = p.rows[y - p.minV];
+  return x < r[0] || (r[1] !== Infinity && x > r[1] + p.width * (count - 1));
+}
+function polyMatches(p, comp, count) {
+  let spare = comp.length - count * p.n;
+  if (spare < 0) return false;
+  for (const a of comp) {
+    if (polyIgnored(p, a.u, a.v, count)) { if (--spare < 0) return false; continue; }
+    const [au, av] = polyLocal(p, a.u, a.v);
+    let t = null;
+    for (let j = 0; j < p.n && !t; j++) {
+      const m = p.atoms[j + p.n], [mu, mv] = polyLocal(p, m.u, m.v);
+      if (av !== mv || (au - mu) % p.width !== 0) continue;
+      const k = 1 + Math.trunc((au - mu) / p.width);
+      if (k >= 0 && k < count) t = m;
+    }
+    if (!t || a.el !== t.el) return false;
+    let wrongB = a.b ^ t.b, wrongT = a.t ^ t.t;
+    for (let d = 0; d < 6; d++) {
+      if (polyIgnored(p, a.u + DIRS[d][0], a.v + DIRS[d][1], count)) { wrongB &= ~(1 << d); wrongT &= ~(7 << (3 * d)); }
+    }
+    if (wrongB || wrongT) return false;
+  }
+  return true;
 }
 function normalizeMol(mol) {
   // translate so that atom 0 sits at the origin (keeps rotation)
@@ -437,9 +525,12 @@ function compileSolution(puzzle, sol, opts) {
     const mol = puzzle.products[o.idx];
     if (!mol) { rt.err = 'bad product index'; return rt; }
     const cells = placeMolecule(mol, o.u, o.v, o.rot);
+    const poly = makePolymer(cells, o.u, o.v);
     const map = new Map();
-    for (const c of cells) { if (!claim(c.u, c.v, 'out')) return rt; map.set(hexKey(c.u, c.v), c); }
-    rt.outputs.push({ cells, map, idx: o.idx });
+    for (const c of cells) { if (c.el === EL.REPEAT) continue; if (!claim(c.u, c.v, 'out')) return rt; map.set(hexKey(c.u, c.v), c); }
+    // the rest of the chain is visible on the board but blocks nothing
+    if (poly) for (const h of poly.atoms.slice(poly.n).map((c) => [c.u, c.v]).concat(poly.ends)) { const k = hexKey(h[0], h[1]); if (!rt.footprint.includes(k)) rt.footprint.push(k); }
+    rt.outputs.push({ cells, map, idx: o.idx, poly });
   }
   if (puzzle.products.length && rt.outputs.length < puzzle.products.length && !opts.partial) {
     const seen = new Set(sol.outputs.map((o) => o.idx));
@@ -673,6 +764,14 @@ function applyGlyphs(rt, st, half) {
 }
 function consumeOutputs(rt, st) {
   rt.outputs.forEach((o, i) => {
+    if (o.poly) {
+      const p = o.poly, a = atomAt(st, p.center[0], p.center[1]);
+      if (!a) return;
+      const comp = component(st, a), scale = rt.target / 6;
+      let count = 1 + Math.floor(st.outCount[i] / scale);
+      while (count <= 1000 && polyMatches(p, comp, count)) { st.outCount[i] = count * scale; count++; }
+      return;
+    }
     const c = o.cells[0];
     const a = atomAt(st, c.u, c.v);
     if (!a || a.wheel) return;
@@ -1042,19 +1141,22 @@ function parsePuzzleFile(buf, fileId) {
   p.partsAvailable = r.u64();
   let unsupported = '';
   const mol = () => {
-    const atoms = [], bonds = [];
+    const atoms = [], bonds = [], open = [];
     const n = r.u32();
     for (let i = 0; i < n; i++) { const el = r.u8(); const u = r.i8(); const v = r.i8(); atoms.push({ el, u, v }); if (el === EL.REPEAT || el > 16 || el < 1) unsupported = unsupported || 'polymer (repeating) outputs are not simulated'; }
     const nb = r.u32();
     for (let i = 0; i < nb; i++) {
       const t = r.u8(), fu = r.i8(), fv = r.i8(), tu = r.i8(), tv = r.i8();
       const a = atoms.findIndex((x) => x.u === fu && x.v === fv), b = atoms.findIndex((x) => x.u === tu && x.v === tv);
-      if (a < 0 || b < 0 || hexDist(tu - fu, tv - fv) !== 1) { unsupported = unsupported || 'unusual bonds'; continue; }
+      const d = dirOf(tu - fu, tv - fv), colors = ((t >> 1) & 1) | (((t >> 3) & 1) << 1) | (((t >> 2) & 1) << 2);
+      if (d >= 0 && a >= 0 && b < 0) { open.push([a, d, !!(t & 1), colors]); continue; }
+      if (d >= 0 && a < 0 && b >= 0) { open.push([b, (d + 3) % 6, !!(t & 1), colors]); continue; }
+      if (a < 0 || b < 0 || d < 0) { unsupported = unsupported || 'unusual bonds'; continue; }
       if (t & 1) bonds.push([a, b]);
       if (t === 14 || (t & 1 && (t & 14) === 14)) bonds.push([a, b, 't']);
       else if (t & 14) bonds.push([a, b, 't', ((t >> 1) & 1) | (((t >> 3) & 1) << 1) | (((t >> 2) & 1) << 2)]); // the simulator orders colours red, yellow, black
     }
-    return { atoms, bonds };
+    return open.length ? { atoms, bonds, open } : { atoms, bonds };
   };
   const ni = r.u32(); for (let i = 0; i < ni; i++) p.reagents.push(mol());
   const no = r.u32(); for (let i = 0; i < no; i++) p.products.push(mol());

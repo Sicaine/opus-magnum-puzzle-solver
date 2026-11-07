@@ -139,18 +139,18 @@ impl Pool {
         let ps = self.puzzles.read().unwrap();
         let on: Vec<String> = cfg.lineup.iter().filter(|r| *cfg.enabled.get(*r).unwrap_or(&true)).cloned().collect();
         let mut keys: Vec<JobKey> = vec![];
-        let supported = |pid: &str| ps.get(pid).map_or(false, |p| om_core::analyze_cached(p).supported);
+        // polymers are for the Pipeline runner alone
+        let supported = |rid: &str, pid: &str| ps.get(pid).map_or(false, |p| if rid.starts_with("pipeline") { om_core::solvers::pipeline::analysis(p).supported } else { om_core::analyze_cached(p).supported });
         match cfg.mode {
             Mode::Focus => {
-                if supported(&cfg.focus) {
-                    let replicas = (self.threads_in_use() / on.len().max(1)).max(1);
-                    for r in &on { for k in 0..replicas { keys.push((r.clone(), cfg.focus.clone(), k)); } }
-                }
+                let on: Vec<&String> = on.iter().filter(|r| supported(r, &cfg.focus)).collect();
+                let replicas = (self.threads_in_use() / on.len().max(1)).max(1);
+                for r in &on { for k in 0..replicas { keys.push(((*r).clone(), cfg.focus.clone(), k)); } }
             }
             Mode::Sweep => {
                 let sets = self.sets.read().unwrap();
                 let list = sets.get(&cfg.set).cloned().unwrap_or_default();
-                for pid in list.iter().filter(|p| supported(p)) { for r in &on { keys.push((r.clone(), pid.clone(), 0)); } }
+                for pid in &list { for r in on.iter().filter(|r| supported(r, pid)) { keys.push((r.clone(), pid.clone(), 0)); } }
             }
         }
         drop(ps);

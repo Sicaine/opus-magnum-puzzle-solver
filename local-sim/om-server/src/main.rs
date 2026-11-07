@@ -125,7 +125,7 @@ async fn serve(args: &[String]) {
 
 // ---------------------------------------------------------------- API
 fn summary(p: &Puzzle, meta: Option<&serde_json::Value>) -> serde_json::Value {
-    let an = om_core::analyze_cached(p);
+    let an = om_core::solvers::pipeline::analysis(p);
     let needs: Vec<&str> = om_core::chem::ALL_GLYPHS.iter().filter(|g| an.need(**g)).map(|g| g.label()).collect();
     serde_json::json!({ "id": p.id, "name": p.name, "category": p.category, "supported": an.supported, "reason": an.reason, "needs": needs, "outputs": 6 * p.output_scale.max(1), "lb": meta })
 }

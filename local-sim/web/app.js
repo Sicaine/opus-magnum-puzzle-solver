@@ -118,9 +118,10 @@ function renderRecipe() {
   const p = S.full[S.sel]; if (!p) { $('recipe').innerHTML = '<span class="note">Loading puzzle…</span>'; return; }
   const an = p._an || (p._an = OM.analyzePuzzle(p));
   const parts = (list) => list.map((m) => `<span class="mol">${molSVG(m)}</span>`).join('');
+  const polymer = !an.supported && /polymer/.test(an.reason);
   const needs = an.supported ? Object.keys(an.needs).filter((k) => an.needs[k]).map((k) => OM.GLYPHS[k].label).join(', ') || 'no glyphs' : '';
   $('recipe').innerHTML = `${parts(p.reagents)}<span class="arrow">→</span>${parts(p.products)}
-    <span class="note">${an.supported ? `${esc(p.name)} · needs ${needs} · ${6 * (p.outputScale || 1)} outputs` : `<span class="err">Not supported: ${esc(an.reason)}</span>`}</span>
+    <span class="note">${an.supported ? `${esc(p.name)} · needs ${needs} · ${6 * (p.outputScale || 1)} outputs` : polymer ? `${esc(p.name)} · polymer · only Pipeline builds these` : `<span class="err">Not supported: ${esc(an.reason)}</span>`}</span>
     ${p.lb ? `<span class="note">Leaderboard Sum record <b class="mono">${p.lb.record.sum}</b> (${p.lb.record.cost}g/${p.lb.record.cycles}c/${p.lb.record.area}a)${p.lb.date ? `, standing since ${p.lb.date}` : ''}${p.lb.record.gif ? ` · <a href="${esc(p.lb.record.gif)}" target="_blank" rel="noopener">watch it</a>` : ''}</span>` : ''}`;
 }
 
