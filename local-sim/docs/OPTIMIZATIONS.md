@@ -9,6 +9,12 @@ Origin: **E** expert guides and records, **R** the strategy report, **O** our ow
 
 ## Rules that decide the order
 
+- Coverage first came from construction, not from time: `pipeline@1` took the puzzles with a machine from 69 to 191 of
+  224 in one night, where 1200 s of `evolution@5` and `width@2` had found 20 more. Those machines start far from the
+  records (median Sum about 11× the record over all puzzles), so the gap has moved back to cycles.
+- Evolution seeded with a looped pipeline machine improved 14 of 17 at 60 s, but only 6 % in total. It is a slow follow-up
+  stage, not a shortcut. `evolution@6` against `evolution@5` on 31 puzzles: 9 wins, 4 losses, median gap 99 → 96, 0.7 %.
+
 - More time is the cheapest gain so far: 60 s closed 29.4 % of the gap on the 31 solved puzzles, and 300 s solved 26 of
   the 105 unsolved ones, all with `evolution@3` and `width@1`. Polishing stored machines closed 0.3 %. `planner@3` and
   `nrpa@1` solved 0 of the remaining 79 at 300 s, though the race may have shared the machine during that run.
@@ -71,7 +77,7 @@ Origin: **E** expert guides and records, **R** the strategy report, **O** our ow
 | 29 | **`planner@4`: staged search.** Plan landmark by landmark, so programs can exceed 64 instructions | R, O | Built. Solves 12 of 12 easy generated puzzles, 0 of 79 at 60 s. Gets stuck on all 24 tested at 30 s, often far from the goal, at up to 259 k states per stage | Failed so far |
 | 30 | **`nrpa@2`.** Longer playouts on landmark progress, with tracks | R, O | Built. 0 of 79 at 60 s; it depends on the 29 warm start | Failed so far |
 | 31 | **OpusSolver as a program** | R | Rejected after reading it: its machines are built for coverage, wheel recipes cannot run in our simulator, and it adds .NET, C# and `lp_solve`. MIT, kept in `data/opussolver` as reference | Dropped |
-| 37 | **`pipeline@1`: build by construction.** Our own solver from OpusSolver's idea: take reagents apart, convert, then add product atoms one at a time, with a short arm search between fixed stations | E, O | Best remaining route to the hard puzzles: chemistry needs no search | Next |
+| 37 | **`pipeline@1`: build by construction.** Our own solver from OpusSolver's idea: take reagents apart, convert, then add product atoms one at a time, with a short arm search in the real simulator between fixed stations | E, O | Solves what search could not, at a poor Sum: machines are about 15× the record, single atoms travelling take about 77 % of their cycles | Done. 162 of 176 at 8 s, and the only solver that makes polymers. 119 puzzles have a machine from it alone, with no omsim rejection in the last two runs. Keeps reagents whole where they fit a product. Loops on a clean board, which Evolution needs |
 | 32 | **Missing parts: both wheels, rejection, division, proliferation, equilibrium** | R, O | Simulated and checked against records, with halt, disjoint bonds, partial triplex and polymers in the Rust simulator: of 20 923 records none fail and 99.0 % are exact. Solvers and the JS engine cannot use polymers yet | Done |
 
 ## The network

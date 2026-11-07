@@ -9,6 +9,7 @@ running locally on the GPU machine.
 |---|---|---|
 | Browser simulator + 4 classical solvers (Planner v1–3, Evolution v1–2, Hybrid, NRPA) | `src/`, `build.js` → `dist/opus-lab.html` | done |
 | Width solver (`width@1`): best-first width search, Rust only | `local-sim/om-core/src/solvers/width.rs` | done, in the race; 18 of the first 40 leaderboard puzzles at 5 s (A\*: 8), see RESEARCH.md |
+| Pipeline (`pipeline@1`): builds machines by construction, Rust only | `local-sim/om-core/src/solvers/pipeline.rs` | done, in the race; 162 of 176 at 8 s, plus polymers, which only it can make; Sum about 15× the record |
 | Evolution v3 (`evolution@3`): MAP-Elites over working machines with arm-splitting, Rust only | `local-sim/om-core/src/solvers/evo3.rs` | done, in the race; lowest shared median Sum at 5 s (113 generated, 166 leaderboard); 17 of 17 solutions match omsim, see RESEARCH.md |
 | Rust port: simulator, solvers, server with Race and Training tabs | `local-sim/om-core`, `local-sim/om-server`, `local-sim/web` | done |
 | Simulator fidelity vs omsim | `opus-lab verify --repo <om-leaderboard>` | 99.0 % of 20 923 replayed leaderboard records exact, none fail, 6 differ on cycles or cost |
@@ -134,6 +135,12 @@ self-play tasks. Run-6 tested that together with fresh layouts (`selfplay.fresh_
 250 000: better Sum and solver-layout results, no gain on sampled layouts or the leaderboard (RL_REVIEW section 0).
 The learned layout scorer is built (`selfplay.layout_scorer`, same section); run-7 is paused at step 264 000 after checking it in the trainer.
 
+**Newest state: 191 of 224 leaderboard puzzles have an omsim-checked machine, 27 of 41 polymers among them, 119 of them
+from `pipeline@1` alone.** Those machines are long: median Sum across all puzzles is about 11× the record. Polymers are
+`unsupported` for every other solver and for the trainer, on purpose (`pipeline::analysis`). Still unsolved: puzzles that
+forbid track or piston (pipeline needs both), products with bonds no glyph can make and no reagent brings, and disjoint
+products. `python -m oml.budget run --parts unsolved,polymer --runners pipeline@1` publishes through omsim.
+
 **Latest direction: `local-sim/reports/Opus Magnum optimization strategy.md` and `local-sim/docs/OPTIMIZATIONS.md`.** The
 classical gap to the records is mostly cycles, and time alone helps a lot: `python -m oml.budget` took supported
 leaderboard puzzles from 31 to 57 of 136 at 300 s. `evolution@4` (multi-gripper swaps) is not proven yet. `planner@4` and
@@ -155,10 +162,8 @@ leaderboard puzzles from 31 to 57 of 136 at 300 s. `evolution@4` (multi-gripper 
    classical solvers. A layout head (pointer over placements) is designed (RL_DESIGN §2) but not built.
 4. **Neural runner in the Race tab.** Load the ONNX export in `om-server` (`ort` crate), add `neural@1`
    to the runner list, and use it in Compare.
-5. **Simulator gaps.** Not simulated:
-   - production puzzles and conduits;
-   - polymers in the JS engine and the solvers: `om-core/src/sim.rs` simulates them, but they stay unsupported for
-     solving, so the page cannot replay one yet.
+5. **Simulator gaps.** Production puzzles and conduits are not simulated. Our simulator does not check that a machine
+   only uses parts the puzzle allows, so only omsim catches that.
 
    Any candidate record must be confirmed with omsim (`local-sim/data/omsim`) before it counts.
 6. **Look-ahead tuning.** Automatic now (trainer README, *Auto look-aheads*). Population-based training

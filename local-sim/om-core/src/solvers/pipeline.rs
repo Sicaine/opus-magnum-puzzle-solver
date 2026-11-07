@@ -362,7 +362,9 @@ impl Plant {
     fn make(&mut self, m: &Make) -> Option<u32> {
         match m {
             Make::Have(el) => {
-                let loose = |s: &Self| s.st.alive_atoms().find(|(_, a)| a.el == *el && s.is_loose(a)).map(|(_, a)| a.id);
+                // the one nearest the bonders
+                let site = self.bond_site().first().map_or((0, 0), |p| p.0);
+                let loose = |s: &Self| s.st.alive_atoms().filter(|(_, a)| a.el == *el && s.is_loose(a)).min_by_key(|(_, a)| hex_dist(a.u - site.0, a.v - site.1)).map(|(_, a)| a.id);
                 if loose(self).is_none() {
                     // an atom we set aside still sits on its input and keeps the next one from coming
                     let waiting: Vec<u32> = self.reserved.iter().copied().filter(|&x| self.pos(x).map_or(false, |h| self.is_input_cell(h)) && self.molecule(x).len() == 1).collect();
@@ -575,6 +577,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         let chain: Vec<Hex> = (0..reps).flat_map(|r| one.iter().map(move |c| (c.u + r * off.0, c.v + r * off.1))).collect();
         lying.push((rot, one, chain));
     }
+    let radius = lying.iter().map(|l| span(&l.2)).max().unwrap_or(0) + 1;
     // reagents that fit into a product whole stay whole, and lie the way they will in it
     let mut order = an.reagents_used.clone();
     // a recipe can copy an element from a reagent it does not count on
@@ -609,7 +612,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
     // for waste, so that a round can end on a clean board
     if an.allowed(GlyphType::Disposal) { glyphs.push(GlyphType::Disposal); }
     for g in glyphs {
-        let side = (cursor[1] < cursor[0]) as usize;
+        let side = (cursor[1] <= cursor[0] + radius) as usize;
         let (u, v, rot) = put(rng, g.cells(), true, side, None, &mut occ, &mut cursor)?;
         sol.glyphs.push(GlyphPart { kind: g, u, v, rot });
         // a wheel next to its glyph, with its ring clear of everything
@@ -625,7 +628,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         let m = &p.reagents[i];
         let cells: Vec<Hex> = m.atoms.iter().map(|a| (a.u, a.v)).collect();
         // a whole reagent stays above the track, as the product does: it must not need turning to cross it
-        let side = if turned.contains_key(&i) { 0 } else { (cursor[1] < cursor[0]) as usize };
+        let side = if turned.contains_key(&i) { 0 } else { (cursor[1] <= cursor[0] + radius) as usize };
         let (u, v, rot) = put(rng, &cells, false, side, turned.get(&i).copied(), &mut occ, &mut cursor)?;
         sol.inputs.push(IoPart { idx: i, u, v, rot });
         if m.atoms.len() > 1 && an.allowed(GlyphType::Unbonder) {
@@ -643,8 +646,8 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
             cursor[side] += w;
         }
     }
-    let radius = lying.iter().map(|l| span(&l.2)).max().unwrap_or(0) + 1;
-    let site = cursor[0].max(cursor[1]) + radius;
+    // products grow above the track, so only that side needs room
+    let site = (cursor[0] + radius).max(cursor[1]);
     // outputs: each turned at random, sitting above the track
     let mut x = site + lying.iter().flat_map(|l| l.1.iter().flat_map(|c| (0..6).filter(move |&d| c.b & (1 << d) != 0).map(|d| d % 3))).collect::<FxHashSet<_>>().len() as i32 * (radius + 1) + 1;
     let plain = lying.iter().any(|l| l.1.iter().any(|c| c.b != 0));
