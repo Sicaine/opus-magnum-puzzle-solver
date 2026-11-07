@@ -174,6 +174,8 @@ class Trainer:
         self.restart_seen = None
         self.restart_done_for = None
         self.promoted = None
+        self.eval_state = {"state": "idle"}
+        self.train_gen, self.train_rich, self.train_lb, self.sp_tasks = [], [], [], []
         self.step = 0
         self.stage_step0 = 0
         self.ckpt_n = 0
@@ -731,8 +733,8 @@ class Trainer:
     def actor(self):
         last_drain, last_sync = now(), 0.0
         while not self.quit:
-            if self.status != "running" or self.stage != "selfplay" or self.restarting:
-                time.sleep(0.2)
+            if self.status != "running" or self.stage != "selfplay" or self.restarting or self.eval_state["state"] == "running":
+                time.sleep(0.2)  # an evaluation gets the GPU to itself: small batches behind 1024 searches took an hour
                 continue
             if self.sp is None or self.sp_dirty:
                 self.build_selfplay()
@@ -778,7 +780,7 @@ class Trainer:
         difficulty ceiling one step at a time."""
         if not self.settings["selfplay"].get("auto_curriculum", True):
             return
-        self.cur_window += [f["outcome"]["ok"] for f in fin if not f["task"].startswith("lb:")]
+        self.cur_window += [f["outcome"]["ok"] for f in fin if not f["task"].startswith(("lb:", "r"))]
         if len(self.cur_window) < CURRICULUM_WINDOW:
             return
         rate = sum(self.cur_window) / len(self.cur_window)
@@ -906,7 +908,7 @@ class Trainer:
             if self.stage == "selfplay":
                 chunk = max(10, chunk // 10)
             self.hs_seed += chunk * 13
-            r = json.loads(self.replay.add_hindsight(self.lib, chunk, self.hs_seed, max(1, self.threads // 2), self.a.max_len, self.holdout_gen))
+            r = json.loads(self.replay.add_hindsight(self.lib, chunk, self.hs_seed, max(1, self.threads // 2), self.a.max_len, self.holdout_gen + self.holdout_rich))
             self.rates["hindsight"].add(r["made"])
 
     # ------------------------------------------------------------------ evaluation
@@ -1024,7 +1026,7 @@ class Trainer:
                 tasks += self.eval_solver_tasks.get(pid, [])
             best: dict[str, dict] = {}
             if tasks:
-                sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=min(self.sp_len, EVAL_MAX_LEN), threads=max(1, self.threads // 2), one_pass=True)
+                sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=min(self.sp_len, EVAL_MAX_LEN), threads=self.threads, one_pass=True)
                 while not self.quit:
                     if self.tests_wanted.get(tid, {}).get("status") == "stopping":
                         stopped = True
@@ -1058,12 +1060,13 @@ class Trainer:
             self._solver_tasks_n = len(self._solver_tasks)
         return self._solver_tasks
 
-    def eval_pass(self, tasks, sims):
+    def eval_pass(self, tasks, sims, label="test"):
         """One greedy attempt per layout: the best solution per puzzle, and how many attempts solved it."""
         best: dict[str, dict] = {}
         solved = 0
         if not tasks:
             return best, solved
+        self.eval_state.update({"pass": label, "pass_no": self.eval_state.get("pass_no", 0) + 1, "done": 0, "total": len(tasks)})
         sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.sp_len, threads=max(1, self.threads // 2), one_pass=True)
         while not self.quit:
             n = sp.advance()
@@ -1072,6 +1075,7 @@ class Trainer:
                 sp.feed(logits.tobytes(), values.tobytes())
             for f in json.loads(sp.drain(None, True)):
                 solved += bool(f["outcome"]["ok"])
+                self.eval_state["done"] += 1
                 if f["outcome"]["ok"] and (f["task"] not in best or f["outcome"]["sum"] < best[f["task"]]["outcome"]["sum"]):
                     best[f["task"]] = f
             if n == 0 and json.loads(sp.stats())["active"] == 0:
@@ -1084,11 +1088,13 @@ class Trainer:
         with self.lock:
             self.eval_model.load_state_dict(self.model.state_dict())
         t0 = now()
+        last = self.eval_state.get("seconds")
+        self.eval_state = {"state": "running", "checkpoint": cid, "started": time.time(), "passes": 5, "seconds": last}
         # a fixed test: the same layouts and look-aheads every time, so two evaluations can be compared
         sims = self.a.eval_lookaheads or self.prof.get("eval_lookaheads", 64)
         by_solver = [t for ts in self.eval_solver_tasks.values() for t in ts]
-        on_sampled, won_sampled = self.eval_pass(self.eval_tasks, sims)
-        on_solver, won_solver = self.eval_pass(by_solver, sims)
+        on_sampled, won_sampled = self.eval_pass(self.eval_tasks, sims, "sampled layouts")
+        on_solver, won_solver = self.eval_pass(by_solver, sims, "classical layouts")
         on_scored, won_scored, n_scored = {}, 0, 0
         if self.scorer_ready(self.eval_model):
             pool = collections.defaultdict(list)
@@ -1096,15 +1102,15 @@ class Trainer:
                 pool[n[len("layout:"):].rsplit(":", 1)[0]].append(n)
             scored = [n for v in self.rank_layouts(self.eval_model, self.dev_inf, pool).values() for n in v[:EVAL_SCORER_TOP]]
             n_scored = len(scored)
-            on_scored, won_scored = self.eval_pass(scored, sims)
+            on_scored, won_scored = self.eval_pass(scored, sims, "scored layouts")
             self.lib.drop_tasks([n for v in pool.values() for n in v])
         # the network's own layouts: reported on their own, so that the fixed test above stays comparable
         design = self.lib.add_design_tasks(self.eval_ids, EVAL_DESIGN_SEEDS, 930_000)
-        on_design, won_design = self.eval_pass(design, sims)
+        on_design, won_design = self.eval_pass(design, sims, "own layouts")
         self.lib.drop_tasks(design)
         # held-out puzzles shaped like the leaderboard, polymers included: also on their own
         rich = self.lib.make_layouts_many(self.holdout_rich, EVAL_RICH_LAYOUTS, 940_000, self.threads, WIDE_LAYOUTS)
-        on_rich, won_rich = self.eval_pass(rich, sims)
+        on_rich, won_rich = self.eval_pass(rich, sims, "rich puzzles")
         self.lib.drop_tasks(rich)
         polymers = [i for i in self.holdout_rich if not self.puzzles[i]["supported"]]
         sum_of = lambda d, pid: d[pid]["outcome"]["sum"] if pid in d else None
@@ -1134,6 +1140,7 @@ class Trainer:
               "solved_scored": len(on_scored), "scored_attempts": n_scored, "scored_attempts_solved": won_scored,
               "classical_layouts": len(by_solver), "classical_runner": "Best of " + ", ".join(RUNNERS), "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
         self.outbox["eval"] = ev
+        self.eval_state = {"state": "idle", "seconds": round(now() - t0)}
         self.ema.v["eval_solve_rate"] = ev["solve_rate"]
         if ev["median_gap_classical"] is not None:
             self.ema.v["gap_vs_classical"] = ev["median_gap_classical"]
@@ -1224,6 +1231,14 @@ class Trainer:
             elif par and par.get("checkpoint"):
                 self.load_checkpoint(par["run"], par["checkpoint"])
                 self.auto_sims, self.la_best = None, None  # a branch judges its own progress from the setting
+            else:  # from scratch: new weights of the run's size, imitation first
+                self.restarting = True
+                time.sleep(0.5)
+                self.a.size = None
+                with self.lock:
+                    self.build_model(keep_weights=False)
+                self.cur_hi, self.auto_sims, self.la_best, self.sp_len = None, None, None, self.a.selfplay_max_len
+                self.restarting = False
             self.stage = ans.get("stage", self.stage)
             self.stage_step0 = self.step
             self.sp_dirty = True
@@ -1319,6 +1334,9 @@ class Trainer:
             "step": self.step,
             "stage_progress": self.imitation_progress() if self.stage == "imitation" else min(1.0, (self.step % int(self.settings["selfplay"]["checkpoint_every"])) / int(self.settings["selfplay"]["checkpoint_every"])),
             "metrics": {k: round(v, 6) for k, v in self.metrics().items()},
+            "jobs": {"eval": self.eval_state, "plateau": {"since": self.plateau_step}, "ckpt_n": self.ckpt_n,
+                     "episode_limit": self.sp_len, "n_envs": self.a.n_envs or self.prof.get("n_envs", 256), "lookaheads": self.lookaheads(),
+                     "puzzles": {"generated": len(self.train_gen), "rich": len(self.train_rich), "leaderboard": len(self.train_lb), "layouts": len(self.sp_tasks or [])}},
             "diag": self.diag(st),
             "throughput": {k: round(v, 2) for k, v in tp.items()},
             "data": {"leaderboard": st["by_source"]["leaderboard"], "solver": st["by_source"]["solver"], "hindsight": st["by_source"]["hindsight"], "selfplay": st["by_source"]["selfplay"],

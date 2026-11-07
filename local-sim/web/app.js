@@ -62,12 +62,57 @@ async function poll() {
       S.results[rid] = S.results[rid] || {}; S.stats[rid] = S.stats[rid] || {};
       if (r) { S.results[rid][st.pid] = { best: r.best, history: r.history }; S.stats[rid][st.pid] = { elapsed: r.elapsed, stats: r.stats, workers: r.replicas }; }
     }
-    $('run').textContent = S.running ? 'Pause' : 'Resume';
+    renderRunBar();
     $('mode-focus').setAttribute('aria-pressed', S.mode === 'focus'); $('mode-sweep').setAttribute('aria-pressed', S.mode === 'sweep');
     $('set-lb').setAttribute('aria-pressed', S.set === 'lb'); $('set-gen').setAttribute('aria-pressed', S.set === 'gen');
     renderPanel(); renderList(); renderRace(); refreshPlayback();
   } catch (e) { $('panel').innerHTML = `<span class="err">Cannot reach the local server (${esc(e.message)}). Is <span class="mono">opus-lab serve</span> running?</span>`; }
   polling = false;
+}
+function renderRunBar() {
+  const n = lineup().filter((r) => S.enabled[r.id]).length;
+  const what = S.mode === 'focus' ? 'on this puzzle' : 'through all puzzles';
+  const bar = document.querySelector('.racebar');
+  bar.classList.toggle('on', S.running && n > 0); bar.classList.toggle('off', !S.running || !n);
+  $('rb-state').innerHTML = !S.running ? `⏸ Paused · nothing is computing` : n ? `<i class="pulse"></i>Running ${what} · ${n} solver${n === 1 ? '' : 's'}` : `⏸ No solver is switched on`;
+  const b = $('run'); b.textContent = S.running ? '⏸ Pause' : '▶ Resume'; b.className = 'btn ' + (S.running ? 'hold' : 'go');
+}
+// One short explanation per solver family, and what each version adds.
+const STRATEGY = {
+  planner: ['Plan first, then search', 'Picks where the parts go, then looks for the shortest list of moves, the way a sat-nav finds a route. Good at small clean machines, runs out of breath on long ones.'],
+  evolution: ['Breed working machines', 'Keeps a zoo of machines that work, mixes and mutates them, and keeps the better children. Slow to start, very good at squeezing a machine that already works.'],
+  hybrid: ['Plan, then polish', 'Lets the Planner find a machine, then makes many small changes and keeps each one that helps.'],
+  nrpa: ['Try, remember, try again', 'Plays thousands of random attempts and nudges its dice towards the choices of the best attempt so far.'],
+  width: ['Reach milestones in order', 'Splits the puzzle into milestones, such as "this bond exists", and searches from one to the next. Spreads the work over several arms.'],
+  pipeline: ['Build it like a factory', 'Does not search for a program. It works out the steps and builds the product atom by atom, like an assembly line. Solves almost everything, but slowly: long machines with a high Sum.'],
+};
+const VERSION_NOTE = {
+  'planner@1': 'Random layouts.', 'planner@2': 'Adds layouts learned from good results.', 'planner@3': 'Adds tracks and a deeper search.', 'planner@4': 'Adds search in stages, for long programs.',
+  'evolution@1': 'The plain version, from scratch.', 'evolution@2': 'Adds separate groups, tracks and a score for partial progress.', 'evolution@3': 'Keeps many different machines, and copies arms to work in parallel.', 'evolution@4': 'Swaps an arm for one with more grippers to save empty walks.', 'evolution@5': 'Starts from machines of every other solver.', 'evolution@6': 'Removes hand-offs and pointless walks.',
+  'nrpa@1': 'Starts from a Planner result.', 'nrpa@2': 'Longer attempts, with tracks.',
+  'width@1': 'Several arms working one after another.', 'width@2': 'Mixed arm kinds and up to 5 arms.',
+  'pipeline@1': 'One piston on a long track.', 'pipeline@2': 'Several pistons hand atoms along like a relay.', 'pipeline@3': 'Adds Evolution on every new best machine, and builds polymers.',
+};
+function explainSolver(a) {
+  const st = STRATEGY[a.fam] || [a.name, a.desc];
+  const note = VERSION_NOTE[a.id];
+  modal({ title: `${a.name}: ${st[0]}`, html: `<p>${esc(st[1])}</p>${note ? `<p><b>This version:</b> ${esc(note)}</p>` : ''}`, actions: [{ label: 'Close' }] });
+}
+// ---------------------------------------------------------------- modal
+function modal({ title, html, actions, onOpen }) {
+  const back = document.createElement('div'); back.className = 'modal-back';
+  const close = () => { back.remove(); document.removeEventListener('keydown', key); };
+  const key = (e) => { if (e.key === 'Escape') close(); };
+  back.innerHTML = `<div class="modal" role="dialog" aria-modal="true"><h3>${esc(title)}</h3>${html}<div class="m-btns"></div></div>`;
+  for (const a of actions || [{ label: 'Close' }]) {
+    const b = document.createElement('button'); b.className = 'btn ' + (a.cls || ''); b.textContent = a.label;
+    b.onclick = () => { if (a.fn && a.fn(back) === false) return; close(); };
+    back.querySelector('.m-btns').appendChild(b);
+  }
+  back.onclick = (e) => { if (e.target === back) close(); };
+  document.addEventListener('keydown', key); document.body.appendChild(back);
+  if (onOpen) onOpen(back);
+  return back;
 }
 // ---------------------------------------------------------------- list
 let listSig = '';
@@ -147,7 +192,7 @@ function renderRace() {
       const fam = FAMILIES.find((f) => f.id === a.fam) || { versions: [a] };
       const cmp = !S.compare && fam.versions.length > 1 ? `<button class="view cmp" data-fam="${fam.id}">Compare v${a.v} vs v${fam.versions[fam.versions.length - 2].v}</button>` : '';
       return `<div class="runner" data-r="${a.id}">
-        <div class="name"><i class="dot" style="background:${a.color}"></i>${a.name}${a.latest && fam.versions.length > 1 ? ' <span class="pill new">new</span>' : ''}<span class="pills"></span></div>
+        <div class="name"><i class="dot" style="background:${a.color}"></i>${a.name}<button class="qm strat" data-a="${a.id}" aria-label="How ${a.name} works">?</button><span class="pills"></span></div>
         <div class="best" style="color:${a.color}">–</div>
         <div class="desc">${esc(a.desc)}</div>
         <div class="breakdown"></div>
@@ -155,6 +200,7 @@ function renderRace() {
         <div class="cardbtns"><button class="view show" data-a="${a.id}" aria-pressed="false" disabled>Show this solution</button>${cmp}</div>
       </div>`;
     }).join('');
+    for (const b of box.querySelectorAll('button.strat')) b.onclick = () => explainSolver(RUNNERS[b.dataset.a]);
     for (const b of box.querySelectorAll('button.cmp')) b.onclick = () => control({ compare: b.dataset.fam });
     for (const b of box.querySelectorAll('button.show')) b.onclick = () => { S.view = S.view === b.dataset.a ? 'best' : b.dataset.a; renderRace(); refreshPlayback(true); };
   }
@@ -196,38 +242,54 @@ function recGap(sum) {
   const d = sum - p.lb.record.sum;
   return d <= 0 ? ` · <b class="good">${d === 0 ? 'ties' : 'beats'} record</b>` : ` · record +${d}`;
 }
+function sumChart(series, box, o) {
+  const { W, H, L, R, T, B, clip } = o;
+  const X = (t) => L + ((t - box.t0) / (box.t1 - box.t0)) * (W - L - R), Y = (v) => T + (1 - (v - box.y0) / (box.y1 - box.y0)) * (H - T - B);
+  const grid = css('--grid'), muted = css('--muted'), ink = css('--ink');
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${o.label}"><defs><clipPath id="${clip}"><rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}"/></clipPath></defs>`;
+  for (const v of niceTicks(box.y0, box.y1, o.ticks)) s += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="${grid}"/><text x="${L - 5}" y="${Y(v) + 3.5}" text-anchor="end" font-size="9.5" fill="${muted}" font-family="IBM Plex Mono, monospace">${v}</text>`;
+  if (o.times) for (const v of niceTicks(box.t0 / 1000, box.t1 / 1000, 4)) s += `<text x="${X(v * 1000)}" y="${H - 6}" text-anchor="middle" font-size="9.5" fill="${muted}" font-family="IBM Plex Mono, monospace">${v}s</text>`;
+  if (o.rec != null && o.rec >= box.y0 && o.rec <= box.y1) s += `<line x1="${L}" x2="${W - R}" y1="${Y(o.rec)}" y2="${Y(o.rec)}" stroke="${ink}" stroke-dasharray="4 3"/>` + (o.times ? `<text x="${W - R}" y="${Y(o.rec) - 4}" text-anchor="end" font-size="9.5" fill="${ink}" font-family="IBM Plex Sans, sans-serif">record ${o.rec}</text>` : '');
+  s += `<g clip-path="url(#${clip})">`;
+  for (const { a, h, end } of series) {
+    const col = css(a.colorVar);
+    let d = `M${X(h[0].t)},${Y(h[0].sum)}`;
+    for (let i = 1; i < h.length; i++) d += `H${X(h[i].t)}V${Y(h[i].sum)}`;
+    d += `H${X(end)}`;
+    s += `<path d="${d}" fill="none" stroke="${col}" stroke-width="${o.stroke}"/>`;
+    if (o.times) s += `<circle cx="${X(end)}" cy="${Y(h[h.length - 1].sum)}" r="3" fill="${col}"/>`;
+  }
+  s += '</g>';
+  if (o.zoom) { const z = o.zoom, x = X(z.t0), y = Y(z.y1); s += `<rect x="${x}" y="${y}" width="${X(z.t1) - x}" height="${Y(z.y0) - y}" fill="${css('--accent')}" fill-opacity=".1" stroke="${css('--accent')}"/>`; }
+  return s + '</svg>';
+}
 function renderChart() {
   const pid = S.sel;
   const series = lineup().map((a) => ({ a, h: (S.results[a.id][pid] && S.results[a.id][pid].history) || [] })).filter((s) => s.h.length);
-  const W = 300, H = 150, L = 34, R = 8, T = 10, B = 22;
   if (!series.length) { $('chart').innerHTML = `<p class="note">Best Sum over solver time appears here once a solver finds a solution.</p>`; $('legend').innerHTML = ''; return; }
   let tMax = 1000, yMin = Infinity, yMax = -Infinity;
-  for (const s of series) for (const p of s.h) { tMax = Math.max(tMax, p.t); yMin = Math.min(yMin, p.sum); yMax = Math.max(yMax, p.sum); }
-  for (const a of lineup()) { const st = S.stats[a.id][pid]; if (st) tMax = Math.max(tMax, st.elapsed); }
+  for (const s of series) {
+    const st = S.stats[s.a.id][pid];
+    s.end = Math.max(st ? st.elapsed : 0, s.h[s.h.length - 1].t); s.now = s.h[s.h.length - 1].sum;
+    tMax = Math.max(tMax, s.end);
+    for (const p of s.h) { yMin = Math.min(yMin, p.sum); yMax = Math.max(yMax, p.sum); }
+  }
   const pz = S.full[pid], rec = pz && pz.lb && pz.lb.record ? pz.lb.record.sum : null;
   if (rec != null) { yMin = Math.min(yMin, rec); yMax = Math.max(yMax, rec); }
-  if (yMax - yMin < 10) { yMax += 5; yMin -= 5; }
-  const pad = (yMax - yMin) * 0.08; yMin = Math.max(0, Math.floor(yMin - pad)); yMax = Math.ceil(yMax + pad);
-  const X = (t) => L + (t / tMax) * (W - L - R), Y = (v) => T + (1 - (v - yMin) / (yMax - yMin)) * (H - T - B);
-  const grid = css('--grid'), muted = css('--muted');
-  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Best Sum over time per solver">`;
-  const ticks = niceTicks(yMin, yMax, 4);
-  for (const v of ticks) s += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="${grid}" stroke-width="1"/><text x="${L - 5}" y="${Y(v) + 3.5}" text-anchor="end" font-size="9.5" fill="${muted}" font-family="IBM Plex Mono, monospace">${v}</text>`;
-  const tt = niceTicks(0, tMax / 1000, 4);
-  for (const v of tt) s += `<text x="${X(v * 1000)}" y="${H - 6}" text-anchor="middle" font-size="9.5" fill="${muted}" font-family="IBM Plex Mono, monospace">${v}s</text>`;
-  if (rec != null) s += `<line x1="${L}" x2="${W - R}" y1="${Y(rec)}" y2="${Y(rec)}" stroke="${css('--ink')}" stroke-dasharray="4 3" stroke-width="1"/><text x="${W - R}" y="${Y(rec) - 4}" text-anchor="end" font-size="9.5" fill="${css('--ink')}" font-family="IBM Plex Sans, sans-serif">leaderboard record ${rec}</text>`;
-  for (const { a, h } of series) {
-    const col = css(a.colorVar);
-    const st = S.stats[a.id][pid]; const tEnd = Math.max(st ? st.elapsed : 0, h[h.length - 1].t);
-    let d = `M${X(h[0].t)},${Y(h[0].sum)}`;
-    for (let i = 1; i < h.length; i++) d += `H${X(h[i].t)}V${Y(h[i].sum)}`;
-    d += `H${X(tEnd)}`;
-    s += `<path d="${d}" fill="none" stroke="${col}" stroke-width="2"/>`;
-    const last = h[h.length - 1];
-    s += `<circle cx="${X(tEnd)}" cy="${Y(last.sum)}" r="3" fill="${col}"/>`;
-  }
-  $('chart').innerHTML = s + '</svg>';
-  $('legend').innerHTML = `<span>Best Sum vs. solver time on this puzzle (lower is better)</span>`;
+  const all = { t0: 0, t1: tMax, y0: Math.max(0, Math.floor(yMin * 0.95)), y1: Math.ceil(yMax * 1.03) };
+  // the fight as it stands now: from the best Sum to the worst solver still in it, without the steep start
+  const nows = series.map((s) => s.now).sort((a, b) => a - b);
+  let lo = rec != null ? Math.min(rec, nows[0]) : nows[0], hi = nows[nows.length - 1];
+  hi = Math.min(hi, nows[0] * 1.6); hi = Math.max(hi, lo * 1.08, lo + 6);
+  const top = hi + (hi - lo) * 0.25;
+  let t0 = tMax;
+  for (const s of series) { const i = s.h.findIndex((p) => p.sum <= top); if (i >= 0) t0 = Math.min(t0, s.h[Math.max(0, i - 1)].t); }
+  t0 = Math.max(0, t0 - (tMax - t0) * 0.05);
+  const zoom = { t0, t1: tMax, y0: Math.max(0, Math.floor(lo - (hi - lo) * 0.1)), y1: Math.ceil(top) };
+  const base = { W: 300, L: 34, R: 8, T: 8, rec };
+  $('chart').innerHTML = sumChart(series, zoom, { ...base, H: 136, B: 20, clip: 'c-now', ticks: 4, times: true, stroke: 2, label: 'Best Sum per solver, recent' })
+    + sumChart(series, all, { ...base, H: 52, B: 4, T: 4, clip: 'c-all', ticks: 2, stroke: 1.2, zoom, label: 'Best Sum per solver, whole run' });
+  $('legend').innerHTML = `<span>Lower is better. Top: where the solvers stand now. Bottom: the whole run, the box marks the part shown on top.</span>`;
 }
 function niceTicks(a, b, n) {
   const span = b - a; if (span <= 0) return [a];
@@ -274,11 +336,12 @@ function renderTapes() {
   if (!rt || !S.play.sol) { $('tapes').innerHTML = ''; return; }
   $('tapes').innerHTML = rt.arms.map((a, i) => {
     const cells = [];
-    for (let j = 0; j < rt.period; j++) cells.push(`<i data-arm="${i}" data-j="${j}" class="${j >= a.tape.length ? 'blank' : ''}" title="${OM.INSTR[a.tape[j]] || ''}">${tapeGlyph(a.tape[j])}</i>`);
+    for (let j = 0; j < rt.period; j++) cells.push(`<i data-arm="${i}" data-j="${j}" class="${j >= a.tape.length ? 'blank' : ''}" data-k="${TAPE_KIND[a.tape[j]] || ''}" title="${OM.INSTR[a.tape[j]] || ''}">${tapeGlyph(a.tape[j])}</i>`);
     return `<div class="tape"><span class="lbl">${OM.ARMS[a.type].label}${a.start ? ' +' + a.start : ''}</span>${cells.join('')}</div>`;
   }).join('');
 }
 const TAPE_GLYPH = { a: '↺', d: '↻', q: '⟲', e: '⟳', w: '+', s: '−', g: '»', t: '«', f: 'G', r: 'D', O: '·' };
+const TAPE_KIND = { a: 'rot', d: 'rot', q: 'pvt', e: 'pvt', w: 'ext', s: 'ext', g: 'trk', t: 'trk', f: 'grab', r: 'grab', O: 'other' };
 const tapeGlyph = (c) => (c ? TAPE_GLYPH[c] || c : '');
 function highlightTape(cycle) {
   const rt = S.play.rt; if (!rt) return;
@@ -303,54 +366,93 @@ function computeBounds(rt, frames, sol) {
   const hw = Math.max((maxX - minX) / 2 + 0.8, 4), hh = Math.max((maxY - minY) / 2 + 0.8, 2.6);
   return { minX: cx - hw, maxX: cx + hw, minY: cy - hh, maxY: cy + hh };
 }
+// Elements: [light, base, dark]. The board is always dark, like a workbench, in both page themes.
+const EL_COL = {
+  1: ['#fff8e6', '#e8dcc0', '#9a8a68'], 2: ['#e2f6ff', '#8fd0ea', '#3f86a6'], 3: ['#e1f5cf', '#94c673', '#4d7c34'], 4: ['#ffd9b8', '#ee7f4f', '#a53a1c'], 5: ['#d6e6ff', '#6f9fee', '#2e54a6'],
+  6: ['#ffffff', '#c6ccd6', '#6d7581'], 7: ['#fff1a8', '#eec23e', '#96700e'], 8: ['#f6f9fc', '#c4ced9', '#6f7a87'], 9: ['#ffd2ab', '#dd8a4c', '#8a4719'], 10: ['#d8d3ce', '#9c958f', '#55504b'],
+  11: ['#e4ece8', '#adbab4', '#5f6d67'], 12: ['#a9acb5', '#6d7079', '#35373e'], 13: ['#ffe0ea', '#f09db8', '#a03f62'], 14: ['#c0b2d6', '#7e6d99', '#3f3353'], 16: ['#ffffff', '#e4dbf8', '#8870bd'],
+};
 function elColor(el) {
-  const dark = css('--bg').startsWith('#1');
-  const T = {
-    1: ['#e9e4d6', '#8f8a7c'], 2: ['#a9dcef', '#4e93ad'], 3: ['#9fca8a', '#4f7f3c'], 4: ['#f08a6a', '#a8432a'], 5: ['#7fa7ef', '#3a5fae'],
-    6: ['#d9dde3', '#7c848f'], 7: ['#f2cf5b', '#a07d14'], 8: ['#c9d1da', '#77818d'], 9: ['#e3955a', '#93501f'], 10: ['#a9a4a0', '#5f5a55'],
-    11: ['#b9c4bf', '#6a7772'], 12: ['#7d8088', '#43464d'],
-    13: ['#f4b6c9', '#a3506c'], 14: ['#8d7fa3', '#4b3f5e'], 16: ['#f3eefc', '#8b78b8'],
-  }[el] || ['#ccc', '#888'];
-  return { fill: T[0], edge: dark ? '#0b0f0e' : T[1], text: '#1a1d1c' };
+  const c = EL_COL[el] || ['#eee', '#bbb', '#777'];
+  return { fill: c[1], edge: c[2], text: '#221a10', light: c[0] };
+}
+const BOARD = { table: '#1b1510', cell: '#261e16', edge: '#3a2e20', brass: '#c79a4b', hi: '#f2d38c', lo: '#6f5121', steel: '#2c2620', text: '#f1e4c8' };
+const GLYPH = { // inlay colour and a mark for each kind of part
+  bonder: ['#d9a93f', '+'], multi: ['#e2b84d', '++'], triplex: ['#d8603f', '≡'], unbonder: ['#8c93a0', '×'], calc: ['#7fb3c9', '△'], dup: ['#7fc9b0', '⧉'],
+  proj: ['#b08ade', '↑'], purif: ['#c9a2e0', '⇈'], anim: ['#e08aa8', '☾'], disp: ['#a884d8', '✶'], unif: ['#c9b8f0', '✦'], disposal: ['#c96a4f', '∅'],
+  reject: ['#9fb0a8', '−'], divide: ['#d08a5a', '÷'], prolif: ['#a8c86a', '⁂'],
+};
+// an atom is drawn once per element and size, then copied: boards can hold hundreds
+const sprites = new Map();
+function atomSprite(el, r, dpr) {
+  const key = el + ':' + Math.round(r * dpr);
+  let c = sprites.get(key);
+  if (c) return c;
+  if (sprites.size > 120) sprites.clear();
+  const pad = 3, size = Math.ceil((r + pad) * 2 * dpr);
+  c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d'); g.scale(dpr, dpr);
+  const m = r + pad, col = EL_COL[el] || EL_COL[1];
+  const grad = g.createRadialGradient(m - r * 0.35, m - r * 0.4, r * 0.08, m, m, r);
+  grad.addColorStop(0, col[0]); grad.addColorStop(0.55, col[1]); grad.addColorStop(1, col[2]);
+  g.fillStyle = grad; g.beginPath(); g.arc(m, m, r, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = 'rgba(20,12,4,.65)'; g.lineWidth = Math.max(1, r * 0.06); g.stroke();
+  g.fillStyle = '#221a10'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `600 ${Math.max(8, r * 0.82)}px Cinzel, Georgia, serif`;
+  g.fillText(OM.EL_INFO[el] ? OM.EL_INFO[el].sym : '?', m, m + r * 0.05);
+  sprites.set(key, c);
+  return c;
 }
 function draw() {
   const r = cv.getBoundingClientRect(); const dpr = window.devicePixelRatio || 1;
   if (cv.width !== Math.round(r.width * dpr) || cv.height !== Math.round(r.height * dpr)) { cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr); }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   const W = r.width, H = r.height;
-  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = BOARD.table; ctx.fillRect(0, 0, W, H);
   const P = S.play;
   const b = P.bounds || { minX: -4, maxX: 4, minY: -3, maxY: 3 };
   const scale = Math.min(W / (b.maxX - b.minX), H / (b.maxY - b.minY));
   const ox = W / 2 - ((b.minX + b.maxX) / 2) * scale, oy = H / 2 + ((b.minY + b.maxY) / 2) * scale;
   const X = (x) => ox + x * scale, Y = (y) => oy - y * scale;
   const HX = (u, v) => { const [x, y] = OM.toXY(u, v); return [X(x), Y(y)]; };
-  // hex grid
-  ctx.strokeStyle = css('--grid'); ctx.lineWidth = 1;
   const R = scale / Math.sqrt(3);
   const [u0, v0] = OM.fromXY(b.minX, b.minY), [u1, v1] = OM.fromXY(b.maxX, b.maxY);
+  ctx.lineWidth = 1; ctx.strokeStyle = BOARD.edge; ctx.fillStyle = BOARD.cell;
   for (let v = Math.min(v0, v1) - 2; v <= Math.max(v0, v1) + 2; v++) for (let u = Math.min(u0, u1) - 4; u <= Math.max(u0, u1) + 4; u++) {
-    const [x, y] = HX(u, v); if (x < -R || x > W + R || y < -R || y > H + R) continue; hexPath(x, y, R * 0.97); ctx.stroke();
+    const [x, y] = HX(u, v); if (x < -R || x > W + R || y < -R || y > H + R) continue; hexPath(x, y, R * 0.93); ctx.fill(); ctx.stroke();
   }
   if (!P.rt || !P.frames || !P.frames.length) return;
-  const rt = P.rt, sol = P.sol;
-  // glyphs
-  const gcol = { bonder: '--glyph-bond', multi: '--glyph-bond', triplex: '--glyph-bond', unbonder: '--glyph-unbond', calc: '--glyph-calc', dup: '--glyph-calc', proj: '--glyph-proj', purif: '--glyph-proj', anim: '--glyph-conv', disp: '--glyph-conv', unif: '--glyph-conv', disposal: '--glyph-disp' };
+  const rt = P.rt;
+  // glyphs: brass plates with a coloured inlay
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   for (const g of rt.glyphs) {
-    ctx.fillStyle = css(gcol[g.type]);
-    for (const [u, v] of g.cells) { const [x, y] = HX(u, v); hexPath(x, y, R * 0.9); ctx.fill(); }
-    if (g.cells.length === 2) { const [x0, y0] = HX(...g.cells[0]), [x1, y1] = HX(...g.cells[1]); ctx.strokeStyle = css(gcol[g.type]); ctx.lineWidth = scale * 0.5; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); }
-    const [x, y] = HX(...g.cells[0]);
-    ctx.fillStyle = css('--ink'); ctx.font = `600 ${Math.max(9, scale * 0.2)}px IBM Plex Sans, sans-serif`; ctx.textAlign = 'center';
-    ctx.globalAlpha = 0.55; ctx.fillText(OM.GLYPHS[g.type].label.slice(0, 5).toUpperCase(), x, y + scale * 0.42); ctx.globalAlpha = 1;
+    const [col, mark] = GLYPH[g.type] || ['#999', '?'];
+    const pts = g.cells.map(([u, v]) => HX(u, v));
+    ctx.strokeStyle = BOARD.lo; ctx.lineCap = 'round'; ctx.lineWidth = scale * 0.62; ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.stroke();
+    ctx.strokeStyle = BOARD.brass; ctx.lineWidth = scale * 0.5; ctx.stroke();
+    for (const [x, y] of pts) {
+      ctx.fillStyle = BOARD.brass; ctx.beginPath(); ctx.arc(x, y, scale * 0.42, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = BOARD.table; ctx.beginPath(); ctx.arc(x, y, scale * 0.35, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = col; ctx.globalAlpha = 0.85; ctx.beginPath(); ctx.arc(x, y, scale * 0.3, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = BOARD.table; ctx.font = `600 ${Math.max(9, scale * 0.3)}px IBM Plex Sans, sans-serif`;
+    ctx.fillText(mark, pts[0][0], pts[0][1]);
   }
-  // tracks
-  for (const a of rt.arms) if (a.track) { ctx.strokeStyle = css('--muted'); ctx.lineWidth = scale * 0.12; ctx.beginPath(); a.track.hexes.forEach(([u, v], i) => { const [x, y] = HX(u, v); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); if (a.track.loop) ctx.closePath(); ctx.stroke(); }
-  // inputs / outputs
-  for (const inp of rt.inputs) for (const c of inp.cells) { const [x, y] = HX(c.u, c.v); ctx.setLineDash([4, 4]); ctx.strokeStyle = css('--accent'); ctx.lineWidth = 1.5; hexPath(x, y, R * 0.85); ctx.stroke(); ctx.setLineDash([]); }
-  for (const o of rt.outputs) {
-    for (const c of o.cells) { const [x, y] = HX(c.u, c.v); ctx.strokeStyle = css('--brass'); ctx.lineWidth = 2; hexPath(x, y, R * 0.85); ctx.stroke();
-      ctx.globalAlpha = 0.35; ctx.fillStyle = elColor(c.el).fill; ctx.beginPath(); ctx.arc(x, y, scale * 0.3, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1; }
+  // tracks: two rails and sleepers
+  for (const a of rt.arms) if (a.track) {
+    const line = () => { ctx.beginPath(); a.track.hexes.forEach(([u, v], i) => { const [x, y] = HX(u, v); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); if (a.track.loop) ctx.closePath(); };
+    ctx.lineCap = 'round'; line();
+    ctx.strokeStyle = BOARD.lo; ctx.lineWidth = scale * 0.3; ctx.stroke();
+    ctx.strokeStyle = BOARD.table; ctx.lineWidth = scale * 0.2; ctx.stroke();
+    ctx.strokeStyle = BOARD.brass; ctx.lineWidth = scale * 0.04; ctx.setLineDash([scale * 0.06, scale * 0.14]); ctx.lineCap = 'butt'; line(); ctx.stroke(); ctx.setLineDash([]);
+  }
+  // inputs and outputs: rings, with the expected atoms as ghosts
+  const ring = (x, y, col, dash) => { ctx.strokeStyle = col; ctx.lineWidth = Math.max(1.5, scale * 0.05); if (dash) ctx.setLineDash([scale * 0.12, scale * 0.09]); ctx.beginPath(); ctx.arc(x, y, scale * 0.44, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]); };
+  for (const inp of rt.inputs) for (const c of inp.cells) { const [x, y] = HX(c.u, c.v); ring(x, y, '#6fc2b4', true); }
+  for (const o of rt.outputs) for (const c of o.cells) {
+    const [x, y] = HX(c.u, c.v);
+    ctx.globalAlpha = 0.3; ctx.fillStyle = elColor(c.el).fill; ctx.beginPath(); ctx.arc(x, y, scale * 0.34, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
+    ring(x, y, BOARD.hi, false);
   }
   // frame interpolation
   const total = P.frames.length;
@@ -368,48 +470,65 @@ function draw() {
     }
     pos.set(a.u * 10000 + a.v, [X(x), Y(y), a]);
   }
+  const ar = scale * OM.ATOM_R;
   // arms
   rt.arms.forEach((arm, i) => {
-    const s = f.arms[i];
+    const st = f.arms[i];
     const up = mv && mv.arms.find((q) => q.i === i);
-    let rot = s.rot, len = s.len, bu = s.u, bv = s.v;
-    let [bx, by] = OM.toXY(bu, bv);
+    let rot = st.rot, len = st.len;
+    let [bx, by] = OM.toXY(st.u, st.v);
     if (up) { if (up.rot) rot += up.rot * ease; if (up.len) len += up.len * ease; if (up.du !== undefined) { const [dx, dy] = OM.toXY(up.du, up.dv); bx += dx * ease; by += dy * ease; } }
-    const grab = f.grab ? f.grab[i] : s.grabbing;
-    ctx.strokeStyle = css('--ink'); ctx.lineCap = 'round';
+    const grab = f.grab ? f.grab[i] : st.grabbing;
+    const hub = scale * OM.BASE_R * 1.15;
+    ctx.lineCap = 'round';
     for (const g of arm.grips) {
       const ang = (rot + g) * Math.PI / 3;
       const tx = bx + Math.cos(ang) * len, ty = by + Math.sin(ang) * len;
-      ctx.lineWidth = scale * 0.16; ctx.globalAlpha = 0.8; ctx.beginPath(); ctx.moveTo(X(bx), Y(by)); ctx.lineTo(X(tx), Y(ty)); ctx.stroke(); ctx.globalAlpha = 1;
-      ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(X(tx), Y(ty), scale * (grab ? 0.2 : 0.27), 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = 'rgba(0,0,0,.4)'; ctx.lineWidth = scale * 0.2; ctx.beginPath(); ctx.moveTo(X(bx) + 2, Y(by) + 3); ctx.lineTo(X(tx) + 2, Y(ty) + 3); ctx.stroke();
+      ctx.strokeStyle = BOARD.lo; ctx.lineWidth = scale * 0.18; ctx.beginPath(); ctx.moveTo(X(bx), Y(by)); ctx.lineTo(X(tx), Y(ty)); ctx.stroke();
+      ctx.strokeStyle = BOARD.brass; ctx.lineWidth = scale * 0.1; ctx.stroke();
+      ctx.strokeStyle = grab ? BOARD.hi : BOARD.brass; ctx.lineWidth = grab ? scale * 0.09 : scale * 0.06;
+      ctx.beginPath(); ctx.arc(X(tx), Y(ty), scale * (grab ? 0.17 : 0.24), 0, Math.PI * 2); ctx.stroke();
     }
-    ctx.fillStyle = css('--ink'); ctx.beginPath(); ctx.arc(X(bx), Y(by), scale * OM.BASE_R * 1.1, 0, Math.PI * 2); ctx.fill();
+    const grad = ctx.createRadialGradient(X(bx) - hub * 0.3, Y(by) - hub * 0.3, hub * 0.1, X(bx), Y(by), hub);
+    grad.addColorStop(0, BOARD.hi); grad.addColorStop(0.7, BOARD.brass); grad.addColorStop(1, BOARD.lo);
+    ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(X(bx), Y(by), hub, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = BOARD.table; ctx.beginPath(); ctx.arc(X(bx), Y(by), hub * 0.35, 0, Math.PI * 2); ctx.fill();
   });
-  // bonds then atoms
+  // bonds and atoms on top, so that every element stays readable
+  ctx.fillStyle = 'rgba(0,0,0,.35)';
+  for (const [, [x, y]] of pos) { ctx.beginPath(); ctx.arc(x + ar * 0.1, y + ar * 0.16, ar, 0, Math.PI * 2); ctx.fill(); }
   ctx.lineCap = 'butt';
   for (const [, [x, y, a]] of pos) {
     for (let d = 0; d < 3; d++) {
       const tri = a.t ? (a.t >>> (3 * d)) & 7 : 0;
       if (!(a.b & (1 << d)) && !tri) continue;
       const n = pos.get((a.u + OM.DIRS[d][0]) * 10000 + a.v + OM.DIRS[d][1]); if (!n) continue;
-      if (tri) { // triplex: one thin stroke per colour component present
-        const cols = ['#c8372d', '#d8a31a', '#222']; let k = 0;
+      if (tri) {
+        const cols = ['#e2483a', '#f0c030', '#15110c']; let k = 0;
         for (let c = 0; c < 3; c++) if (tri & (1 << c)) {
-          const off = (k++ - 1) * scale * 0.07, nx = -(n[1] - y), ny = n[0] - x, L = Math.hypot(nx, ny) || 1;
-          ctx.strokeStyle = cols[c]; ctx.lineWidth = scale * 0.045; ctx.beginPath(); ctx.moveTo(x + nx / L * off, y + ny / L * off); ctx.lineTo(n[0] + nx / L * off, n[1] + ny / L * off); ctx.stroke();
+          const off = (k++ - 1) * scale * 0.09, nx = -(n[1] - y), ny = n[0] - x, L = Math.hypot(nx, ny) || 1;
+          ctx.strokeStyle = cols[c]; ctx.lineWidth = scale * 0.06; ctx.beginPath(); ctx.moveTo(x + nx / L * off, y + ny / L * off); ctx.lineTo(n[0] + nx / L * off, n[1] + ny / L * off); ctx.stroke();
         }
         continue;
       }
-      ctx.strokeStyle = css('--ink'); ctx.globalAlpha = 0.7; ctx.lineWidth = scale * 0.12; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(n[0], n[1]); ctx.stroke(); ctx.globalAlpha = 1;
+      ctx.strokeStyle = BOARD.lo; ctx.lineWidth = scale * 0.17; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(n[0], n[1]); ctx.stroke();
+      ctx.strokeStyle = BOARD.hi; ctx.lineWidth = scale * 0.06; ctx.stroke();
     }
   }
-  const ar = scale * OM.ATOM_R;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const dpx = window.devicePixelRatio || 1;
   for (const [, [x, y, a]] of pos) {
-    const c = elColor(a.el);
-    ctx.fillStyle = c.fill; ctx.strokeStyle = c.edge; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y, ar, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = c.text; ctx.font = `500 ${Math.max(8, ar * 0.8)}px IBM Plex Mono, monospace`; ctx.fillText(OM.EL_INFO[a.el].sym, x, y + 0.5);
+    const sp = atomSprite(a.el, ar, dpx), s = sp.width / dpx;
+    ctx.drawImage(sp, x - s / 2, y - s / 2, s, s);
   }
+  rt.arms.forEach((arm, i) => {
+    const st = f.arms[i], up = mv && mv.arms.find((q) => q.i === i);
+    if (!(f.grab ? f.grab[i] : st.grabbing)) return;
+    let rot = st.rot, len = st.len, [bx, by] = OM.toXY(st.u, st.v);
+    if (up) { if (up.rot) rot += up.rot * ease; if (up.len) len += up.len * ease; if (up.du !== undefined) { const [dx, dy] = OM.toXY(up.du, up.dv); bx += dx * ease; by += dy * ease; } }
+    ctx.strokeStyle = BOARD.hi; ctx.lineWidth = Math.max(1.5, scale * 0.05);
+    for (const g of arm.grips) { const ang = (rot + g) * Math.PI / 3; ctx.beginPath(); ctx.arc(X(bx + Math.cos(ang) * len), Y(by + Math.sin(ang) * len), ar * 1.08, 0, Math.PI * 2); ctx.stroke(); }
+  });
   ctx.textBaseline = 'alphabetic';
   if (cv === mainCv) {
     $('cyc').textContent = `cycle ${f.cycle} / ${P.score ? P.score.cycles : total} · outputs ${f.out.reduce((s, x) => s + x, 0)}`;
@@ -455,7 +574,7 @@ function renderPanel() {
       <button class="chip ghost" id="threads-auto" aria-pressed="${!S.threads}">Auto</button>
       <span class="note mono">${S.running ? S.threadsInUse : 0} workers · ${S.cores} cores · ${Math.round(S.rate).toLocaleString()} sims/s · ${util.toFixed(0)}% busy</span>
       <span class="note">${S.saved} results saved</span>
-      <button class="chip ghost" id="forget">${S.forgetArmed ? 'Click again to clear' : 'Forget saved'}</button>
+      <button class="chip danger" id="forget">🗑 Delete saved results…</button>
     </div>`;
   const panelEl = $('panel');
   const active = document.activeElement && document.activeElement.id === 'threads';
@@ -467,10 +586,11 @@ function renderPanel() {
   if (S.compare) $('cmp-exit').onclick = () => control({ compare: null });
   $('threads').onchange = () => control({ threads: Math.max(1, +$('threads').value | 0) });
   $('threads-auto').onclick = () => control({ threads: 0 });
-  $('forget').onclick = () => {
-    if (!S.forgetArmed) { S.forgetArmed = true; panelEl.dataset.html = ''; renderPanel(); setTimeout(() => { S.forgetArmed = false; panelEl.dataset.html = ''; renderPanel(); }, 4000); return; }
-    S.forgetArmed = false; S.results = {}; S.stats = {}; control({ forget: true }); toast('Saved results cleared');
-  };
+  $('forget').onclick = () => modal({
+    title: 'Delete all saved results?',
+    html: `<p>This permanently deletes the <b>${S.saved} best machines</b> the solvers have found, on every puzzle. The solvers then start again from nothing, and the overview goes back to empty.</p><p>It does not touch training or checkpoints. <b>This cannot be undone.</b></p>`,
+    actions: [{ label: 'Cancel' }, { label: 'Delete everything', cls: 'danger', fn: () => { S.results = {}; S.stats = {}; for (const id of Object.keys(RUNNERS)) { S.results[id] = {}; S.stats[id] = {}; } control({ forget: true }); toast('Saved results deleted'); } }],
+  });
 }
 function renderAll() { renderPanel(); renderList(); renderRecipe(); renderRace(); refreshPlayback(true); }
 
@@ -487,7 +607,7 @@ function setTab(t) {
 $('tab-race').onclick = () => setTab('race');
 $('tab-train').onclick = () => setTab('training');
 window.addEventListener('hashchange', () => setTab(location.hash === '#training' ? 'training' : 'race'));
-window.OL = { drawOn, makePlay, api, esc, fmt, toast, css, molSVG, TAPE_GLYPH, summaryOf, loadFull, full: S.full, state: S };
+window.OL = { drawOn, makePlay, api, esc, modal, fmt, toast, css, molSVG, TAPE_GLYPH, summaryOf, loadFull, full: S.full, state: S };
 
 // ---------------------------------------------------------------- controls
 $('run').onclick = () => control({ running: !S.running });

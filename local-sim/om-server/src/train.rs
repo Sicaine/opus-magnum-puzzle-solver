@@ -76,6 +76,8 @@ pub struct Checkpoint {
 pub struct Run {
     pub id: String,
     pub name: String,
+    /// why this run exists, in a few words
+    #[serde(default)] pub reason: String,
     pub created: f64,
     /// (parent run, checkpoint) this run was branched from
     pub parent: Option<(String, String)>,
@@ -103,6 +105,8 @@ pub struct Run {
     #[serde(default)] pub diag: Value,
     #[serde(default)] pub records: Vec<Value>,
     #[serde(default)] pub tests: Vec<TestJob>,
+    /// what the trainer's jobs are doing right now: evaluation, hindsight, plateau
+    #[serde(default)] pub jobs: Value,
 }
 
 /// "Test this checkpoint on these puzzles": queued from the UI, run by the trainer.
@@ -125,9 +129,9 @@ pub struct TestJob {
 }
 impl Run {
     fn new(id: String, name: String, parent: Option<(String, String)>, settings: Value, stage: &str) -> Run {
-        Run { id, name, created: now_s(), parent, stage: stage.into(), status: "paused".into(), settings, settings_version: 1, restart_pending: vec![], restart_requested: 0,
+        Run { id, name, reason: String::new(), created: now_s(), parent, stage: stage.into(), status: "paused".into(), settings, settings_version: 1, restart_pending: vec![], restart_requested: 0,
               trainer_stage: None, trainer_status: None, step: 0.0, stage_progress: 0.0, stage_done: BTreeMap::new(), metrics: BTreeMap::new(), checkpoints: vec![], log: vec![],
-              throughput: Value::Null, data: Value::Null, sample: Value::Null, diag: Value::Null, records: vec![], tests: vec![] }
+              throughput: Value::Null, data: Value::Null, sample: Value::Null, diag: Value::Null, records: vec![], tests: vec![], jobs: Value::Null }
     }
     pub fn note(&mut self, kind: &str, msg: String) { self.log.push(LogEntry { t: now_s(), kind: kind.into(), msg }); if self.log.len() > 500 { self.log.drain(0..100); } }
 }
@@ -204,12 +208,28 @@ impl Training {
                 let c = r.checkpoints.iter().find(|c| c.id == ck).ok_or("no such checkpoint")?;
                 let mut s = r.settings.clone();
                 if let Some(over) = a["settings"].as_object() { merge(&mut s, &Value::Object(over.clone())); }
-                (s, c.stage.clone(), format!("{} from {}", r.name, ck))
+                (s, c.stage.clone(), a["name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or(format!("{} from {}", r.name, ck)))
             };
             let id = format!("run-{}", st.runs.len() + 1);
             let mut r = Run::new(id.clone(), name, Some((run_id.clone(), a["checkpoint"].as_str().unwrap().to_string())), settings, &stage);
+            r.reason = a["reason"].as_str().unwrap_or("").to_string();
             r.status = "running".into();
             r.note("info", format!("branched from {} at {}", run_id, a["checkpoint"].as_str().unwrap()));
+            for o in st.runs.iter_mut() { if o.status == "running" { o.status = "paused".into(); o.note("info", "paused: another run was started".into()); } }
+            st.runs.push(r);
+            st.active = Some(id);
+            self.mark();
+            return Ok(());
+        }
+        if action == "new" {
+            let r = st.runs.iter().find(|r| r.id == run_id).ok_or("no such run")?;
+            let mut settings = r.settings.clone();
+            if let Some(over) = a["settings"].as_object() { merge(&mut settings, &Value::Object(over.clone())); }
+            let id = format!("run-{}", st.runs.len() + 1);
+            let mut r = Run::new(id.clone(), a["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_string(), None, settings, STAGES[0]);
+            r.reason = a["reason"].as_str().unwrap_or("").to_string();
+            r.status = "running".into();
+            r.note("info", "started from scratch: new weights, imitation first".into());
             for o in st.runs.iter_mut() { if o.status == "running" { o.status = "paused".into(); o.note("info", "paused: another run was started".into()); } }
             st.runs.push(r);
             st.active = Some(id);
@@ -256,7 +276,10 @@ impl Training {
                 for c in r.checkpoints.iter_mut() { c.promoted = c.id == ck; }
                 r.note("control", format!("checkpoint {ck} promoted to the neural solver"));
             }
-            "rename" => { r.name = a["name"].as_str().unwrap_or(&r.name).to_string(); }
+            "rename" => {
+                r.name = a["name"].as_str().unwrap_or(&r.name).to_string();
+                if let Some(x) = a["reason"].as_str() { r.reason = x.to_string(); }
+            }
             "test" => {
                 let ck = a["checkpoint"].as_str().ok_or("pick a checkpoint")?.to_string();
                 if !r.checkpoints.iter().any(|c| c.id == ck) { return Err("no such checkpoint".into()); }
@@ -332,6 +355,7 @@ impl Training {
                     let ck = e.get("checkpoint").and_then(|x| x.as_str()).unwrap_or("");
                     if let Some(c) = r.checkpoints.iter_mut().find(|c| c.id == ck) { c.eval = Some(Value::Object(e.clone())); }
                 }
+                if !rep["jobs"].is_null() { r.jobs = rep["jobs"].clone(); }
                 if !rep["throughput"].is_null() { r.throughput = rep["throughput"].clone(); for (k, v) in rep["throughput"].as_object().into_iter().flatten() { if let Some(v) = v.as_f64() { push_point(r.metrics.entry(format!("tp.{k}")).or_default(), Point { t, step: r.step, v }); } } }
                 if !rep["data"].is_null() { r.data = rep["data"].clone(); }
                 if !rep["sample"].is_null() { r.sample = rep["sample"].clone(); }

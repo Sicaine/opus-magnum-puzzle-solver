@@ -11,9 +11,61 @@ const css = (v) => OL().css(v);
 const T = { st: null, visible: false, timer: null, group: null, edits: {}, formKey: '', selCkpt: null, series: null, showRuns: {}, gpuHist: {}, charts: {}, hover: null, range: 0, showDetail: false, play: null, playKey: null, raf: 0, last: 0 };
 const RUN_COLORS = ['--c-planner-3', '--c-evolution-2', '--c-nrpa-1', '--c-hybrid-1', '--c-planner-2', '--c-evolution-1'];
 const STAGE = {
-  imitation: { label: 'Imitation', sub: 'warm start: learn from leaderboard, solver and hindsight solutions' },
-  selfplay: { label: 'Self-play', sub: 'AlphaZero-style search; the network trains on its own improved attempts' },
+  imitation: { label: 'Imitation', sub: 'Copies known working machines, so that the network does not start from nothing.' },
+  selfplay: { label: 'Self-play', sub: 'Solves puzzles alone. A search finds better moves than the network, and the network learns from them.' },
 };
+const DEFAULTS = { lookaheads_max: 64, layout_scorer: true, auto_lookaheads: true, auto_curriculum: true, auto_pause: true, fresh_layouts: true, plateau_steps: 20000, teacher: false };
+const HELP = {
+  mix_leaderboard: 'Share of known-machine data taken from public record solutions. These are the best examples we have.',
+  mix_solver: 'Share taken from machines our classical solvers built. Includes Pipeline, so it covers long machines and polymers.',
+  mix_hindsight: 'Share taken from random machines, relabelled as the answer to whatever they happened to build.',
+  lr: 'How big a step the network takes on each update. Too high and it forgets, too low and it learns slowly.',
+  batch: 'How many decisions each training step looks at. Bigger is smoother but slower.',
+  max_steps: 'Imitation stops after this many steps at the latest.',
+  target_accuracy: 'Imitation stops once the network copies this share of expert moves correctly.',
+  auto_advance: 'Move on to self-play by itself when imitation finishes.',
+  lookaheads: 'How many futures the search tries before each move. More finds better moves, but each one costs a network call.',
+  auto_lookaheads: 'Raises the look-aheads by itself when progress stalls.',
+  lookaheads_max: 'The most look-aheads the automatic rule may use.',
+  difficulty_min: 'Easiest generated puzzles used in self-play.',
+  difficulty_max: 'Hardest old generated puzzles allowed. The rich puzzles use 3 times the current ceiling.',
+  auto_curriculum: 'Keeps self-play hard but doable: harder when over 50 % are solved, easier under 20 %.',
+  leaderboard_share: 'Share of attempts spent on real leaderboard puzzles.',
+  reward_percentile: 'An attempt counts as a win if it beats this share of recent attempts on the puzzle. 0.75 means better than 3 of 4.',
+  w_cost: 'How much cost counts in the score. All three at 1 means the plain Sum.',
+  w_cycles: 'How much cycles count in the score. All three at 1 means the plain Sum.',
+  w_area: 'How much area counts in the score. All three at 1 means the plain Sum.',
+  checkpoint_every: 'Saves the network every this many steps.',
+  eval_every: 'Runs the held-out exam on every Nth checkpoint. Self-play pauses during the exam, so low values cost practice time.',
+  fresh_layouts: 'Replaces the sampled layouts regularly, so the network sees new ones.',
+  layout_scorer: 'Lets the network pick which layouts look promising, for half of the fresh layouts.',
+  auto_pause: 'Pauses the run when the exam stops improving, so idle machine time costs nothing.',
+  plateau_steps: 'How long the exam may stay flat before the run pauses.',
+  model: 'The size of the network. A different size cannot reuse any learned weights, so it needs a new run from scratch.',
+  teacher: 'Shows the network a hint about the next target. An experiment that did not help.',
+  inference_gpus: 'GPU that runs the network during self-play.',
+  learner_gpus: 'GPU that trains the network.',
+  replay_buffer: 'How many decisions are kept in memory to train on. Oldest self-play goes first.',
+};
+const TP_HELP = {
+  evals_per_s: 'How many positions the network judges per second. This is the main speed limit of self-play.',
+  attempts_per_s: 'Finished puzzle attempts per second. Lower is normal when attempts get longer.',
+  train_steps_per_s: 'Network updates per second, each on one batch of 2,048 decisions.',
+  samples_produced_per_s: 'New decisions from self-play per second.',
+  samples_consumed_per_s: 'Decisions read by training per second, known machines included.',
+  hindsight_per_s: 'New hindsight examples per second. Zero when that job is off.',
+};
+// tier: real = the score that counts, health = useful signs, more = details for debugging
+const METRICS = {
+  'held-out solved': { label: 'Held-out solved', tier: 'real', what: 'Puzzles the network never trained on. The same fixed exam each time, so this is the honest progress number.', read: 'Up is better. Goal: above the red classical line.' },
+  selfplay_solved: { label: 'Self-play solved', tier: 'real', what: 'Share of practice attempts that work.', read: 'It falls when practice gets harder, on purpose: the curriculum keeps it between 20 and 50 %. A falling line here does not mean a worse network.' },
+  accuracy: { label: 'Move accuracy', tier: 'health', what: 'How often the network picks the expert move. Solid: training data. Dashed: puzzles it never saw.', read: 'Dashed is what counts. It dips when new kinds of puzzles arrive.' },
+  search_agreement: { label: 'Search agreement', tier: 'health', what: 'How often the network already picks what the search would pick.', read: 'Low means the search still teaches it a lot. It drops when harder puzzles come in.' },
+  selfplay_reward: { label: 'Self-play reward', tier: 'health', what: 'Average win score in self-play, from −1 to +1.', read: 'Wins mean beating your own recent attempts, so this stays near a balance by design. A slow slide is no alarm.' },
+  curriculum_ceiling: { label: 'Difficulty ceiling', tier: 'health', what: 'The hardest old generated puzzles currently played.', read: 'Up means it can handle harder puzzles. Set by the automatic curriculum.' },
+  lookaheads: { label: 'Look-aheads', tier: 'health', what: 'Futures tried per move.', read: 'A setting, not a score.' },
+};
+const METRIC_FALLBACK = { what: 'A training detail, useful for finding bugs.', read: 'Not a measure of how good the network is.' };
 const GROUP_LABEL = { imitation: 'Imitation', selfplay: 'Self-play', common: 'Both stages' };
 const TP_LABEL = { evals_per_s: 'Network evals/s', attempts_per_s: 'Self-play attempts/s', train_steps_per_s: 'Training steps/s', samples_produced_per_s: 'Samples produced/s', samples_consumed_per_s: 'Samples consumed/s', hindsight_per_s: 'Hindsight examples/s' };
 
@@ -41,13 +93,33 @@ async function control(c) {
   catch (e) { OL().toast(e.message.slice(0, 160)); return false; }
 }
 const activeRun = () => T.st && T.st.runs.find((r) => r.id === T.st.active);
+const runById = (id) => T.st.runs.find((r) => r.id === id);
+const runNo = (id) => id.split('-')[1];
+const ckNo = (id) => +id.split('-')[1];
+const ckName = (runId, ck) => `R${runNo(runId)}·${ckNo(ck)}`;
+// a run and its ancestors, oldest first, each cut where the next one branched off
+function lineage(run) {
+  const out = []; let r = run, upto = null;
+  while (r) { out.unshift({ run: r, upto }); upto = r.parent ? ckNo(r.parent[1]) : null; r = r.parent ? runById(r.parent[0]) : null; }
+  return out;
+}
+const chainCheckpoints = (run) => lineage(run).flatMap(({ run: r, upto }) => r.checkpoints.filter((c) => upto == null || ckNo(c.id) <= upto).map((c) => ({ ...c, run: r.id })));
+const untilText = (s) => s == null || !isFinite(s) ? '–' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
+// when the automatic jobs happen next, from the run's own settings and speed
+function schedule(run) {
+  const sp = run.settings.selfplay, v = (run.throughput && run.throughput.train_steps_per_s) || 0;
+  const every = sp.checkpoint_every || 2000, n = (run.jobs && run.jobs.ckpt_n) || run.checkpoints.length;
+  const toCk = every - (run.step % every), left = (sp.eval_every || 1) - (n % (sp.eval_every || 1)) - 1;
+  const toEval = toCk + Math.max(0, left) * every;
+  return { every, toCk, toEval, secCk: v ? toCk / v : null, secEval: v ? toEval / v : null };
+}
 const runColor = (id) => { const i = T.st.runs.findIndex((r) => r.id === id); return `var(${RUN_COLORS[Math.max(0, i) % RUN_COLORS.length]})`; };
 const last = (run, key) => { const s = run.metrics[key]; return s && s.length ? s[s.length - 1].v : null; };
 
 function render() {
   const run = activeRun(); if (!run) return;
   if (!T.group) T.group = run.stage;
-  renderStatus(run); renderPipeline(run); renderSettings(run); renderCurves(run); renderResults(run); redrawHover();
+  renderStatus(run); renderPipeline(run); renderSettings(run); renderCurves(run); renderTree(run); renderResults(run); redrawHover();
   renderHardware(); renderThroughput(run); renderData(run); renderLog(run); renderSample(run); renderTests(run);
 }
 
@@ -56,40 +128,80 @@ function renderStatus(run) {
   const tr = T.st.trainer;
   const conn = tr.connected ? `<span class="badge ok">● Trainer connected · ${esc((tr.info && tr.info.name) || 'trainer')} · ${ago(tr.lastSeen)}</span>`
     : `<span class="badge bad">● No trainer connected${tr.lastSeen ? ' · last seen ' + ago(tr.lastSeen) : ''}</span>`;
-  const opts = T.st.runs.map((r) => `<option value="${esc(r.id)}" ${r.id === run.id ? 'selected' : ''}>${esc(r.name)}${r.parent ? ' ↳' : ''}</option>`).join('');
+  const opts = T.st.runs.map((r) => `<option value="${esc(r.id)}" ${r.id === run.id ? 'selected' : ''}>R${runNo(r.id)} · ${esc(r.name)}</option>`).join('');
   const differs = run.trainer_status && run.trainer_status !== run.status && tr.connected;
   const pill = `<span class="badge ${run.status === 'running' ? 'ok' : run.status === 'stopped' ? 'bad' : 'warn'}">${esc(run.status)}${differs ? ' (trainer: ' + esc(run.trainer_status) + ')' : ''}</span>`;
   const btns = run.status === 'running'
     ? `<button class="btn" data-act="pause">Pause</button><button class="btn" data-act="stop">Stop</button>`
     : `<button class="btn primary" data-act="start">${run.status === 'stopped' ? 'Start again' : run.step > 0 ? 'Resume' : 'Start'}</button>${run.status !== 'stopped' ? '<button class="btn" data-act="stop">Stop</button>' : ''}`;
-  setHTML($('t-status'), `<label class="field" for="t-run">Run <select id="t-run" data-act="select-run">${opts}</select></label><span id="t-pill"></span><span class="controls">${btns}</span><span id="t-conn"></span>`);
+  setHTML($('t-status'), `<label class="field" for="t-run">Run <select id="t-run" data-act="select-run" data-tip="Switching runs moves the trainer to that run. The current one pauses.">${opts}</select></label><span id="t-pill"></span><span class="controls">${btns}<button class="btn" data-act="new-run" data-tip="A new network from nothing, with any model size. The current run pauses and stays saved.">New run…</button></span><span id="t-conn"></span>`);
   setHTML($('t-pill'), pill + ` <span class="note mono">step ${fmtN(run.step)}</span>`);
   setHTML($('t-conn'), conn);
 }
 
 // ---------------------------------------------------------------- pipeline
+function batchShares(run) {
+  const d = run.data || {}, m = run.settings.imitation;
+  const known = { leaderboard: m.mix_leaderboard, solver: m.mix_solver, hindsight: m.mix_hindsight };
+  const tot = Object.values(known).reduce((a, b) => a + b, 0) || 1, own = run.stage === 'selfplay' && d.selfplay > 0 ? 0.7 : 0;
+  const raw = { selfplay: own };
+  for (const k of Object.keys(known)) raw[k] = (1 - own) * known[k] / tot;
+  for (const k of Object.keys(raw)) raw[k] *= Math.min(1, (d[k] || 0) / 200000);
+  const sum = Object.values(raw).reduce((a, b) => a + b, 0) || 1;
+  for (const k of Object.keys(raw)) raw[k] /= sum;
+  return raw;
+}
+const SOURCES = [['leaderboard', 'Expert records', '--c-planner-3'], ['solver', 'Classical machines', '--c-evolution-2'], ['hindsight', 'Hindsight', '--c-nrpa-1'], ['selfplay', 'Own attempts', '--accent']];
+function evalLine(run) {
+  const e = run.jobs && run.jobs.eval, sch = schedule(run);
+  if (!run.settings.jobs.eval_job) return 'Off. No exam runs.';
+  if (e && e.state === 'running') {
+    const pc = e.total ? Math.round(100 * e.done / e.total) : 0;
+    return `<span class="j-live">● Running now</span> on ${esc(ckName(run.id, e.checkpoint))}: part ${e.pass_no || 1} of ${e.passes || 5}, ${esc(e.pass || '')}, ${pc}% · ${untilText(T.st.now - e.started)} so far. Self-play waits.`;
+  }
+  const ev = chainCheckpoints(run).filter((c) => c.eval && c.eval.puzzles).pop();
+  const last = ev ? (() => { const x = evalStats(ev); return `Last: <b>${x.solved}/${x.total}</b>, ${ago(ev.t)}.`; })() : 'No exam yet.';
+  return `${last} Next in about ${untilText(sch.secEval)}.`;
+}
 function renderPipeline(run) {
   const stages = T.st.stages; const cur = stages.indexOf(run.stage);
-  const cards = stages.map((s, i) => {
-    const state = i < cur || run.stage_done[s] && i !== cur ? 'done' : i === cur ? (run.status === 'running' ? 'running' : run.status) : 'waiting';
-    const prog = i < cur ? 1 : i === cur ? run.stage_progress || 0 : 0;
-    const kv = s === 'imitation'
-      ? `<span>accuracy <b>${pct(last(run, 'accuracy'), 1)}</b></span><span>held-out <b>${pct(last(run, 'heldout_accuracy'), 1)}</b></span><span>target <b>${pct(run.settings.imitation.target_accuracy)}</b></span>`
-      : `<span>held-out solved <b>${pct(last(run, 'eval_solve_rate'))}</b></span><span>vs classical <b>${signedPct(last(run, 'gap_vs_classical'))}</b></span><span>look-aheads <b>${last(run, 'lookaheads') ?? run.settings.selfplay.lookaheads}</b></span>`;
-    const btns = [`<button class="chip ghost" data-act="group" data-g="${s}" aria-pressed="${T.group === s}">Settings</button>`];
-    if (i === cur && i + 1 < stages.length) btns.push(`<button class="chip" data-act="advance">Advance to ${STAGE[stages[i + 1]].label.toLowerCase()}</button>`);
-    if (i === cur) btns.push(`<button class="chip ghost" data-act="restart_stage">Restart stage</button>`);
-    return `<div class="stage" aria-current="${i === cur}">
-      <div class="st-head"><span class="st-name">${i + 1} · ${STAGE[s].label}</span><span class="badge ${state === 'running' ? 'ok' : state === 'done' ? '' : state === 'waiting' ? '' : 'warn'}">${state}</span></div>
-      <span class="note">${STAGE[s].sub}</span>
-      <div class="bar" title="progress toward the stage's finish criterion"><i style="width:${(100 * prog).toFixed(1)}%"></i></div>
-      <div class="st-kv">${kv}</div>
-      <div class="st-btns">${btns.join('')}</div>
-    </div>`;
-  }).join('');
-  const jobs = T.st.schema.filter((d) => d.group === 'jobs').map((d) => `<label class="job"><span>${esc(d.label)}</span><input type="checkbox" data-act="job" data-k="${d.key}" ${run.settings.jobs[d.key] ? 'checked' : ''}></label>`).join('');
-  const common = `<button class="chip ghost" data-act="group" data-g="common" aria-pressed="${T.group === 'common'}">Model and GPU settings</button>`;
-  setHTML($('t-pipeline'), cards + `<div class="stage jobs"><div class="st-head"><span class="st-name">Background jobs</span></div><span class="note">run beside both stages</span>${jobs}<div class="st-btns">${common}</div></div>`);
+  const d = run.data || {}, jobs = run.jobs || {}, sch = schedule(run), sp = run.settings.selfplay;
+  const shares = batchShares(run);
+  const badge = (state) => `<span class="badge ${state === 'running' ? 'ok' : state === 'done' || state === 'waiting' ? '' : 'warn'}">${state}</span>`;
+  const stateOf = (s, i) => i < cur || (run.stage_done[s] && i !== cur) ? 'done' : i === cur ? (run.status === 'running' ? 'running' : run.status) : 'waiting';
+  const btn = (s) => `<button class="chip grp" data-g-c="${s}" data-act="group" data-g="${s}" aria-pressed="${T.group === s}">Settings</button>`;
+  // imitation: when it ran, and what it still feeds
+  const root = lineage(run)[0].run, adv = root.log.find((l) => l.kind === 'stage' && /selfplay/.test(l.msg));
+  const firstSelf = root.checkpoints.find((c) => c.stage === 'selfplay');
+  const when = adv ? `Ran once, on ${new Date(root.created * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}, for ${untilText(adv.t - root.created)}${firstSelf ? `, up to step ${fmtN(firstSelf.step)}` : ''}.` : 'Runs first in a new run.';
+  const keep = cur > 0 ? ` Its data stays: <b>${pct(1 - shares.selfplay)}</b> of each training batch is still known machines.` : '';
+  const mixBar = SOURCES.filter(([k]) => k !== 'selfplay').map(([k, , c]) => `<i style="flex:${(d[k] || 0) + 1};background:var(${c})"></i>`).join('');
+  const key = SOURCES.filter(([k]) => k !== 'selfplay').map(([k, n, c]) => `<span><i class="dot" style="background:var(${c})"></i>${n} <b>${fmtN(d[k])}</b></span>`).join('');
+  const imit = `<div class="stage" data-g-c="imitation" aria-current="${cur === 0}">
+    <div class="st-head"><span class="st-name">1 · ${STAGE.imitation.label} <span class="qm" data-tip="The network studies solved machines and learns to copy each move. It is a head start: without it, self-play would almost never see a success. Hindsight data are random machines, relabelled as the answer to whatever they built.">?</span></span>${badge(stateOf('imitation', 0))}</div>
+    <span class="st-note">${STAGE.imitation.sub} ${when}${keep}</span>
+    <div class="smix" data-tip="Decisions in memory per source, in proportion.">${mixBar}</div><div class="smix-key">${key}</div>
+    <div class="st-kv"><span data-tip="Share of expert moves it copies on training data.">accuracy <b>${pct(last(run, 'accuracy'), 1)}</b></span><span data-tip="The same on puzzles it never saw. This is the number that counts.">unseen <b>${pct(last(run, 'heldout_accuracy'), 1)}</b></span></div>
+    <div class="st-btns">${btn('imitation')}${cur === 0 && stages.length > 1 ? '<button class="chip" data-act="advance">Advance to self-play</button>' : ''}</div></div>`;
+  // self-play: what it is doing, what comes next
+  const v = run.throughput || {}, running = run.status === 'running' && cur === 1;
+  const toEval = sch.every ? Math.max(0, 1 - sch.toEval / (sch.every * (sp.eval_every || 1))) : 0;
+  const pl = jobs.plateau, plLeft = pl && sp.auto_pause !== false ? Math.max(0, (pl.since || 0) + (sp.plateau_steps || 20000) - run.step) : null;
+  const row = (name, frac, right, tip) => `<div class="st-row" data-tip="${esc(tip)}"><span>${name}</span><div class="bar"><i style="width:${(100 * frac).toFixed(1)}%"></i></div><span class="mono">${right}</span></div>`;
+  const self = `<div class="stage" data-g-c="selfplay" aria-current="${cur === 1}">
+    <div class="st-head"><span class="st-name">2 · ${STAGE.selfplay.label} <span class="qm" data-tip="It has no end date. It runs until you stop it, or until the exam stays flat for too long and it pauses itself.">?</span></span>${badge(stateOf('selfplay', 1))}</div>
+    <span class="st-note">${running ? `Now: <b>${fmtN(jobs.n_envs || 1024)}</b> attempts at once, <b>${jobs.lookaheads ?? sp.lookaheads}</b> look-aheads per move, up to <b>${fmtN(jobs.episode_limit)}</b> cycles.` : STAGE.selfplay.sub}</span>
+    <div class="st-rows">${row('Next checkpoint', 1 - sch.toCk / sch.every, 'in ' + untilText(sch.secCk), 'A saved copy of the network, every ' + fmtN(sch.every) + ' steps.')}
+    ${row('Next exam', toEval, 'in ' + untilText(sch.secEval), 'The held-out exam runs on every ' + (sp.eval_every || 1) + '. checkpoint.')}
+    ${plLeft != null ? row('Pauses if flat', Math.min(1, 1 - plLeft / (sp.plateau_steps || 20000)), untilText(v.train_steps_per_s ? plLeft / v.train_steps_per_s : null), 'The run pauses itself if the exam does not improve for ' + fmtN(sp.plateau_steps || 20000) + ' steps. Each real gain resets this.') : ''}</div>
+    <div class="st-kv"><span data-tip="Finished attempts per second.">attempts/s <b>${fmtN(v.attempts_per_s, 1)}</b></span><span data-tip="Share of recent practice attempts that worked.">solved <b>${pct(last(run, 'selfplay_solved'))}</b></span><span data-tip="Hardest old generated puzzles now played.">difficulty ≤ <b>${(d.curriculum || [])[1] ?? '–'}</b></span></div>
+    <div class="st-btns">${btn('selfplay')}${cur === 1 ? '<button class="chip ghost" data-act="restart_stage" data-tip="Applies settings marked on restart. Keeps the network.">Restart stage</button>' : ''}</div></div>`;
+  const hs = run.settings.jobs.hindsight_job, rate = v.hindsight_per_s || 0;
+  const js = `<div class="stage jobs" data-g-c="jobs"><div class="st-head"><span class="st-name">Background jobs</span></div>
+    <label class="job"><span>Exam on held-out puzzles <span class="qm" data-tip="Called Evaluation elsewhere. A fixed test on puzzles the network never trained on: the only fair way to see real progress. Details are in the Tests box.">?</span></span><input type="checkbox" data-act="job" data-k="eval_job" ${run.settings.jobs.eval_job ? 'checked' : ''}><span class="j-st">${evalLine(run)}</span></label>
+    <label class="job"><span>Hindsight data <span class="qm" data-tip="Builds random machines, sees what they happen to make, and stores them as a solved example of that. Cheap extra practice data. It was switched off on 4 Nov, because 2.3 M examples are already loaded at each start.">?</span></span><input type="checkbox" data-act="job" data-k="hindsight_job" ${hs ? 'checked' : ''}><span class="j-st">${hs ? `On · ${fmtN(rate, 1)} new examples/s` : 'Off'} · ${fmtN(d.hindsight)} in memory.</span></label>
+    <div class="st-btns"><button class="chip grp" data-g-c="common" data-act="group" data-g="common" aria-pressed="${T.group === 'common'}">Both stages: model and GPUs</button></div></div>`;
+  setHTML($('t-pipeline'), imit + self + js);
 }
 
 // ---------------------------------------------------------------- settings
@@ -103,17 +215,19 @@ function renderSettings(run) {
   const g = T.group;
   const fields = T.st.schema.filter((d) => d.group === g).map((d) => {
     const ek = g + '.' + d.key, edited = ek in T.edits;
-    const v = edited ? T.edits[ek] : run.settings[g][d.key];
+    const v = edited ? T.edits[ek] : run.settings[g][d.key] ?? (DEFAULTS[d.key]);
     let input;
-    if (d.type === 'bool') input = `<input type="checkbox" data-g="${g}" data-k="${d.key}" ${v ? 'checked' : ''}>`;
+    if (d.key === 'model') input = `<input type="text" value="${esc(v)}" disabled><button class="btn" data-act="new-run" type="button">Start a new run with another size…</button>`;
+    else if (d.type === 'bool') input = `<input type="checkbox" data-g="${g}" data-k="${d.key}" ${v ? 'checked' : ''}>`;
     else if (d.type === 'choice') input = `<select data-g="${g}" data-k="${d.key}">${d.choices.map((c) => `<option ${c === v ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>`;
     else if (d.type === 'text') input = `<input type="text" data-g="${g}" data-k="${d.key}" value="${esc(v)}" placeholder="${esc(d.placeholder || '')}">`;
     else input = `<input type="number" data-g="${g}" data-k="${d.key}" value="${v}" min="${d.min}" max="${d.max}" step="${d.step}">`;
-    return `<label class="t-field${edited ? ' changed' : ''}" id="f-${g}-${d.key}"><span class="lbl"><span>${esc(d.label)}</span><span class="tag ${d.live ? 'live' : 'restart'}">${d.live ? 'live' : 'on restart'}</span></span>${input}</label>`;
+    return `<label class="t-field${edited ? ' changed' : ''}" id="f-${g}-${d.key}"><span class="lbl"><span>${esc(d.label)}${HELP[d.key] ? `<span class="qm" data-tip="${esc(HELP[d.key])}">?</span>` : ''}</span><span class="tag ${d.live ? 'live' : 'restart'}" data-tip="${d.live ? 'Takes effect within a second or two.' : 'Takes effect when the stage restarts.'}">${d.live ? 'live' : 'on restart'}</span></span>${input}</label>`;
   }).join('');
-  const tabs = ['imitation', 'selfplay', 'common'].map((x) => `<button class="chip ${x === g ? '' : 'ghost'}" data-act="group" data-g="${x}" aria-pressed="${x === g}">${GROUP_LABEL[x]}</button>`).join('');
+  const tabs = ['imitation', 'selfplay', 'common'].map((x) => `<button class="chip grp" data-g-c="${x}" data-act="group" data-g="${x}" aria-pressed="${x === g}">${GROUP_LABEL[x]}</button>`).join('');
+  $('t-settings').dataset.gC = g;
   const pending = run.restart_pending.length ? `<span class="badge warn">Waiting for a stage restart: ${esc(run.restart_pending.join(', '))}</span><button class="btn" data-act="restart_stage">Restart stage now</button>` : '';
-  setHTML($('t-settings'), `<div class="t-chips" style="margin-bottom:10px">${tabs}<span class="note">Settings of <b>${esc(run.name)}</b>. Live settings reach the trainer at its next check-in; the others when the stage restarts.</span></div>
+  setHTML($('t-settings'), `<div class="t-chips" style="margin-bottom:10px">${tabs}<span class="note">Settings of <b>R${runNo(run.id)}</b>. Hover a ? for what each one does.</span></div>
     <div class="t-form">${fields}</div>
     <div class="t-actions"><button class="btn primary" data-act="apply" id="t-apply" disabled>Apply changes</button><button class="btn" data-act="discard" id="t-discard" disabled>Discard</button><span class="note" id="t-dirty"></span>${pending}</div>`);
   updateApply();
@@ -168,7 +282,7 @@ function lineChart(series, markers, yFmt, opts) {
     s += `<path d="${up}${dn}Z" fill="${o.bandColor || muted}" fill-opacity="0.13"/>`;
   }
   for (const r of o.refs || []) s += `<line x1="${L}" x2="${W - R}" y1="${Y(r.y)}" y2="${Y(r.y)}" stroke="${r.color}" stroke-width="1.5" stroke-dasharray="7 4"/><text x="${W - R}" y="${Y(r.y) - 5}" text-anchor="end" font-size="10.5" fill="${r.color}" font-family="IBM Plex Sans, sans-serif">${esc(r.label)}</text>`;
-  for (const m of markers) if (m.x >= x0 && m.x <= x1) s += `<line x1="${X(m.x)}" x2="${X(m.x)}" y1="${Tp}" y2="${H - B}" stroke="${muted}" stroke-dasharray="2 3" stroke-width="1"/><circle cx="${X(m.x)}" cy="${Tp + 3}" r="3" fill="${css('--brass')}"/>`;
+  for (const m of markers) if (m.x >= x0 && m.x <= x1) s += `<line x1="${X(m.x)}" x2="${X(m.x)}" y1="${Tp}" y2="${H - B}" stroke="${muted}" stroke-dasharray="2 3" stroke-width="1"/><circle cx="${X(m.x)}" cy="${Tp + 3}" r="3" fill="${css('--brass')}"/>${m.tag ? `<text x="${X(m.x) + 5}" y="${Tp + 7}" font-size="10" fill="${css('--brass')}" font-family="IBM Plex Sans, sans-serif">${m.tag}</text>` : ''}`;
   for (const se of series) {
     if (!se.pts.length) continue;
     const d = se.pts.map(([x, y], i) => `${i ? 'L' : 'M'}${X(x).toFixed(1)},${Y(y).toFixed(1)}`).join('');
@@ -237,35 +351,35 @@ document.addEventListener('pointermove', (e) => {
 });
 document.addEventListener('pointerleave', hideHover);
 
-function chainOf(run) { const out = [run.id]; let r = run; while (r && r.parent) { out.push(r.parent[0]); r = T.st.runs.find((x) => x.id === r.parent[0]); } return out; }
-const REAL = 'held-out solved';  // the evaluation, offered in the chart's selector next to the training metrics
+const REAL = 'held-out solved';
+function runMarkers(run) {
+  return lineage(run).slice(1).map(({ run: r }) => {
+    const c = r.parent && chainCheckpoints(run).find((k) => k.run === r.parent[0] && k.id === r.parent[1]);
+    return c ? { x: c.step, tag: 'R' + runNo(r.id), label: `R${runNo(r.id)} starts: ${r.reason || r.name}` } : null;
+  }).filter(Boolean);
+}
 function renderCurves(run) {
   const fams = new Set();
   for (const r of T.st.runs) for (const k of Object.keys(r.metrics)) if (!k.startsWith('tp.')) fams.add(k.replace(/^heldout_/, ''));
-  const list = [...fams].sort();
   if (!T.series || (T.series !== REAL && !fams.has(T.series))) T.series = REAL;
-  setHTML($('t-series'), [REAL, ...list].map((f) => `<button class="chip ${f === T.series ? '' : 'ghost'}" data-act="series" data-s="${esc(f)}">${esc(f.replace(/_/g, ' '))}</button>`).join(''));
-  const chain = chainOf(run);
+  const chip = (f, cls) => `<button class="chip ${cls}" data-act="series" data-s="${esc(f)}" aria-pressed="${f === T.series}">${esc((METRICS[f] && METRICS[f].label) || f.replace(/_/g, ' '))}</button>`;
+  const tier = (t) => Object.keys(METRICS).filter((k) => METRICS[k].tier === t && (k === REAL || fams.has(k)));
+  const rest = [...fams].filter((k) => !METRICS[k]).sort();
+  setHTML($('t-series'), `<div class="t-metrics"><div class="t-mrow"><small>Real progress</small>${tier('real').map((f) => chip(f, 'm-real')).join('')}</div>
+    <div class="t-mrow"><small>Health</small>${tier('health').map((f) => chip(f, 'm-health')).join('')}<button class="chip ghost" data-act="more-metrics" aria-pressed="${!!T.moreMetrics}">${T.moreMetrics ? 'Less' : `Details (${rest.length})`}</button></div>
+    ${T.moreMetrics || rest.includes(T.series) ? `<div class="t-mrow"><small>Details</small>${rest.map((f) => chip(f, 'm-more')).join('')}</div>` : ''}</div>`);
+  const m = METRICS[T.series] || METRIC_FALLBACK;
+  setHTML($('t-curve-help'), `<b>What it shows:</b> ${esc(m.what)} <b>How to read it:</b> ${esc(m.read)}${T.series !== REAL ? ' Lines marked R5, R6… are new runs, and the task changed there, so a drop right after one is usually harder work, not a worse network.' : ''}`);
+  const chain = lineage(run).map((x) => x.run.id);
   for (const r of T.st.runs) if (T.showRuns[r.id] === undefined) T.showRuns[r.id] = chain.includes(r.id);
   if (T.series === REAL) { setHTML($('t-runs'), ''); renderProgress(run); return; }
-  setHTML($('t-runs'), T.st.runs.map((r) => `<button class="chip" data-act="run-toggle" data-r="${esc(r.id)}" aria-pressed="${!!T.showRuns[r.id]}"><i class="dot" style="background:${runColor(r.id)}"></i>${esc(r.name)}</button>`).join('') + `<span class="note">solid = training, dashed = held-out · brass dots = setting and stage changes</span>` + [[0, 'All steps'], [20000, 'Last 20k'], [5000, 'Last 5k']].map(([n, l]) => `<button class="chip ${T.range === n ? '' : 'ghost'}" data-act="range" data-n="${n}">${l}</button>`).join(''));
-  const series = []; const markers = [];
+  setHTML($('t-runs'), T.st.runs.map((r) => `<button class="chip" data-act="run-toggle" data-r="${esc(r.id)}" aria-pressed="${!!T.showRuns[r.id]}" data-tip="${esc(r.name + (r.reason ? ': ' + r.reason : ''))}"><i class="dot" style="background:${runColor(r.id)}"></i>R${runNo(r.id)}</button>`).join('') + [[0, 'All steps'], [20000, 'Last 20k'], [5000, 'Last 5k']].map(([n, l]) => `<button class="chip ${T.range === n ? '' : 'ghost'}" data-act="range" data-n="${n}">${l}</button>`).join(''));
+  const series = []; const markers = runMarkers(run);
   for (const r of T.st.runs) {
     if (!T.showRuns[r.id]) continue;
     const col = css(runColor(r.id).slice(4, -1));
     for (const [k, dash] of [[T.series, false], ['heldout_' + T.series, true]]) {
-      const m = r.metrics[k]; if (m && m.length) series.push({ color: col, dash, name: r.name + (dash ? ' held-out' : ''), area: !dash && series.length === 0, hideEnd: false, pts: m.map((p) => [p.step, p.v, { t: p.t }]) });
-    }
-  }
-  for (const r of T.st.runs) {
-    if (!T.showRuns[r.id]) continue;
-    const ref = r.metrics[T.series] || [];
-    if (!ref.length) continue;
-    const t0 = ref[0].t, t1 = ref[ref.length - 1].t;
-    for (const l of r.log) {
-      if (!['setting', 'stage', 'control'].includes(l.kind) || l.t < t0 || l.t > t1) continue;
-      let best = ref[0]; for (const p of ref) if (Math.abs(p.t - l.t) < Math.abs(best.t - l.t)) best = p;
-      markers.push({ x: best.step, label: `${r.name} · ${clock(l.t)} ${l.msg}` });
+      const pts = r.metrics[k]; if (pts && pts.length) series.push({ color: col, dash, name: 'R' + runNo(r.id) + (dash ? ' unseen puzzles' : ''), area: !dash && series.length === 0, hideEnd: false, pts: pts.map((p) => [p.step, p.v, { t: p.t }]) });
     }
   }
   if (T.range) {
@@ -277,10 +391,35 @@ function renderCurves(run) {
   const tick = (v) => isFrac ? (100 * v).toFixed(0) + '%' : (+(+v).toPrecision(3)).toString();
   const shown = series.filter((x) => x.pts.length);
   setHTML($('t-curves'), shown.length ? lineChart(shown, markers, fmt, { id: 'curves', tickFmt: tick, label: 'learning curve' }) : '<div class="t-empty">No data for this metric on the selected runs.</div>');
-  setHTML($('t-legend'), shown.map((x) => {
+  setHTML($('t-legend'), shown.slice(-3).map((x) => {
     const v = x.pts.map((p) => p[1]);
-    return `<span><i style="border-color:${x.color};${x.dash ? 'border-top-style:dashed' : ''}"></i>${esc(x.name)}: now <b>${fmt(v[v.length - 1])}</b> · min <b>${fmt(Math.min(...v))}</b> · max <b>${fmt(Math.max(...v))}</b></span>`;
+    return `<span><i style="border-color:${x.color};${x.dash ? 'border-top-style:dashed' : ''}"></i>${esc(x.name)}: now <b>${fmt(v[v.length - 1])}</b></span>`;
   }).join(''));
+}
+// ---------------------------------------------------------------- run history: who branched from whom, and why
+function renderTree(run) {
+  const runs = T.st.runs, active = lineage(run).map((x) => x.run.id), W = 880, L = 270, R = 14, ROW = 30, H = runs.length * ROW + 8;
+  const stepOf = (r, ck) => { const c = r.checkpoints.find((x) => x.id === ck); return c ? c.step : 0; };
+  const maxS = Math.max(...runs.map((r) => r.step), 1);
+  const X = (s) => L + Math.sqrt(Math.max(0, s) / maxS) * (W - L - R), Y = (i) => 6 + i * ROW + ROW / 2;
+  const muted = css('--muted'), ink = css('--ink'), good = css('--good'), acc = css('--accent');
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Run history">`;
+  runs.forEach((r, i) => {
+    const on = active.includes(r.id), col = on ? acc : muted, y = Y(i);
+    const par = r.parent && runById(r.parent[0]), pi = par ? runs.indexOf(par) : -1, s0 = par ? stepOf(par, r.parent[1]) : 0;
+    // a run ends where it stopped, or at its parent's branch point if it never got further
+    if (par) s += `<path d="M${X(s0)},${Y(pi)} C${X(s0)},${(Y(pi) + y) / 2} ${X(s0)},${y} ${X(s0) + 8},${y}" fill="none" stroke="${col}" stroke-width="${on ? 2 : 1}" opacity="${on ? 1 : .6}"/>`;
+    s += `<line x1="${X(s0)}" x2="${X(Math.max(r.step, s0))}" y1="${y}" y2="${y}" stroke="${col}" stroke-width="${on ? 3 : 1.5}" opacity="${on ? 1 : .6}"/>`;
+    for (const c of r.checkpoints) if (c.eval && c.eval.puzzles) {
+      const e = evalStats(c);
+      s += `<circle cx="${X(c.step)}" cy="${y}" r="3.5" fill="${good}" fill-opacity="${(.2 + .8 * e.solved / Math.max(1, e.total)).toFixed(2)}" stroke="${good}" data-tip="${esc(ckName(r.id, c.id))}: ${e.solved} of ${e.total} solved, step ${fmtN(c.step)}"/>`;
+    }
+    const why = r.reason || 'no reason recorded';
+    s += `<g data-tip="${esc('R' + runNo(r.id) + ' · ' + r.name + ': ' + why + ' · ' + fmtN(r.step) + ' steps' + (par ? ' · from ' + ckName(par.id, r.parent[1]) : ' · from nothing'))}"><rect x="0" y="${y - ROW / 2}" width="${L - 10}" height="${ROW}" fill="transparent"/>
+      <text x="0" y="${y - 3}" font-size="11.5" font-weight="600" fill="${on ? ink : muted}" font-family="IBM Plex Sans, sans-serif">R${runNo(r.id)} · ${esc(r.name.slice(0, 40))}</text>
+      <text x="0" y="${y + 10}" font-size="10" fill="${muted}" font-family="IBM Plex Sans, sans-serif">${esc(why.length > 52 ? why.slice(0, 50) + '…' : why)}</text></g>`;
+  });
+  setHTML($('t-tree'), `<div class="t-tree">${s}</svg><div class="note">Left to right is training steps, squeezed so that early runs stay readable. A line that bends down is a branch. Green dots are exams, darker means more solved. The thick line led to the current run.</div></div>`);
 }
 
 // ---------------------------------------------------------------- real progress: held-out solved, against classical, with a projection
@@ -289,7 +428,7 @@ function evalStats(c) {
   const isLb = (p) => String(p.pid || '').startsWith('lb:'), n = (f) => rows.filter(f).length;
   return { id: c.id, step: c.step, t: c.t, stage: c.stage, solved: n((p) => p.neural != null), total: rows.length, gen: n((p) => p.neural != null && !isLb(p)), genT: n((p) => !isLb(p)),
     lb: n((p) => p.neural != null && isLb(p)), lbT: n(isLb), classical: n((p) => p.classical != null), beat: n((p) => p.neural != null && p.classical != null && p.neural <= p.classical),
-    sampled: e.solved_sampled != null ? e.solved_sampled : n((p) => p.layout === 'sampled'), onSolver: e.solved_solver_layouts, onScored: e.solved_scored, scoredAttempts: e.scored_attempts, scoredSolved: e.scored_attempts_solved, attempts: e.attempts, attemptsSolved: e.attempts_solved, gap: e.median_gap_classical, record: e.median_gap_record, look: e.lookaheads, rate: e.solve_rate };
+    rich: e.solved_rich, richT: e.rich_puzzles, poly: e.solved_polymers, polyT: e.polymers, own: e.solved_designed, sampled: e.solved_sampled != null ? e.solved_sampled : n((p) => p.layout === 'sampled'), onSolver: e.solved_solver_layouts, onScored: e.solved_scored, scoredAttempts: e.scored_attempts, scoredSolved: e.scored_attempts_solved, attempts: e.attempts, attemptsSolved: e.attempts_solved, gap: e.median_gap_classical, record: e.median_gap_record, look: e.lookaheads, rate: e.solve_rate };
 }
 const median = (v) => { const a = v.slice().sort((x, y) => x - y), m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
 // Theil-Sen line through the recent evaluations: one lucky evaluation cannot swing it. `noise` is the
@@ -307,8 +446,8 @@ function trend(ev) {
 }
 const dur = (s) => s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' days';
 function renderProgress(run) {
-  const ev = run.checkpoints.filter((c) => c.eval && c.eval.puzzles && c.eval.puzzles.length).map(evalStats);
-  if (!ev.length) { setHTML($('t-curves'), '<div class="t-empty">The first evaluation arrives with the first checkpoint.</div>'); setHTML($('t-legend'), ''); return; }
+  const ev = chainCheckpoints(run).filter((c) => c.eval && c.eval.puzzles && c.eval.puzzles.length).map((c) => ({ ...evalStats(c), name: ckName(c.run, c.id) }));
+  if (!ev.length) { setHTML($('t-curves'), '<div class="t-empty">No evaluation in this run or its ancestors yet.</div>'); setHTML($('t-legend'), ''); return; }
   const cur = ev[ev.length - 1], top = ev.reduce((a, b) => (b.solved >= a.solved ? b : a));
   const tr = trend(ev), speed = (run.throughput && run.throughput.train_steps_per_s) || 0, ahead = 20000;
   let verdict, cls = '', proj = '–';
@@ -324,7 +463,7 @@ function renderProgress(run) {
     } else { verdict = verdict || `<b>Falling:</b> <span>about ${(tr.slope * 10000).toFixed(1)} puzzles per 10k steps over the last ${tr.n} evaluations.</span>`; cls = 'bad'; }
   } else verdict = verdict || `<span>${ev.length} evaluation${ev.length > 1 ? 's' : ''} so far; a projection needs at least 4.</span>`;
   setHTML($('t-legend'), `<span>Solved <b>${cur.solved} / ${cur.total}</b></span><span>Classical <b>${cur.classical}</b></span><span>Best <b>${top.solved}</b> at step ${fmtN(top.step)}</span><span>Equal or better Sum <b>${cur.beat}</b></span>${cur.attempts ? `<span>Attempts <b>${cur.attemptsSolved} / ${cur.attempts}</b></span>` : ''}${cur.scoredAttempts ? `<span>Scored <b>${cur.scoredSolved} / ${cur.scoredAttempts}</b></span>` : ''}<span>In ${fmtN(ahead)} steps${speed ? ' (' + dur(ahead / speed) + ')' : ''} <b>${proj}</b></span><span class="${cls}">${verdict}</span>`);
-  const info = (e) => [`${e.id} · ${e.stage}`, `generated ${e.gen}/${e.genT} · leaderboard ${e.lb}/${e.lbT}`, e.onSolver != null ? `${e.sampled} solved on sampled layouts · ${e.onSolver} on solver layouts · ${e.attemptsSolved}/${e.attempts} attempts` : `${e.sampled} won on sampled layouts`, ...(e.scoredAttempts ? [`${e.onScored} solved on scored layouts · ${e.scoredSolved}/${e.scoredAttempts} attempts`] : []), `median Sum vs classical ${signedPct(e.gap)}`, ...(e.look ? [`${e.look} look-aheads`] : [])];
+  const info = (e) => [`${e.name} · ${e.stage}`, ...(e.rich != null ? [`rich test ${e.rich}/${e.richT} · polymers ${e.poly}/${e.polyT} · own layouts ${e.own}/${e.total}`] : []), `generated ${e.gen}/${e.genT} · leaderboard ${e.lb}/${e.lbT}`, e.onSolver != null ? `${e.sampled} solved on sampled layouts · ${e.onSolver} on solver layouts · ${e.attemptsSolved}/${e.attempts} attempts` : `${e.sampled} won on sampled layouts`, ...(e.scoredAttempts ? [`${e.onScored} solved on scored layouts · ${e.scoredSolved}/${e.scoredAttempts} attempts`] : []), `median Sum vs classical ${signedPct(e.gap)}`, ...(e.look ? [`${e.look} look-aheads`] : [])];
   const accent = css('--accent'), brass = css('--brass'), series = [
     { color: accent, name: 'Solved', dots: true, area: true, showDelta: true, pts: ev.map((e) => [e.step, e.solved, { t: e.t, info: info(e) }]) },
     { color: brass, name: 'Equal or better Sum', dots: true, width: 1.5, pts: ev.map((e) => [e.step, e.beat, { t: e.t }]) }];
@@ -335,31 +474,37 @@ function renderProgress(run) {
     band = [a, a + (b - a) / 2, b].map((x) => [x, Math.max(0, f(x) - tr.noise), Math.min(cur.total, f(x) + tr.noise)]);
   }
   const num = (v) => String(+(+v).toFixed(1));
-  setHTML($('t-curves'), lineChart(series, [], num, { id: 'curves', floor: 0, band, bandColor: accent, refs: [{ y: cur.classical, label: `Classical ${cur.classical}`, color: css('--bad') }], tickFmt: (v) => String(+(+v).toFixed(1)), label: 'held-out puzzles solved by evaluation' }));
+  if (ev.some((e) => e.rich != null)) series.push({ color: css('--good'), name: 'Rich test', dots: true, width: 1.5, pts: ev.filter((e) => e.rich != null).map((e) => [e.step, e.rich, { t: e.t }]) });
+  setHTML($('t-curves'), lineChart(series, runMarkers(run), num, { id: 'curves', floor: 0, band, bandColor: accent, refs: [{ y: cur.classical, label: `Classical ${cur.classical}`, color: css('--bad') }], tickFmt: (v) => String(+(+v).toFixed(1)), label: 'held-out puzzles solved by evaluation' }));
 }
 
 // ---------------------------------------------------------------- results
 function renderResults(run) {
-  const cks = run.checkpoints.slice().reverse().slice(0, 40);
-  const withEval = cks.find((c) => c.eval);
-  if (!T.selCkpt || !run.checkpoints.some((c) => c.id === T.selCkpt)) T.selCkpt = withEval ? withEval.id : (cks[0] && cks[0].id);
-  const sim = cks.some((c) => c.eval && c.eval.simulated);
-  setHTML($('t-results-note'), sim ? 'numbers from the simulated trainer' : '');
-  if (!cks.length) { setHTML($('t-results'), '<div class="t-empty">No checkpoints yet.</div>'); return; }
-  const showAll = T.allCkpts || cks.length <= 8;
-  const shown = showAll ? cks : cks.filter((c, i) => i < 8 || c.id === T.selCkpt || c.promoted);
-  const more = showAll ? (cks.length > 8 ? `<tr><td colspan="9"><button data-act="ckpts-less">Show only the newest 8</button></td></tr>` : '')
-    : `<tr><td colspan="9"><button data-act="ckpts-all">Show all ${cks.length} checkpoints</button></td></tr>`;
-  const bestSolved = Math.max(0, ...cks.filter((c) => c.eval && c.eval.puzzles).map((c) => evalStats(c).solved));
-  const newest = withEval && withEval.id;
+  const all = chainCheckpoints(run).slice().reverse();
+  const evald = all.filter((c) => c.eval && c.eval.puzzles);
+  const key = (c) => c.run + ':' + c.id;
+  if (!T.selCkpt || !all.some((c) => key(c) === T.selCkpt)) T.selCkpt = evald[0] ? key(evald[0]) : (all[0] && key(all[0]));
+  setHTML($('t-results-note'), `${all.length} checkpoints across ${lineage(run).length} runs · ${evald.length} with an exam`);
+  if (!all.length) { setHTML($('t-results'), '<div class="t-empty">No checkpoints yet.</div>'); return; }
+  const f = T.ckFilter || 'eval';
+  const list = f === 'eval' ? all.filter((c, i) => (c.eval && c.eval.puzzles) || i === 0) : all;
+  const shown = T.allCkpts ? list : list.slice(0, 10);
+  const bestSolved = Math.max(0, ...evald.map((c) => evalStats(c).solved));
+  const filt = `<div class="t-chips" style="padding:8px 12px"><button class="chip ${f === 'eval' ? '' : 'ghost'}" data-act="ckpt-filter" data-f="eval">With an exam (${evald.length})</button><button class="chip ${f === 'all' ? '' : 'ghost'}" data-act="ckpt-filter" data-f="all">All (${all.length})</button></div>`;
+  let lastRun = null;
   const rows = shown.map((c) => {
     const e = c.eval || {}, st = e.puzzles ? evalStats(c) : null;
-    const open = T.showDetail && c.id === T.selCkpt;
-    return `<tr class="${c.id === newest ? 'current' : ''}" aria-selected="${open}"><td>${esc(c.id)}${c.promoted ? ' <span class="tag live">neural solver</span>' : ''}${st && st.solved === bestSolved ? ' <span class="tag live">best</span>' : ''}</td><td>${esc(c.stage)}</td><td class="num">${fmtN(c.step)}</td>
-      <td class="num solved">${st ? `<b>${st.solved}</b> <span class="sub">/ ${st.total}</span>` : '–'}</td><td class="num">${st ? `${st.gen}<span class="sub"> gen</span> ${st.lb}<span class="sub"> lb</span>` : '–'}</td><td class="num">${st ? st.beat : '–'}</td><td class="num">${signedPct(e.median_gap_classical)}</td><td class="num">${signedPct(e.median_gap_record)}</td>
-      <td><button data-act="ckpt" data-id="${esc(c.id)}" ${st ? '' : 'disabled'}>${open ? 'Hide' : 'Puzzles'}</button> <button data-act="branch" data-id="${esc(c.id)}" title="start a new run from this checkpoint with the current settings">Branch</button> <button data-act="promote" data-id="${esc(c.id)}" ${c.promoted ? 'disabled' : ''}>Use for solver</button> <button data-act="test-open" data-id="${esc(c.id)}" title="run this checkpoint on puzzles you choose">Test</button></td></tr>`;
-  }).join('') + more;
-  const sel = run.checkpoints.find((c) => c.id === T.selCkpt);
+    const open = T.showDetail && key(c) === T.selCkpt;
+    const prev = st && evald[evald.indexOf(evald.find((x) => key(x) === key(c))) + 1];
+    const dl = prev ? st.solved - evalStats(prev).solved : 0;
+    let head = '';
+    if (c.run !== lastRun) { lastRun = c.run; const r = runById(c.run); head = `<tr class="runrow"><td colspan="8"><b>R${runNo(r.id)} · ${esc(r.name)}</b>${r.reason ? ' · ' + esc(r.reason) : ''}</td></tr>`; }
+    const b = `data-r="${esc(c.run)}" data-id="${esc(c.id)}"`;
+    return head + `<tr class="${st && st.solved === bestSolved ? 'current' : ''}" aria-selected="${open}"><td class="mono">${ckName(c.run, c.id)}${st && st.solved === bestSolved ? ' <span class="tag live">best</span>' : ''}${c.promoted ? ' <span class="tag live">exported</span>' : ''}</td><td class="num">${fmtN(c.step)}</td>
+      <td class="num solved">${st ? `<b>${st.solved}</b> <span class="sub">/ ${st.total}</span>${dl ? `<span class="delta ${dl > 0 ? 'up' : 'dn'}">${dl > 0 ? '+' : ''}${dl}</span>` : ''}` : '–'}</td><td class="num">${st ? `${st.gen}<span class="sub"> gen</span> ${st.lb}<span class="sub"> lb</span>` : '–'}</td><td class="num">${st && st.rich != null ? `${st.rich}<span class="sub"> / ${st.richT}</span>` : '–'}</td><td class="num">${st ? st.beat : '–'}</td><td class="num ${e.median_gap_classical == null ? '' : e.median_gap_classical <= 0 ? 'up' : 'dn'}">${signedPct(e.median_gap_classical)}</td>
+      <td><span class="t-btns"><button data-act="ckpt" ${b} ${st ? '' : 'disabled'} data-tip="Show the exam, puzzle by puzzle, right here below the table.">${open ? 'Hide' : 'Puzzles'}</button><button data-act="test-open" ${b} data-tip="Run this checkpoint on puzzles you choose. Opens a form, nothing starts yet.">Test</button><button data-act="branch" ${b} data-tip="Start a new run from here. Asks first.">Branch…</button><button data-act="promote" ${b} ${c.promoted ? 'disabled' : ''} data-tip="Save this network as a file. Asks first.">Export…</button></span></td></tr>`;
+  }).join('') + (list.length > 10 ? `<tr><td colspan="8"><button data-act="${T.allCkpts ? 'ckpts-less' : 'ckpts-all'}">${T.allCkpts ? 'Show only the newest 10' : `Show all ${list.length}`}</button></td></tr>` : '');
+  const sel = all.find((c) => key(c) === T.selCkpt);
   let detail = '';
   if (T.showDetail && sel && sel.eval && sel.eval.puzzles) {
     const pr = sel.eval.puzzles.map((p) => {
@@ -368,11 +513,28 @@ function renderResults(run) {
       return `<tr><td class="name">${esc(p.name)}<span class="pid">${esc(p.pid || '')}</span></td>${p.neural == null ? '<td class="num unsolved">unsolved</td>' : `<td class="num">${p.neural}</td>`}<td class="num">${p.classical ?? '–'}</td><td class="num">${p.record ?? '–'}</td>${cell(rel(p.neural, p.classical))}${cell(rel(p.neural, p.record))}</tr>`;
     }).join('');
     const ev = sel.eval;
-    const how = `Sum = cost + cycles + area, <b>lower is better</b>. <b>Neural</b>: this checkpoint's greedy search${ev.lookaheads ? ` (${ev.lookaheads} look-aheads per move)` : ''} on ${ev.layouts_per_puzzle ? ev.layouts_per_puzzle + ' sampled layouts + ' : 'sampled layouts and '}the classical solvers' layouts; best Sum found. <b>Classical</b>: ${esc(ev.classical_runner || 'Hybrid')}, given ${ev.classical_ms ? (ev.classical_ms / 1000) + ' s' : 'a short budget'} per puzzle, run once. <b>vs</b> columns: (neural − other) / other: <span class="worse">+ network worse</span>, <span class="better">− network better</span>. None of these puzzles was used in training.`;
-    detail = `<div class="panel-head"><h2>${esc(sel.id)} on held-out puzzles</h2></div><p class="t-howto">${how}</p><div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th class="num">Neural Sum</th><th class="num">Best classical</th><th class="num">Record</th><th class="num">vs classical</th><th class="num">vs record</th></tr></thead><tbody>${pr}</tbody></table></div>`;
+    const how = `Sum = cost + cycles + area, <b>lower is better</b>. <b>Neural</b>: this checkpoint${ev.lookaheads ? ` with ${ev.lookaheads} look-aheads per move` : ''}. <b>Classical</b>: ${esc(ev.classical_runner || 'Hybrid')}. <span class="worse">+ network worse</span>, <span class="better">− network better</span>. None of these puzzles was used in training.`;
+    detail = `<div class="panel-head"><h2>${ckName(sel.run, sel.id)} on held-out puzzles</h2></div><p class="t-howto">${how}</p><div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th class="num">Neural Sum</th><th class="num">Best classical</th><th class="num">Record</th><th class="num">vs classical</th><th class="num">vs record</th></tr></thead><tbody>${pr}</tbody></table></div>`;
   }
-  const recs = run.records.length ? run.records.map((r) => `<li>${esc(r.pid)}: Sum ${esc(r.sum)} ${r.verified_by ? '(verified by ' + esc(r.verified_by) + ')' : ''}</li>`).join('') : '<li class="note">No new records yet. Records only count after omsim confirms them.</li>';
-  setHTML($('t-results'), `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Checkpoint</th><th>Stage</th><th class="num">Step</th><th class="num">Solved</th><th class="num">Split</th><th class="num" title="solved with a Sum equal to or better than the classical solver">Equal or better</th><th class="num">vs classical</th><th class="num">vs record</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${detail}<div class="panel-head"><h2>New records</h2></div><ul class="t-records">${recs}</ul>`);
+  const recs = run.records.length ? run.records.map((r) => `<li>${esc(r.pid)}: Sum ${esc(r.sum)} ${r.verified_by ? '(verified by ' + esc(r.verified_by) + ')' : ''}</li>`).join('') : '<li class="note">None yet. A record only counts after omsim confirms it.</li>';
+  const th = (t, tip, cls) => `<th class="${cls || ''}" data-tip="${esc(tip)}">${t}</th>`;
+  setHTML($('t-results'), `${filt}<div class="t-table-wrap"><table class="t-table"><thead><tr>${th('Checkpoint', 'R8·11 means checkpoint 11 of run 8. Numbers restart with each run.')}${th('Step', 'Training steps since the very first run.', 'num')}${th('Solved', 'Exam score on 48 puzzles it never trained on. The coloured number is the change since the exam before.', 'num')}${th('Split', 'Generated and leaderboard puzzles in that score.', 'num')}${th('Rich', 'Score on the harder rich test: puzzles shaped like the real ones, polymers included.', 'num')}${th('Equal or better', 'Puzzles solved with a Sum as good as classical or better.', 'num')}${th('vs classical', 'Median Sum difference on puzzles both solve. Negative is better.', 'num')}<th></th></tr></thead><tbody>${rows}</tbody></table></div>${detail}<div class="panel-head"><h2>New records</h2></div><ul class="t-records">${recs}</ul>`);
+}
+function branchDialog(rid, ck) {
+  OL().modal({ title: `Branch from ${ckName(rid, ck)}?`,
+    html: `<p>This starts a <b>new run</b> from this network. Training on the current run stops at once, and it stays saved. Use it to try a change without risking the main line.</p><p>Steps made after this checkpoint are not part of the new run.</p><label>Short name<input id="m-name" maxlength="40" placeholder="e.g. more look-aheads"></label><label>Why this branch?<input id="m-why" maxlength="120" placeholder="shown in Run history"></label>`,
+    actions: [{ label: 'Cancel' }, { label: 'Start new run', cls: 'primary', fn: (m) => { const name = m.querySelector('#m-name').value.trim(), reason = m.querySelector('#m-why').value.trim(); control({ action: 'branch', run: rid, checkpoint: ck, name, reason }).then((ok) => ok && OL().toast('New run started from ' + ckName(rid, ck))); } }] });
+}
+function exportDialog(rid, ck) {
+  OL().modal({ title: `Export ${ckName(rid, ck)}?`,
+    html: `<p>This saves the network as a file (ONNX). Training is not affected.</p><p><b>Nothing uses that file yet:</b> the network is not in the Race until the neural solver is built, so this changes nothing you can see.</p>`,
+    actions: [{ label: 'Cancel' }, { label: 'Export', cls: 'primary', fn: () => { control({ action: 'promote', run: rid, checkpoint: ck }); } }] });
+}
+function newRunDialog(run) {
+  const size = T.st.schema.find((d) => d.key === 'model');
+  OL().modal({ title: 'New run from scratch',
+    html: `<p>Starts a <b>new random network</b>: imitation first, then self-play. All puzzles and known machines are reused. The current run pauses and stays saved, so you can go back.</p><p>Nothing learned carries over, and a larger network judges fewer positions per second.</p><label>Model size<select id="m-size">${size.choices.filter((c) => !/tiny/.test(c)).map((c) => `<option ${c === run.settings.common.model ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label><label>Short name<input id="m-name" maxlength="40" placeholder="e.g. 40M from scratch"></label><label>Why?<input id="m-why" maxlength="120" placeholder="shown in Run history"></label>`,
+    actions: [{ label: 'Cancel' }, { label: 'Start from scratch', cls: 'primary', fn: (m) => { control({ action: 'new', run: run.id, name: m.querySelector('#m-name').value.trim(), reason: m.querySelector('#m-why').value.trim(), settings: { common: { model: m.querySelector('#m-size').value } } }).then((ok) => ok && OL().toast('New run started')); } }] });
 }
 
 // ---------------------------------------------------------------- hardware, throughput, data, log
@@ -406,19 +568,25 @@ function renderThroughput(run) {
   const tp = run.throughput || {};
   const keys = Object.keys(TP_LABEL).filter((k) => tp[k] != null);
   if (!keys.length) { setHTML($('t-tp'), '<div class="t-empty">Throughput appears while the trainer runs.</div>'); return; }
-  let html = keys.map((k) => { const s = (run.metrics['tp.' + k] || []).slice(-120).map((p) => p.v); return `<div class="tile"><small>${TP_LABEL[k]}</small><b>${fmtN(tp[k], 1)}</b>${spark(s, css('--accent'))}</div>`; }).join('');
-  if (tp.attempts_per_s != null) html += `<div class="tile"><small>Self-play attempts per day</small><b>${fmtN(tp.attempts_per_s * 86400)}</b><span class="note">at the current rate</span></div>`;
+  let html = keys.map((k) => { const s = (run.metrics['tp.' + k] || []).slice(-120).map((p) => p.v); return `<div class="tile" data-tip="${esc(TP_HELP[k] || '')}"><small>${TP_LABEL[k]} <span class="qm">?</span></small><b>${fmtN(tp[k], 1)}</b>${spark(s, css('--accent'))}</div>`; }).join('');
+  if (tp.attempts_per_s != null) html += `<div class="tile" data-tip="Attempts per second, scaled to 24 hours. Only a rough idea of how much practice a day gives."><small>Self-play attempts per day</small><b>${fmtN(tp.attempts_per_s * 86400)}</b><span class="note">at the current rate</span></div>`;
   setHTML($('t-tp'), `<div class="tiles">${html}</div>`);
 }
 function renderData(run) {
-  const d = run.data || {}; const m = run.settings.imitation;
-  const tot = (m.mix_leaderboard + m.mix_solver + m.mix_hindsight) || 1;
-  const parts = [['Leaderboard', m.mix_leaderboard, '--c-planner-3', d.leaderboard], ['Solver results', m.mix_solver, '--c-evolution-2', d.solver], ['Hindsight', m.mix_hindsight, '--c-nrpa-1', d.hindsight]];
-  const bar = parts.map(([, w, c]) => `<i style="width:${(100 * w / tot).toFixed(1)}%;background:var(${c})"></i>`).join('');
-  const rows = parts.map(([n, w, c, cnt]) => `<dt><i class="dot" style="background:var(${c})"></i>${n}</dt><dd>${pct(w / tot)} of samples · ${fmtN(cnt)} examples</dd>`).join('');
-  const cur = d.curriculum ? `<dt>Curriculum</dt><dd>difficulty ${d.curriculum[0]}–${d.curriculum[1]}${run.settings.selfplay.auto_curriculum ? " (auto)" : ""} · ${pct(run.settings.selfplay.leaderboard_share)} leaderboard puzzles</dd>` : '';
-  const rep = d.replay_fill != null ? `<dt>Replay buffer</dt><dd>${pct(d.replay_fill)} of ${fmtN(run.settings.common.replay_buffer)} states</dd>` : '';
-  setHTML($('t-data'), `<div class="mix" title="sampling mix used by the imitation stage">${bar}</div><dl class="t-kv">${rows}${cur}${rep}</dl>`);
+  const d = run.data || {}, sh = batchShares(run), pz = (run.jobs && run.jobs.puzzles) || {};
+  const INFO = { leaderboard: 'Moves from public record machines.', solver: 'Moves from our classical solvers, Pipeline included.', hindsight: 'Random machines, relabelled as the answer to what they built.', selfplay: 'Its own recent attempts, with the search\'s better moves.' };
+  const bar = SOURCES.map(([k, , c]) => `<i style="flex:${(1000 * sh[k]).toFixed(0)};background:var(${c})"></i>`).join('');
+  const rows = SOURCES.map(([k, n, c]) => `<div class="row"><i style="background:var(${c})"></i><b>${n}</b><span class="mono">${pct(sh[k])}</span><span class="mono">${fmtN(d[k])}</span><small>${INFO[k]}</small></div>`).join('');
+  const pair = (a, b, tip) => `<div class="pair" data-tip="${esc(tip)}"><span>${a}</span><span>${b}</span></div>`;
+  const c = d.curriculum;
+  setHTML($('t-data'), `<div class="dt"><div class="note" style="margin:6px 0 4px">Each training batch mixes these. Left number: share of a batch. Right number: decisions in memory.</div><div class="smix">${bar}</div>${rows}
+    <h4>Puzzles it practises on</h4>
+    ${pair('Rich (like the real ones)', fmtN(pz.rich), 'Polymers, triplex, up to 45 atoms. About 30 % of attempts.')}
+    ${pair('Old generated (small)', fmtN(pz.generated), 'At most 4-atom products. These fill the remaining attempts.')}
+    ${pair('Real leaderboard', `${fmtN(pz.leaderboard)} (${pct(run.settings.selfplay.leaderboard_share)})`, 'Held-out ones are not included.')}
+    ${pair('Difficulty allowed', c ? `${c[0]}–${c[1]}${run.settings.selfplay.auto_curriculum ? ' auto' : ''}` : '–', 'Old generated puzzles. Set automatically to keep practice hard but doable.')}
+    <h4>Memory</h4>
+    ${pair('Replay memory', d.replay_fill != null ? `${pct(d.replay_fill)} of ${fmtN(run.settings.common.replay_buffer)}` : '–', 'Decisions kept for training. Rebuilt at every restart, so self-play decisions start again from zero.')}</div>`);
 }
 function renderLog(run) {
   const items = run.log.slice().reverse().slice(0, 80).map((l) => `<li><time>${clock(l.t)}</time><span class="k">${esc(l.kind)}</span><span>${esc(l.msg)}</span></li>`).join('');
@@ -432,24 +600,39 @@ function puzzleOptions() {
   const opt = (p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.id)})${p.supported ? '' : ' – not simulated'}</option>`;
   return `<optgroup label="Leaderboard">${(sets.lb || []).map(opt).join('')}</optgroup><optgroup label="Generated (Race tab)">${(sets.gen || []).map(opt).join('')}</optgroup>`;
 }
+function puzzleOptions() {
+  const sets = (OL().state && OL().state.sets) || {};
+  const opt = (p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.id)})${p.supported ? '' : ' – not simulated'}</option>`;
+  return `<optgroup label="Leaderboard">${(sets.lb || []).map(opt).join('')}</optgroup><optgroup label="Generated (Race tab)">${(sets.gen || []).map(opt).join('')}</optgroup>`;
+}
 function renderTests(run) {
-  const f = T.testFor && run.checkpoints.some((c) => c.id === T.testFor) ? T.testFor : null;
+  const e = run.jobs && run.jobs.eval, sch = schedule(run);
+  const evs = chainCheckpoints(run).filter((c) => c.eval && c.eval.puzzles).slice(-4).reverse();
+  let bar;
+  if (e && e.state === 'running') {
+    const pc = e.total ? 100 * e.done / e.total : 0;
+    bar = `<span class="j-live">● Exam running</span><span>${esc(ckName(run.id, e.checkpoint))}: part ${e.pass_no || 1} of ${e.passes || 5}, ${esc(e.pass || '')}, ${e.done || 0} of ${e.total || '?'} attempts</span><span class="note">${untilText(T.st.now - e.started)} so far${e.seconds ? `, the last one took ${untilText(e.seconds)}` : ''}</span><div class="t-prog"><i style="width:${pc.toFixed(1)}%"></i></div>`;
+  } else if (!run.settings.jobs.eval_job) bar = '<span class="note">The automatic exam is switched off in Background jobs.</span>';
+  else bar = `<span><b>Next exam</b> in about ${untilText(sch.secEval)}</span>${e && e.seconds ? `<span class="note">the last one took ${untilText(e.seconds)}</span>` : ''}`;
+  const past = evs.length ? `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Automatic exams</th><th>When</th><th class="num">Solved</th><th class="num">Rich</th><th class="num">Polymers</th><th class="num">Own layouts</th></tr></thead><tbody>${evs.map((c) => { const s = evalStats(c); return `<tr><td class="mono">${ckName(c.run, c.id)}</td><td>${ago(c.t)}</td><td class="num solved"><b>${s.solved}</b> <span class="sub">/ ${s.total}</span></td><td class="num">${s.rich != null ? `${s.rich} <span class="sub">/ ${s.richT}</span>` : '–'}</td><td class="num">${s.poly != null ? `${s.poly} <span class="sub">/ ${s.polyT}</span>` : '–'}</td><td class="num">${s.own != null ? s.own : '–'}</td></tr>`; }).join('')}</tbody></table></div>` : '';
+  setHTML($('t-nextbar'), `<div class="t-banner">${bar}</div>${past}`);
+  const f = T.testFor;
   setHTML($('t-testform'), !f ? '' : `<div class="t-testform">
-    <label>Checkpoint<b style="font-size:13px;text-transform:none;letter-spacing:0;color:var(--ink)">${esc(f)}</b></label>
-    <label>Puzzles<select id="tt-set"><option value="heldout">held-out puzzles (as in evaluation)</option><option value="generated">generated set (Race tab)</option><option value="leaderboard">all leaderboard puzzles</option><option value="one">one puzzle…</option></select></label>
+    <label>Checkpoint<b style="font-size:13px;text-transform:none;letter-spacing:0;color:var(--ink)">${esc(ckName(T.testRun || run.id, f))}</b></label>
+    <label>Puzzles<select id="tt-set"><option value="heldout">held-out puzzles (as in the exam)</option><option value="generated">generated set (Race tab)</option><option value="leaderboard">all leaderboard puzzles</option><option value="one">one puzzle…</option></select></label>
     <label class="grow" id="tt-one-wrap" hidden>Puzzle<select id="tt-one">${puzzleOptions()}</select></label>
-    <label title="search simulations per move: more = better solutions, slower">Look-aheads<input id="tt-la" type="number" min="1" max="1024" value="${Math.max(32, run.settings.selfplay.lookaheads * 2)}"></label>
-    <label title="part layouts tried per puzzle; the network writes a program for each">Layouts / puzzle<input id="tt-lay" type="number" min="1" max="256" value="8"></label>
+    <label data-tip="Futures tried per move: more finds better answers, slower.">Look-aheads<input id="tt-la" type="number" min="1" max="1024" value="${Math.max(32, run.settings.selfplay.lookaheads * 2)}"></label>
+    <label data-tip="Part layouts tried per puzzle.">Layouts / puzzle<input id="tt-lay" type="number" min="1" max="256" value="8"></label>
     <button class="btn primary" data-act="test-run" data-id="${esc(f)}">Run test</button><button class="btn" data-act="test-close">Cancel</button></div>`);
-  const tests = (run.tests || []).slice().reverse();
-  if (!tests.length) { setHTML($('t-tests'), f ? '' : '<div class="t-empty">No tests yet.</div>'); return; }
+  const tests = lineage(run).flatMap(({ run: r }) => (r.tests || []).map((t) => ({ ...t, run: r.id }))).reverse();
+  if (!tests.length) { setHTML($('t-tests'), f ? '' : '<div class="t-empty">Your own tests appear here. Press Test on a checkpoint in Results to run one, for example more look-aheads on the same puzzles.</div>'); return; }
   const badge = (st) => `<span class="badge ${st === 'done' ? 'ok' : st === 'failed' ? 'bad' : st === 'running' || st === 'stopping' ? 'warn' : ''}">${esc(st)}</span>`;
   setHTML($('t-tests'), tests.map((t) => {
     const active = ['queued', 'running', 'stopping'].includes(t.status);
     const solved = (t.results || []).filter((r) => r.neural != null).length;
     const open = T.openTest === t.id;
-    const head = `<div class="t-test-head">${badge(t.status)}<b>${esc(t.id)}</b><span class="grow">${esc(t.checkpoint)} on ${esc(t.label)} · ${t.lookaheads} look-aheads · ${t.layouts} layouts${t.total ? ` · ${t.done}/${t.total} puzzles, ${solved} solved` : ''}${t.message ? ' · ' + esc(t.message) : ''}</span>
-      ${active ? `<button data-act="test-stop" data-id="${esc(t.id)}">Stop</button>` : `<button data-act="test-del" data-id="${esc(t.id)}">Remove</button>`}
+    const head = `<div class="t-test-head">${badge(t.status)}<b>${esc(t.id)}</b><span class="grow">${esc(ckName(t.run, t.checkpoint))} on ${esc(t.label)} · ${t.lookaheads} look-aheads · ${t.layouts} layouts${t.total ? ` · ${t.done}/${t.total} puzzles, ${solved} solved` : ''}${t.message ? ' · ' + esc(t.message) : ''}</span>
+      ${active ? `<button data-act="test-stop" data-r="${esc(t.run)}" data-id="${esc(t.id)}">Stop</button>` : `<button data-act="test-del" data-r="${esc(t.run)}" data-id="${esc(t.id)}">Remove</button>`}
       ${(t.results || []).length ? `<button data-act="test-toggle" data-id="${esc(t.id)}">${open ? 'Hide' : 'Show'} results</button>` : ''}</div>`;
     const prog = active && t.total ? `<div class="t-prog"><i style="width:${(100 * t.done / t.total).toFixed(1)}%"></i></div>` : '';
     let table = '';
@@ -457,7 +640,7 @@ function renderTests(run) {
       const rel = (a, b) => (a != null && b) ? (a - b) / b : null;
       const cell = (g) => `<td class="num" style="color:${g == null ? 'inherit' : g <= 0 ? 'var(--good)' : 'var(--bad)'}">${signedPct(g)}</td>`;
       const rows = t.results.map((r) => `<tr><td class="name">${esc(r.name)}<span class="pid">${esc(r.pid)}</span></td>${r.neural == null ? `<td class="num unsolved">${r.note ? esc(r.note) : 'unsolved'}</td>` : `<td class="num">${r.neural}</td>`}<td class="num">${r.classical ?? '–'}</td><td class="num">${r.record ?? '–'}</td>${cell(rel(r.neural, r.classical))}${cell(rel(r.neural, r.record))}
-        <td>${r.neural != null ? `<button data-act="test-replay" data-test="${esc(t.id)}" data-pid="${esc(r.pid)}">Replay</button> <a href="/api/train/solution?run=${encodeURIComponent(run.id)}&test=${encodeURIComponent(t.id)}&pid=${encodeURIComponent(r.pid)}">.solution</a>` : ''}</td></tr>`).join('');
+        <td>${r.neural != null ? `<button data-act="test-replay" data-r="${esc(t.run)}" data-test="${esc(t.id)}" data-pid="${esc(r.pid)}">Replay</button> <a href="/api/train/solution?run=${encodeURIComponent(t.run)}&test=${encodeURIComponent(t.id)}&pid=${encodeURIComponent(r.pid)}">.solution</a>` : ''}</td></tr>`).join('');
       table = `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Puzzle</th><th class="num">Neural Sum</th><th class="num">Best classical</th><th class="num">Record</th><th class="num">vs classical</th><th class="num">vs record</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
     }
     return `<div class="t-test">${head}${prog}${table}</div>`;
@@ -509,30 +692,33 @@ function frame(ts) {
 document.addEventListener('click', (e) => {
   const el = e.target.closest('#training [data-act]'); if (!el) return;
   const run = activeRun(); const a = el.dataset.act;
+  if (a === 'new-run') { newRunDialog(run); e.preventDefault(); return; }
   if (['start', 'pause', 'stop', 'advance', 'restart_stage'].includes(a)) control({ action: a === 'start' && run.status !== 'running' ? 'start' : a, run: run.id });
   else if (a === 'group') { T.group = el.dataset.g; T.formKey = T.formKey.replace(/:[^:]*:[^:]*$/, ':x:x'); $('t-settings').dataset.h = ''; render(); }
   else if (a === 'apply') applyEdits();
   else if (a === 'discard') { T.edits = {}; T.formKey = ''; $('t-settings').dataset.h = ''; render(); }
   else if (a === 'series') { T.series = el.dataset.s; render(); }
+  else if (a === 'more-metrics') { T.moreMetrics = !T.moreMetrics; render(); }
+  else if (a === 'ckpt-filter') { T.ckFilter = el.dataset.f; render(); }
   else if (a === 'run-toggle') { T.showRuns[el.dataset.r] = !T.showRuns[el.dataset.r]; render(); }
-  else if (a === 'ckpt') { T.showDetail = !(T.showDetail && T.selCkpt === el.dataset.id); T.selCkpt = el.dataset.id; render(); }
+  else if (a === 'ckpt') { const k = el.dataset.r + ':' + el.dataset.id; T.showDetail = !(T.showDetail && T.selCkpt === k); T.selCkpt = k; render(); }
   else if (a === 'range') { T.range = +el.dataset.n; render(); }
-  else if (a === 'branch') control({ action: 'branch', run: run.id, checkpoint: el.dataset.id }).then((ok) => ok && OL().toast('New run started from ' + el.dataset.id));
-  else if (a === 'promote') control({ action: 'promote', run: run.id, checkpoint: el.dataset.id });
-  else if (a === 'test-open') { T.testFor = el.dataset.id; render(); $('t-testform').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+  else if (a === 'branch') branchDialog(el.dataset.r, el.dataset.id);
+  else if (a === 'promote') exportDialog(el.dataset.r, el.dataset.id);
+  else if (a === 'test-open') { T.testFor = el.dataset.id; T.testRun = el.dataset.r; render(); $('t-testform').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
   else if (a === 'test-close') { T.testFor = null; render(); }
   else if (a === 'ckpts-all' || a === 'ckpts-less') { T.allCkpts = a === 'ckpts-all'; render(); }
   else if (a === 'test-run') {
     const set = $('tt-set').value;
     const puzzles = set === 'one' ? [$('tt-one').value] : set;
-    control({ action: 'test', run: run.id, checkpoint: el.dataset.id, puzzles, lookaheads: +$('tt-la').value, layouts: +$('tt-lay').value })
+    control({ action: 'test', run: T.testRun || run.id, checkpoint: el.dataset.id, puzzles, lookaheads: +$('tt-la').value, layouts: +$('tt-lay').value })
       .then((ok) => { if (ok) { T.testFor = null; render(); OL().toast('Test queued: the trainer runs it next (between training steps)'); } });
   }
-  else if (a === 'test-stop') control({ action: 'test_stop', run: run.id, test: el.dataset.id });
-  else if (a === 'test-del') control({ action: 'test_delete', run: run.id, test: el.dataset.id });
+  else if (a === 'test-stop') control({ action: 'test_stop', run: el.dataset.r, test: el.dataset.id });
+  else if (a === 'test-del') control({ action: 'test_delete', run: el.dataset.r, test: el.dataset.id });
   else if (a === 'test-toggle') { T.openTest = T.openTest === el.dataset.id ? null : el.dataset.id; render(); }
   else if (a === 'test-replay') {
-    const t = (run.tests || []).find((x) => x.id === el.dataset.test); const r = t && t.results.find((x) => x.pid === el.dataset.pid);
+    const t = (runById(el.dataset.r).tests || []).find((x) => x.id === el.dataset.test); const r = t && t.results.find((x) => x.pid === el.dataset.pid);
     if (r && r.solution) { T.forced = { pid: r.pid, solution: r.solution, steps: [], note: `${t.id}: ${t.checkpoint} on ${r.name}`, sum: r.neural, cost: r.cost, cycles: r.cycles, area: r.area }; render(); $('t-cv').scrollIntoView({ block: 'center', behavior: 'smooth' }); }
   }
   else if (a === 'live') { T.forced = null; T.playKey = null; render(); }
@@ -540,13 +726,27 @@ document.addEventListener('click', (e) => {
 document.addEventListener('change', (e) => {
   const el = e.target;
   if (!el.closest || !el.closest('#training')) return;
-  if (el.dataset.act === 'select-run') { T.formKey = ''; T.edits = {}; T.series = null; control({ action: 'select', run: el.value }); }
+  if (el.dataset.act === 'select-run') {
+    const to = el.value, now = T.st.active; el.value = now;
+    OL().modal({ title: `Switch to R${runNo(to)}?`, html: `<p>The trainer follows the selected run, so <b>training on R${runNo(now)} stops</b> and R${runNo(to)} takes over if you start it. Nothing is deleted.</p>`,
+      actions: [{ label: 'Cancel' }, { label: 'Switch', cls: 'primary', fn: () => { T.formKey = ''; T.edits = {}; T.series = null; control({ action: 'select', run: to }); } }] });
+  }
   else if (el.dataset.act === 'job') control({ action: 'settings', run: T.st.active, settings: { jobs: { [el.dataset.k]: el.checked } } });
   else if (el.id === 'tt-set') $('tt-one-wrap').hidden = el.value !== 'one';
   else if (el.closest('#t-testform')) return;
   else onInput(e);
 });
 document.addEventListener('input', (e) => { if (e.target.closest && e.target.closest('#t-settings')) onInput(e); });
+
+// any [data-tip] element, on both tabs
+document.addEventListener('mouseover', (e) => {
+  const el = e.target.closest && e.target.closest('[data-tip]'), t = tipEl();
+  if (!el || !el.dataset.tip) { if (T.tipOn) { t.hidden = true; T.tipOn = false; } return; }
+  T.tipOn = true; t.textContent = el.dataset.tip; t.hidden = false;
+  const r = el.getBoundingClientRect(), b = t.getBoundingClientRect();
+  t.style.left = Math.max(8, Math.min(window.innerWidth - b.width - 8, r.left)) + 'px';
+  t.style.top = (r.bottom + b.height + 8 > window.innerHeight ? r.top - b.height - 6 : r.bottom + 6) + 'px';
+});
 
 window.OLTrain = {
   visible(v) {
