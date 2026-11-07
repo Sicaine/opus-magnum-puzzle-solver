@@ -93,6 +93,14 @@ impl Library {
         for p in ps { g.puzzles.insert(p.id.clone(), p); }
         n
     }
+    /// Leaderboard-shaped puzzles (ids `r<seed>-<n>`), polymers included.
+    fn add_rich(&self, seed: u32, count: usize) -> usize {
+        let ps = om_core::gen::generate_rich(seed, count);
+        let mut g = self.inner.write().unwrap();
+        let n = ps.len();
+        for p in ps { g.puzzles.insert(p.id.clone(), p); }
+        n
+    }
     /// JSON list: id, name, group, difficulty, supported, record_sum, products.
     fn puzzles_json(&self) -> String {
         let g = self.inner.read().unwrap();

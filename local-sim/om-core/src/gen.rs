@@ -134,3 +134,149 @@ pub fn generate_puzzles(seed: u32, count: usize) -> Vec<Puzzle> {
     }
     v
 }
+
+// ---------------------------------------------------------------- the rich mix
+// Everything the leaderboard has, in about the same amounts: polymers, triplex bonds, quintessence, life and death,
+// metals, several products, multi-atom reagents, part limits and products up to 30 atoms. `generate_puzzles` stays as it
+// is, because the frozen test depends on it.
+
+/// The commonest part masks on the leaderboard.
+const PART_MASKS: [u64; 5] = [130029327, 130045711, 130078479, 130037519, 398472975];
+
+/// The reagents an atom of this element can come from.
+fn sources(el: u8, rng: &mut Rng) -> Vec<u8> {
+    match el {
+        SALT => if rng.chance(0.5) { vec![SALT] } else { vec![pick_el(rng, &CARDINALS)] },
+        AIR | EARTH | FIRE | WATER => if rng.chance(0.85) { vec![el] } else { vec![SALT, el] },
+        VITAE | MORS => if rng.chance(0.7) { vec![SALT] } else { vec![el] },
+        QUINT => if rng.chance(0.6) { CARDINALS.to_vec() } else { vec![QUINT] },
+        GOLD | SILVER | COPPER | IRON | TIN => if rng.chance(0.5) { vec![el] } else { vec![QS, el + 1] },
+        _ => vec![el],
+    }
+}
+
+fn palette(rng: &mut Rng) -> Vec<u8> {
+    let mut v: Vec<u8> = match rng.weighted(&[(0usize, 5.0), (1, 3.0), (2, 2.0), (3, 1.5), (4, 2.0)]) {
+        0 => with_salt(),
+        1 => vec![GOLD, SILVER, COPPER, IRON, TIN, LEAD],
+        2 => vec![VITAE, MORS, SALT, VITAE, MORS],
+        3 => vec![QUINT, AIR, EARTH, FIRE, WATER, SALT],
+        _ => vec![SALT, AIR, EARTH, FIRE, WATER, QS, GOLD, SILVER, COPPER, IRON, TIN, LEAD, VITAE, MORS, QUINT],
+    };
+    rng.shuffle(&mut v);
+    let k = rng.weighted(&[(1usize, 2.0), (2, 4.0), (3, 3.0), (4, 1.5)]).min(v.len());
+    v.truncate(k);
+    v
+}
+
+/// One monomer along +u, closed by a REPEAT atom, as on the leaderboard.
+fn polymer(rng: &mut Rng, pal: &[u8]) -> Molecule {
+    let w = rng.weighted(&[(2i32, 3.0), (3, 3.0), (4, 2.0)]);
+    let mut cells: Vec<(i32, i32)> = (0..w).map(|u| (u, 0)).collect();
+    let mut bonds: Vec<(usize, usize)> = (1..w as usize).map(|i| (i - 1, i)).collect();
+    for u in 0..w {
+        if !rng.chance(0.5) { continue; }
+        cells.push((u, if rng.chance(0.5) { 1 } else { -1 }));
+        bonds.push((u as usize, cells.len() - 1));
+    }
+    let mut els: Vec<u8> = cells.iter().map(|_| pick_el(rng, pal)).collect();
+    cells.push((w, 0)); els.push(REPEAT);
+    bonds.push(((w - 1) as usize, cells.len() - 1));
+    make_mol(&cells, &els, &bonds)
+}
+
+/// A molecule of `n` atoms; touching fire atoms get triplex bonds when asked.
+fn rich_mol(rng: &mut Rng, n: usize, pal: &[u8], triplex: bool) -> Molecule {
+    let extra = 0.1 + 0.5 * rng.next_f64();
+    let shape = random_shape(rng, n, extra);
+    let mut els: Vec<u8> = shape.cells.iter().map(|_| pick_el(rng, pal)).collect();
+    if triplex && !shape.bonds.is_empty() {
+        for _ in 0..(1 + n / 5) { let b = shape.bonds[rng.int(shape.bonds.len())]; els[b.0] = FIRE; els[b.1] = FIRE; }
+    }
+    let mut m = make_mol(&shape.cells, &els, &shape.bonds);
+    if triplex { for b in &mut m.bonds { if els[b.i] == FIRE && els[b.j] == FIRE { b.triplex = true; b.colors = 7; } } }
+    m
+}
+
+/// The atoms of a connected piece of `m`, of about `k` atoms.
+fn fragment(m: &Molecule, k: usize, rng: &mut Rng) -> Vec<usize> {
+    let mut got = vec![rng.int(m.atoms.len())];
+    while got.len() < k {
+        let next: Vec<usize> = m.bonds.iter().filter_map(|b| {
+            if got.contains(&b.i) && !got.contains(&b.j) { Some(b.j) } else if got.contains(&b.j) && !got.contains(&b.i) { Some(b.i) } else { None }
+        }).filter(|&i| m.atoms[i].el != REPEAT).collect();
+        if next.is_empty() { break; }
+        got.push(next[rng.int(next.len())]);
+    }
+    got
+}
+
+fn rich_puzzle(rng: &mut Rng) -> Puzzle {
+    let pal = palette(rng);
+    let is_polymer = rng.chance(0.18);
+    let n_products = if is_polymer { 1 } else { rng.weighted(&[(1usize, 171.0), (2, 39.0), (3, 8.0), (4, 6.0)]) };
+    let total = rng.weighted(&[(2usize, 2.0), (3, 3.0), (4, 4.0), (5, 4.0), (6, 5.0), (7, 5.0), (8, 5.0), (10, 5.0), (12, 4.0), (15, 3.0), (19, 2.0), (24, 1.0), (30, 0.5)]);
+    let triplex = !is_polymer && rng.chance(0.1);
+    let products: Vec<Molecule> = if is_polymer { vec![polymer(rng, &pal)] } else {
+        (0..n_products).map(|_| { let n = (total / n_products).max(1); let n = n + rng.int(n.div_ceil(2) + 1); rich_mol(rng, n, &pal, triplex) }).collect()
+    };
+    let mut reagents: Vec<Molecule> = vec![];
+    let mut covered: Vec<(usize, usize)> = vec![];
+    // half of the leaderboard's puzzles start from a piece of the product
+    let m = &products[0];
+    if m.atoms.len() > 2 && rng.chance(0.55) {
+        let k = 2 + rng.int((m.atoms.len() - 1).min(7));
+        let ids = fragment(m, k, rng);
+        if ids.len() > 1 {
+            let at = |i: usize| ids.iter().position(|&x| x == i);
+            let bonds: Vec<Bond> = m.bonds.iter().filter_map(|b| Some(Bond { i: at(b.i)?, j: at(b.j)?, triplex: b.triplex, colors: b.colors })).collect();
+            reagents.push(normalize_mol(&Molecule { atoms: ids.iter().map(|&i| m.atoms[i].clone()).collect(), bonds, open: vec![] }));
+            covered.extend(ids.iter().map(|&i| (0, i)));
+        }
+    }
+    let mut singles: Vec<u8> = vec![];
+    for (j, m) in products.iter().enumerate() {
+        for (i, a) in m.atoms.iter().enumerate() {
+            if a.el == REPEAT || covered.contains(&(j, i)) || singles.contains(&a.el) { continue; }
+            singles.push(a.el);
+        }
+    }
+    let mut from: Vec<u8> = vec![];
+    for e in singles { for s in sources(e, rng) { if !from.contains(&s) { from.push(s); } } }
+    reagents.extend(from.into_iter().map(single));
+    let (title, category) = if is_polymer { ("Polymer", "polymer") } else if triplex { ("Triplex", "triplex") } else { ("Rich", "rich") };
+    let atoms: usize = products.iter().map(|m| m.atoms.len()).sum();
+    Puzzle {
+        reagents, products, output_scale: if rng.chance(0.04) { 2 + rng.int(3) as u32 } else { 1 },
+        parts_available: if rng.chance(0.3) { Some(PART_MASKS[rng.int(PART_MASKS.len())] as f64) } else { None },
+        unsupported_feature: if is_polymer { Some("polymer (repeating) outputs are not simulated".into()) } else { None },
+        category: Some(category.into()), title: Some(format!("{title} {atoms}")), ..Default::default()
+    }
+}
+
+/// Puzzles with a recipe and the parts it needs, ids `r<seed>-<n>`.
+pub fn generate_rich(seed: u32, count: usize) -> Vec<Puzzle> {
+    let mut rng = Rng::new(seed ^ 0x51ed);
+    let mut list: Vec<(Puzzle, String)> = vec![];
+    let mut guard = 0;
+    while list.len() < count && guard < count * 200 {
+        guard += 1;
+        let mut p = rich_puzzle(&mut rng);
+        if p.reagents.len() > 5 { continue; }
+        let an = crate::solvers::pipeline::analysis(&p);
+        if !an.supported || (0..N_GLYPHS).any(|g| an.needs[g] && !an.allowed_glyph[g]) { continue; }
+        let sig = serde_json::to_string(&(&p.reagents, &p.products)).unwrap();
+        if list.iter().any(|q| q.1 == sig) { continue; }
+        let needs = an.needs.iter().filter(|&&x| x).count();
+        p.difficulty = Some((p.products.iter().map(|m| m.atoms.len() + m.bonds.len()).sum::<usize>() + needs * 2 + p.reagents.len()) as f64);
+        list.push((p, sig));
+    }
+    let mut v: Vec<Puzzle> = list.into_iter().map(|x| x.0).collect();
+    v.sort_by(|a, b| a.difficulty.partial_cmp(&b.difficulty).unwrap());
+    for (i, p) in v.iter_mut().enumerate() {
+        p.id = format!("r{seed}-{}", i + 1);
+        p.file_id = Some(format!("OPUSLAB_R{seed}_{}", i + 1));
+        p.name = format!("{:02} · {}", i + 1, p.title.clone().unwrap_or_default());
+    }
+    v
+}

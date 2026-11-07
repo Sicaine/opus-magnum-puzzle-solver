@@ -220,3 +220,15 @@ fn designed_layouts_replay() {
     eprintln!("designed layouts: {finished} finished, {failed} ran out of places");
     assert!(finished > failed, "{finished} finished, {failed} failed");
 }
+
+#[test]
+fn rich_puzzles_survive_the_file_format() {
+    let list = om_core::gen::generate_rich(3, 24);
+    assert_eq!(list.len(), 24);
+    for p in &list {
+        let q = om_core::files::parse_puzzle(&om_core::files::write_puzzle(p), "x").unwrap();
+        assert_eq!(p.reagents, q.reagents, "{}", p.id);
+        assert_eq!(p.products, q.products, "{}", p.id);
+        assert!(om_core::solvers::pipeline::analysis(p).supported, "{}", p.id);
+    }
+}

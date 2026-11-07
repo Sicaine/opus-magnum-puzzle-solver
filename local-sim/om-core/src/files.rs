@@ -20,6 +20,33 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The inverse of `parse_puzzle`, so that omsim can check machines for generated puzzles.
+pub fn write_puzzle(p: &Puzzle) -> Vec<u8> {
+    fn mol(o: &mut Vec<u8>, m: &Molecule) {
+        o.extend((m.atoms.len() as u32).to_le_bytes());
+        for a in &m.atoms { o.extend([a.el, a.u as i8 as u8, a.v as i8 as u8]); }
+        o.extend((m.bonds.len() as u32).to_le_bytes());
+        for b in &m.bonds {
+            // the file orders the colours red, black, yellow; the simulator red, yellow, black
+            let t = if b.triplex { (b.colors & 1) << 1 | (b.colors >> 2 & 1) << 2 | (b.colors >> 1 & 1) << 3 } else { 1 };
+            let (x, y) = (&m.atoms[b.i], &m.atoms[b.j]);
+            o.extend([t, x.u as i8 as u8, x.v as i8 as u8, y.u as i8 as u8, y.v as i8 as u8]);
+        }
+    }
+    let mut o = 3u32.to_le_bytes().to_vec();
+    let name = p.file_id.as_deref().unwrap_or(&p.id);
+    o.push(name.len() as u8); o.extend(name.as_bytes());
+    o.extend(0u64.to_le_bytes());
+    o.extend(p.parts_available.map_or(u64::MAX >> 32, |b| b as u64).to_le_bytes());
+    o.extend((p.reagents.len() as u32).to_le_bytes());
+    for m in &p.reagents { mol(&mut o, m); }
+    o.extend((p.products.len() as u32).to_le_bytes());
+    for m in &p.products { mol(&mut o, m); }
+    o.extend(p.output_scale.to_le_bytes());
+    o.push(p.production as u8);
+    o
+}
+
 pub fn parse_puzzle(bytes: &[u8], file_id: &str) -> Result<Puzzle, String> {
     let mut r = Reader { b: bytes, p: 0 };
     if r.u32()? != 3 { return Err("not an Opus Magnum .puzzle file (version ≠ 3)".into()); }

@@ -1,7 +1,7 @@
 //! opus-lab: local Opus Lab server.
 //!
 //!   opus-lab serve   [--port 8080] [--host 127.0.0.1] [--threads N] [--data opus-lab-results.json] [--race-config opus-lab-race.json]
-//!   opus-lab bench   [--solver planner@3] [--ms 5000] [--set gen|lb] [--seed 7] [--limit N] [--threads N] [--stats] [--export DIR]
+//!   opus-lab bench   [--solver planner@3] [--ms 5000] [--set gen|lb|rich] [--seed 7] [--limit N] [--threads N] [--stats] [--export DIR] [--demos FILE]
 //!   opus-lab simbench
 //!
 //! `serve` runs every enabled solver over a worker pool sized to the cores this process may use and
@@ -12,6 +12,7 @@ mod gpu;
 mod pool;
 mod train;
 
+use std::io::Write;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -272,7 +273,8 @@ fn bench(args: &[String]) {
     let threads: usize = arg(args, "--threads").and_then(|s| s.parse().ok()).unwrap_or_else(detected_cores);
     let stats = args.iter().any(|a| a == "--stats");
     let export = arg(args, "--export");
-    let puzzles: Vec<Puzzle> = if set == "lb" { let ids = arg(args, "--ids"); leaderboard().0.into_iter().filter(|p| ids.as_ref().map_or(om_core::analyze_cached(p).supported, |x| x.split(',').any(|i| i == p.id))).take(limit).collect() } else { om_core::gen::generate_puzzles(seed, 24).into_iter().take(limit).collect() };
+    let demos = arg(args, "--demos").map(|f| Mutex::new(std::fs::File::create(f).unwrap()));
+    let puzzles: Vec<Puzzle> = if set == "rich" { om_core::gen::generate_rich(seed, limit.min(100_000)) } else if set == "lb" { let ids = arg(args, "--ids"); leaderboard().0.into_iter().filter(|p| ids.as_ref().map_or(om_core::analyze_cached(p).supported, |x| x.split(',').any(|i| i == p.id))).take(limit).collect() } else { om_core::gen::generate_puzzles(seed, 24).into_iter().take(limit).collect() };
     if make_solver(&solver, &puzzles[0], 1).is_none() { eprintln!("unknown solver {solver}"); std::process::exit(2); }
     println!("bench: {solver}, {} puzzles, {ms} ms each, {threads} threads ({} cores detected)", puzzles.len(), detected_cores());
     let t0 = Instant::now();
@@ -292,9 +294,15 @@ fn bench(args: &[String]) {
                     None => format!("{:<28} unsolved  evals {}", p.name, sv.base().evals),
                 };
                 if stats { line += &format!("  {}", sv.progress()); }
+                if let (Some(f), Some(b)) = (&demos, &sv.base().best) {
+                    let row = serde_json::json!({ "pid": p.id, "rid": solver, "solution": b.sol, "sum": b.score.sum });
+                    let mut f = f.lock().unwrap();
+                    let _ = writeln!(f, "{row}");
+                }
                 if let (Some(dir), Some(b)) = (&export, &sv.base().best) {
                     let bytes = om_core::files::write_solution(p, &b.sol, "export", Some(&b.score));
                     let _ = std::fs::write(format!("{dir}/{}.solution", p.file_id.as_deref().unwrap_or(&p.id)), bytes);
+                    if set == "rich" { let _ = std::fs::write(format!("{dir}/{}.puzzle", p.file_id.as_deref().unwrap_or(&p.id)), om_core::files::write_puzzle(p)); }
                 }
                 results.lock().unwrap().push((i, line));
             });
