@@ -8,7 +8,8 @@ other side gets, and speed is critical. This file tracks that. A row is done whe
 | Feature | Classical | ML today | Needed on the ML side |
 |---|---|---|---|
 | All glyphs, both wheels, halt | Yes | Environment and tokens yes, wheels only as demos | Check every part in self-play |
-| Polymers | `pipeline@1-3` | In demos and self-play, design tasks included. No held-out polymer test yet | Add one to the evaluation |
+| Polymers | `pipeline@1-3` | In demos and self-play, design tasks included. 8 in the rich held-out test | Measure |
+| Puzzle mix | Solves the same puzzles | `generate_rich`: 2,400 for training, 48 held out, shaped like the leaderboard. Pipeline solves 45 of the 48, polymers 7 of 8 | Beat that bar. Adversary aimed at weak spots is not built |
 | Long programs | Up to 30,000 cycles | Demos 4,096. Self-play 96, grows by itself to 4,096, known machines up to 256 | Measure |
 | Multi-atom reagents kept whole, fragments | Pipeline | Only if the network finds it | P3 |
 | Move a molecule to a pose | Pipeline's search | One instruction at a time | P3: macro actions |
@@ -34,7 +35,7 @@ Each step ends with the frozen held-out test, and with omsim on any new kind of 
   shapes: 31,700 to 43,000 evaluations per second in real self-play. Snapshots: 15,000 to 60,000 samples per second.
   Resignation stops lost attempts.
 - **P1 Data. Done.** Demonstrations up to 4,096 cycles: 7.1 M expert and 820 k solver decisions. Automatic episode length.
-- **P2 Polymers. Partly.** They reach demos and self-play. A held-out test is missing.
+- **P2 Polymers. Built.** They reach demos, self-play and a held-out test, through the rich generator. 667 of 2,274 rich demos were skipped, 439 of them for being over 4,096 cycles.
 - **P4 Layouts. Built, moved up.** Layout moves come first: layouts matter more than look-aheads.
 - **P3 Macro actions.** One action moves a molecule to a pose, using Pipeline's search. Tree search then plans over
   construction steps, so every puzzle Pipeline solves becomes reachable for the network.

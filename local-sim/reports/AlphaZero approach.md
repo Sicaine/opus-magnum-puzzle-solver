@@ -9,9 +9,9 @@ network is trained to match what the search found better.
 
 ## How it works
 
-1. **Warm start.** The network imitates 3.4 M decisions from leaderboard records, 331 k from classical solvers and
+1. **Warm start.** The network imitates 7.1 M decisions from leaderboard records, 3.5 M from classical solvers and
    2.3 M from hindsight data: random machines relabelled as solutions to whatever they happened to build.
-2. **Episode.** The layout is fixed. Each cycle, every arm in turn picks one of 11 instructions, and the first
+2. **Episode.** The layout is fixed, or in a quarter of attempts built by the episode itself. Each cycle, every arm in turn picks one of 11 instructions, and the first
    decision of a cycle may be END, which closes the loop. Illegal moves are masked by simulating them.
 3. **Search.** Gumbel sampling picks up to 8 candidates at the root, and sequential halving shares the look-aheads
    among them (64 in run-7). Forced moves skip the network.
@@ -62,9 +62,12 @@ network is trained to match what the search found better.
 
 ## What limits it
 
-- **Length.** Self-play programs stop at 48 cycles and demonstrations at 96. Pipeline machines run to hundreds or
-  thousands of cycles, so the network cannot express them, and most of them never reach training.
-- **Layouts are given, not designed.** The network does not choose where parts go, and layouts matter most.
+- **Length.** Self-play grows its limit by itself from 96 cycles to at most 4,096, and demonstrations reach 4,096.
+  Pipeline machines run to about 30,000 cycles.
+- **Layouts are early.** Episodes can now place their own parts, in a quarter of self-play, but the candidates are
+  random and no result is measured yet.
+- **Puzzles.** The old generator stopped at 4-atom products. A second one now matches the leaderboard's chemistry,
+  with polymers, and Pipeline solves 45 of its 48 held-out puzzles, which is the new bar.
 - **One instruction at a time.** A long fetch-and-carry is dozens of decisions, each with its own search. That is why
   the plan in `docs/PARITY.md` adds actions that move a whole molecule to a pose.
 - **Chemistry wall.** First use of unbonding and quicksilver is where self-play success falls away.
