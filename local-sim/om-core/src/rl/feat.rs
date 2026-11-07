@@ -116,7 +116,9 @@ impl Env {
             s[9] = c(1 + rt.target as usize, 16);
             s[10] = c(1 + self.open_arms(), 16);
             s[12] = c(1 + n_arms, 16);
-            s[13] = c(1 + self.t as usize, 128);
+            // the clock keeps moving on long programs: exact to 96 cycles, then in steps of 128
+            let t = self.t as usize;
+            s[13] = c(1 + if t < 96 { t } else { 96 + (t - 96) / 128 }, 128);
             s[14] = c(1 + made as usize, 128);
             s[15] = c(1 + self.k, 16);
         }

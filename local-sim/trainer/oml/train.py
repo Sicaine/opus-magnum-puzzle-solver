@@ -60,6 +60,11 @@ FULL_SOURCE = 200_000  # decisions a data source must hold to get its full share
 CURRICULUM_WINDOW = 1500  # attempts per curriculum decision: more than are in flight, so a change has taken effect
 LOOKAHEAD_WINDOW = 2000  # recent attempts on generated puzzles that an auto look-ahead decision looks at
 LOOKAHEAD_STEPS = 4000  # training steps between decisions: the network must have learned from the last change
+LENGTH_WINDOW = 2000  # attempts per decision on the length limit
+LENGTH_PRESSED = 0.05  # share of those that the limit got in the way of, which raises it
+LENGTH_NEAR = 0.7  # a solved machine this close to the limit counts
+LENGTH_PROGRESS = 0.4  # as does a failed attempt that ran out of time this far along
+LENGTH_MAX = 4096
 LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
 FRESH_LAYOUT_STEPS = 2000  # training steps between new sampled layouts for self-play
 POLISH_PER_BATCH, POLISH_MS = 4, 100  # a new best per puzzle is polished, at most this many per batch of finished attempts
@@ -183,6 +188,7 @@ class Trainer:
         self.plateau_recent, self.plateau_best, self.plateau_step = [], None, 0
         self.cur_window: list[bool] = []
         self.auto_sims = None  # look-aheads chosen by the auto schedule (None: the setting)
+        self.sp_len, self.len_window = a.selfplay_max_len, []  # the auto length schedule
         self.la_window: list[bool] = []
         self.la_best = None
         self.la_step = None
@@ -345,7 +351,7 @@ class Trainer:
         with self.lock:
             sd = {k: v.detach().cpu() for k, v in self.model.state_dict().items()}
         torch.save({"model": sd, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
-                    "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best}}, p)
+                    "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best, "length": self.sp_len}}, p)
         metrics = {k: round(v, 5) for k, v in self.metrics().items()}
         self.outbox["checkpoint"] = {"id": cid, "step": self.step, "stage": self.stage, "metrics": metrics}
         self.log(f"checkpoint {cid} at step {self.step}")
@@ -370,6 +376,7 @@ class Trainer:
         self.stage_step0 = self.step
         auto = d.get("auto") or {}
         self.cur_hi, self.auto_sims, self.la_best = auto.get("ceiling"), auto.get("lookaheads"), auto.get("progress")
+        self.sp_len = max(self.sp_len, auto.get("length") or 0)
         self.log(f"loaded {run}/{cid} (step {self.step})")
         return True
 
@@ -474,7 +481,7 @@ class Trainer:
         """{puzzle: task names} with each list sorted best first: likely to be solved and a small Sum count
         equally. Solving alone picks easy, expensive layouts; Sum alone picks layouts that fail."""
         names = [n for v in by_puzzle.values() for n in v]
-        toks, pos, ntok = root_tensors(*self.lib.root_obs(names, self.max_tok, self.a.selfplay_max_len, self.threads), self.max_tok, self.S)
+        toks, pos, ntok = root_tensors(*self.lib.root_obs(names, self.max_tok, self.sp_len, self.threads), self.max_tok, self.S)
         solved, sums = np.empty(len(names)), np.empty(len(names))
         order = np.argsort(ntok)
         for i in range(0, len(names), 4096):
@@ -637,7 +644,7 @@ class Trainer:
     def build_selfplay(self):
         sp = self.settings["selfplay"]
         n_envs = self.a.n_envs or self.prof.get("n_envs", 256)
-        self.sp = om.SelfPlay(self.lib, self.sp_tasks, n_envs, sims=self.lookaheads(), max_k=8, max_len=self.a.selfplay_max_len, seed=random.randint(1, 1 << 30), threads=self.threads)
+        self.sp = om.SelfPlay(self.lib, self.sp_tasks, n_envs, sims=self.lookaheads(), max_k=8, max_len=self.sp_len, seed=random.randint(1, 1 << 30), threads=self.threads)
         self.apply_selfplay_settings()
         self.sp_dirty = False
         self.log(f"self-play: {n_envs} parallel searches over {len(self.sp_tasks)} layouts")
@@ -753,6 +760,23 @@ class Trainer:
             if self.sp:
                 self.sp.set_weights(self.task_weights())
 
+    def adapt_length(self, fin):
+        """Auto length: failures always run to the limit, so it only grows when the limit is what stops the search."""
+        if not self.settings["selfplay"].get("auto_length", True):
+            return
+        L = self.sp_len
+        hit = lambda o: o["ok"] and o["period"] >= LENGTH_NEAR * L or not o["ok"] and o["period"] >= L and o["progress"] >= LENGTH_PROGRESS
+        self.len_window = (self.len_window + [hit(f["outcome"]) for f in fin])[-LENGTH_WINDOW:]
+        if len(self.len_window) < LENGTH_WINDOW or L >= LENGTH_MAX:
+            return
+        share = sum(self.len_window) / len(self.len_window)
+        if share > LENGTH_PRESSED:
+            self.sp_len = min(LENGTH_MAX, L * 3 // 2)
+            self.len_window = []
+            self.log(f"auto length: {share:.0%} of attempts pressed against the limit -> {L} -> {self.sp_len} cycles")
+            if self.sp:
+                self.sp.set_max_len(self.sp_len)
+
     def adapt_lookaheads(self, fin):
         """Auto look-aheads: search harder when progress stalls. The curriculum holds the solve rate in
         its band, so progress is the difficulty ceiling plus the solve rate at it."""
@@ -780,6 +804,7 @@ class Trainer:
         if where == "selfplay":
             self.adapt_curriculum(fin)
             self.adapt_lookaheads(fin)
+            self.adapt_length(fin)
         polish_left = POLISH_PER_BATCH
         for f in fin:
             o = f["outcome"]
@@ -965,7 +990,7 @@ class Trainer:
                 tasks += self.eval_solver_tasks.get(pid, [])
             best: dict[str, dict] = {}
             if tasks:
-                sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
+                sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.sp_len, threads=max(1, self.threads // 2), one_pass=True)
                 while not self.quit:
                     if self.tests_wanted.get(tid, {}).get("status") == "stopping":
                         stopped = True
@@ -1005,7 +1030,7 @@ class Trainer:
         solved = 0
         if not tasks:
             return best, solved
-        sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
+        sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.sp_len, threads=max(1, self.threads // 2), one_pass=True)
         while not self.quit:
             n = sp.advance()
             if n:
@@ -1214,7 +1239,7 @@ class Trainer:
             fail = [r for r in rows if not r[2]]
             errs = collections.Counter("".join(c for c in (r[3] or "none") if not c.isdigit()).strip()[:60] for r in fail)
             mean = lambda xs: round(sum(xs) / len(xs), 3) if xs else None
-            return {"n": n, "solved": round(1 - len(fail) / n, 3), "reached_max_len": round(sum(1 for r in rows if r[4] >= self.a.selfplay_max_len) / n, 3),
+            return {"n": n, "solved": round(1 - len(fail) / n, 3), "reached_max_len": round(sum(1 for r in rows if r[4] >= self.sp_len) / n, 3),
                     "mean_period": mean([r[4] for r in rows]), "mean_decisions": mean([r[5] for r in rows]), "mean_progress_failed": mean([r[7] for r in fail]),
                     "predicted_value_solved": mean([r[8] for r in rows if r[2] and r[8] is not None]), "predicted_value_failed": mean([r[8] for r in fail if r[8] is not None]),
                     "failed_closed_once": mean([1.0 if r[9] else 0.0 for r in fail]), "failed_ended_closed": mean([1.0 if r[9] == r[4] else 0.0 for r in fail]), "chose_end": round(sum(1 for r in rows if r[4] < self.a.selfplay_max_len) / n, 3),
@@ -1340,7 +1365,7 @@ def main(argv=None):
     p.add_argument("--n-envs", type=int, default=0, help="parallel self-play searches")
     p.add_argument("--max-tok", type=int, default=0)
     p.add_argument("--max-len", type=int, default=4096, help="longest demonstration (cycles)")
-    p.add_argument("--selfplay-max-len", type=int, default=48, help="longest self-play program (cycles)")
+    p.add_argument("--selfplay-max-len", type=int, default=96, help="longest self-play program at the start (cycles), see auto_length")
     p.add_argument("--gen-seeds", type=int, default=0)
     p.add_argument("--layouts-per-puzzle", type=int, default=8)
     p.add_argument("--hindsight-init", type=int, default=None)

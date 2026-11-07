@@ -176,7 +176,7 @@ impl Env {
         self.done = true;
         let sol = self.solution();
         let target = self.task.rt.target.max(1);
-        let max_cycles = (200 + self.t * (target + 4)).min(5000);
+        let max_cycles = (200 + self.t * (target + 4)).min(EvalOpts::stored().max_cycles);
         let r = evaluate(&self.task.puzzle, &sol, EvalOpts { max_cycles, progress: true, early_stop: 0, area: true });
         let progress = (0.6 * r.out_frac + 0.25 * r.best_out + 0.15 * r.best_asm) as f32;
         self.outcome = Some(match r.score {

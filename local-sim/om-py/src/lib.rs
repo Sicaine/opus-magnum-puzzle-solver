@@ -485,6 +485,8 @@ impl SelfPlay {
         Ok(())
     }
     fn set_sims(&self, sims: u32) { self.inner.lock().unwrap().cfg.sims = sims.max(1); }
+    /// Longest episode from now on, for new attempts.
+    fn set_max_len(&self, max_len: u32) { self.inner.lock().unwrap().max_len = max_len.max(1); }
     fn set_alpha(&self, alpha: f32) { self.inner.lock().unwrap().alpha = alpha.clamp(0.0, 1.0); }
     fn set_objective(&self, w_cost: f32, w_cycles: f32, w_area: f32) { self.inner.lock().unwrap().cfg.obj = [w_cost, w_cycles, w_area]; }
     /// Task sampling weights (same order as the task list).
