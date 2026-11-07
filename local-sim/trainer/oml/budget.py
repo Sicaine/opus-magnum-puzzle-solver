@@ -9,6 +9,7 @@ Three parts, on the supported leaderboard puzzles:
   solved    the puzzles we have a machine for, 60 s and 3 seeds
   unsolved  the puzzles we have none for and no earlier part solved, 300 s
   fresh     the puzzles an earlier run of this test solved first, 60 s and 3 seeds
+  polymer   the polymer puzzles, which only pipeline@1 can make, at the `unsolved` time
 
 Writes to runs/budget-test.jsonl, which the trainer does not load. It covers held-out puzzles, so keep these
 machines out of replay. `run` also adds each machine to the server's results as it goes, when a server is up, and
@@ -70,7 +71,7 @@ def publish(url, row, lib, files, tmp):
     if not omsim_check(lib, row["pid"], row, files, tmp):
         print(f"omsim rejects {row['rid']} on {row['pid']}: not published", flush=True)
         return False
-    ms = {"polish": POLISH_MS, "solved": SOLVED_MS, "fresh": SOLVED_MS, "unsolved": UNSOLVED_MS}[row["kind"]]
+    ms = {"polish": POLISH_MS, "solved": SOLVED_MS, "fresh": SOLVED_MS, "unsolved": UNSOLVED_MS, "polymer": UNSOLVED_MS}[row["kind"]]
     body = {"rid": row["rid"], "pid": row["pid"], "solution": row["solution"], "ms": ms, "how": f"budget test {row['kind']}"}
     req = urllib.request.Request(url + "/api/results/add", json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as r:
@@ -98,6 +99,10 @@ def setup():
     return lib, machines, sorted(have), [p for p in supported if p not in have]
 
 
+def polymers(lib):
+    return [p["id"] for p in json.loads(lib.puzzles_json()) if p["id"].startswith("lb:") and "polymer" in p["reason"]]
+
+
 def run(a):
     lib, machines, solved, unsolved = setup()
     out = Path(a.out)
@@ -120,6 +125,7 @@ def run(a):
     jobs += [("solved", pid, rid, seed) for pid in solved for rid in runners for seed in SOLVED_SEEDS] if "solved" in parts else []
     jobs += [("unsolved", pid, rid, 1) for pid in unsolved for rid in runners] if "unsolved" in parts else []
     jobs += [("fresh", pid, rid, seed) for pid in fresh for rid in runners for seed in SOLVED_SEEDS] if "fresh" in parts else []
+    jobs += [("polymer", pid, rid, 1) for pid in polymers(lib) for rid in runners] if "polymer" in parts else []
     jobs = [j for j in jobs if "/".join(map(str, j)) not in done]
     print(f"{len(machines)} machines, {len(solved)} solved, {len(unsolved)} unsolved puzzles, {len(jobs)} jobs on {a.threads} threads", flush=True)
     known = defaultdict(list)
@@ -141,7 +147,7 @@ def run(a):
             row = {"pid": pid, "rid": rid, "before": before, **(json.loads(r) if r else {})}
         else:
             pid, rid, seed = job[1:]
-            r = lib.solve(pid, rid, a.unsolved_s * 1000 if kind == "unsolved" else SOLVED_MS, seed, known.get(pid, []) if a.seed_known else None)
+            r = lib.solve(pid, rid, a.unsolved_s * 1000 if kind in ("unsolved", "polymer") else SOLVED_MS, seed, known.get(pid, []) if a.seed_known else None)
             row = {"pid": pid, "rid": rid, "seed": seed, **(json.loads(r) if r else {})}
         if "solution" in row:
             try:
@@ -154,7 +160,7 @@ def run(a):
                 f.write(json.dumps({"job": "/".join(map(str, job)), "kind": kind, **row}) + "\n")
             count[kind] += 1
             count[kind + " found"] += "solution" in row
-            n = sum(count[k] for k in ("polish", "solved", "unsolved"))
+            n = sum(count[k] for k in ("polish", "solved", "unsolved", "polymer"))
             if n % 20 == 0 or n == len(jobs):
                 print(f"{time.strftime('%H:%M:%S')} {n}/{len(jobs)} {dict(count)} {(time.time() - t0) / 60:.0f} min", flush=True)
 

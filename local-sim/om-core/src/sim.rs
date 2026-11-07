@@ -101,6 +101,8 @@ impl Polymer {
         for r in &mut p.rows { if *r == (i32::MAX, i32::MIN) { *r = NO_LIMIT; } }
         Some(p)
     }
+    /// The first six monomers, as they lie on the board.
+    pub fn chain(&self) -> Vec<Cell> { self.atoms[..6 * self.n].to_vec() }
     /// Coordinates along and across the chain.
     fn local(&self, u: i32, v: i32) -> (i32, i32) {
         let (x, y) = (u - self.origin.0, v - self.origin.1);

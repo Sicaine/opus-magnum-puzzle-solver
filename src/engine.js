@@ -1088,7 +1088,7 @@ function writeSolutionFile(puzzle, sol, name, score) {
   });
   for (const g of sol.glyphs) parts.push({ name: GLYPHS[g.type].file, u: g.u, v: g.v, size: 1, rot: g.rot, io: 0, instr: [], arm: 0 });
   for (const x of sol.inputs) parts.push({ name: 'input', u: x.u, v: x.v, size: 1, rot: x.rot, io: x.idx, instr: [], arm: 0 });
-  for (const x of sol.outputs) parts.push({ name: 'out-std', u: x.u, v: x.v, size: 1, rot: x.rot, io: x.idx, instr: [], arm: 0 });
+  for (const x of sol.outputs) parts.push({ name: puzzle.products[x.idx].atoms.some((a) => a.el === 15) ? 'out-rep' : 'out-std', u: x.u, v: x.v, size: 1, rot: x.rot, io: x.idx, instr: [], arm: 0 });
   u32(parts.length);
   for (const p of parts) {
     str(p.name); bytes.push(1); i32(p.u); i32(p.v); u32(p.size); i32(p.rot); u32(p.io);

@@ -93,7 +93,7 @@ pub fn write_solution(p: &Puzzle, sol: &Solution, name: &str, score: Option<&Sco
     }
     for g in &sol.glyphs { parts.push(P { name: g.kind.file_name().into(), u: g.u, v: g.v, size: 1, rot: g.rot, io: 0, instr: vec![], track: None, arm: 0 }); }
     for x in &sol.inputs { parts.push(P { name: "input".into(), u: x.u, v: x.v, size: 1, rot: x.rot, io: x.idx as u32, instr: vec![], track: None, arm: 0 }); }
-    for x in &sol.outputs { parts.push(P { name: "out-std".into(), u: x.u, v: x.v, size: 1, rot: x.rot, io: x.idx as u32, instr: vec![], track: None, arm: 0 }); }
+    for x in &sol.outputs { parts.push(P { name: if p.products[x.idx].atoms.iter().any(|a| a.el == REPEAT) { "out-rep" } else { "out-std" }.into(), u: x.u, v: x.v, size: 1, rot: x.rot, io: x.idx as u32, instr: vec![], track: None, arm: 0 }); }
     u32w(&mut b, parts.len() as u32);
     for q in parts {
         strw(&mut b, &q.name); b.push(1);

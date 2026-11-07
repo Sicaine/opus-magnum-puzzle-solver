@@ -61,8 +61,7 @@ fn reactions(el: u8, wheel: bool, ravari: bool) -> Vec<(Reaction, Vec<u8>, Vec<u
     out
 }
 
-struct Plant<'a> {
-    p: &'a Puzzle,
+struct Plant {
     rt: Runtime,
     st: State,
     tape: Vec<u8>,
@@ -79,8 +78,8 @@ struct Plant<'a> {
     bonds: u32,
 }
 
-impl<'a> Plant<'a> {
-    fn new(p: &'a Puzzle, an: &Analysis, sol: &Solution, buffers: Vec<Hex>) -> Option<Plant<'a>> {
+impl Plant {
+    fn new(p: &Puzzle, an: &Analysis, sol: &Solution, buffers: Vec<Hex>) -> Option<Plant> {
         let rt = compile(p, sol, CompileOpts { allow_empty: true, partial: false }).ok()?;
         let st = State::new(&rt, false, true);
         let reach = reach_list(&sol.arms[0]).into_iter().map(|h| hex_key(h.0, h.1)).collect();
@@ -88,7 +87,7 @@ impl<'a> Plant<'a> {
         for i in &sol.inputs { for a in &p.reagents[i.idx].atoms { elements[a.el as usize] += 1; } }
         let rec = an.recipe.as_ref()?;
         let allowed = rt.glyphs.iter().map(|g| g.kind).filter(|&g| rec.count(g) > 0).collect();
-        Some(Plant { p, rt, st, tape: vec![], spins: vec![], reach, buffers, allowed, elements, reserved: FxHashSet::default(), nodes: 0, why: "", bonds: 0 })
+        Some(Plant { rt, st, tape: vec![], spins: vec![], reach, buffers, allowed, elements, reserved: FxHashSet::default(), nodes: 0, why: "", bonds: 0 })
     }
     fn fail<T>(&mut self, why: &'static str) -> Option<T> { self.why = why; None }
     fn slot(&self, id: u32) -> Option<u32> { self.st.alive_atoms().find(|(_, a)| a.id == id).map(|(s, _)| s) }
@@ -375,33 +374,41 @@ impl<'a> Plant<'a> {
     }
     /// Build one product and hand it in.
     fn build(&mut self, out: usize, rng: &mut Rng) -> Option<()> {
-        let idx = self.rt.outputs[out].idx;
-        let m = &self.p.products[idx];
-        let cells: Vec<Hex> = self.rt.outputs[out].cells.iter().map(|c| (c.u, c.v)).collect();
-        let n = m.atoms.len();
+        // a polymer's six monomers are built as one long molecule
+        let o = &self.rt.outputs[out];
+        let want: Vec<Cell> = o.poly.as_ref().map_or_else(|| o.cells.clone(), |p| p.chain());
+        let cells: Vec<Hex> = want.iter().map(|c| (c.u, c.v)).collect();
+        let n = want.len();
         let mut adj: Vec<Vec<(usize, u8)>> = vec![vec![]; n];
-        for b in &m.bonds { let c = if b.triplex { b.colors } else { 0 }; adj[b.i].push((b.j, c)); adj[b.j].push((b.i, c)); }
+        for (i, c) in want.iter().enumerate() {
+            for d in 0..3 {
+                let Some(j) = cells.iter().position(|&h| h == (c.u + DIRS[d].0, c.v + DIRS[d].1)) else { continue };
+                if c.b & (1 << d) != 0 { adj[i].push((j, 0)); adj[j].push((i, 0)); }
+                let t = tri_dir(c.t, d) as u8;
+                if t != 0 { adj[i].push((j, t)); adj[j].push((i, t)); }
+            }
+        }
         // from the top row down, so that new atoms have nothing on their way up from the track
         let top = (0..n).max_by_key(|&i| (cells[i].1, rng.int(1000)))?;
         let mut order = vec![top];
         let mut ids: Vec<Option<u32>> = vec![None; n];
         let mut steps: Vec<(usize, usize, u8)> = vec![];
-        let mut done_bonds: FxHashSet<(usize, usize)> = FxHashSet::default();
+        let mut done_bonds: FxHashSet<(usize, usize, bool)> = FxHashSet::default();
         let mut fringe: Vec<(usize, usize, u8)> = adj[top].iter().map(|&(j, b)| (top, j, b)).collect();
         while !fringe.is_empty() {
             let k = (0..fringe.len()).max_by_key(|&k| { let (_, j, _) = fringe[k]; (order.contains(&j), cells[j].1, rng.int(1000)) })?;
             let (i, j, b) = fringe.swap_remove(k);
-            if !done_bonds.insert((i.min(j), i.max(j))) { continue; }
+            if !done_bonds.insert((i.min(j), i.max(j), b != 0)) { continue; }
             steps.push((i, j, b));
             if !order.contains(&j) { order.push(j); fringe.extend(adj[j].iter().map(|&(t, b)| (j, t, b))); }
         }
         if order.len() != n { return self.fail("product is not connected"); }
         let site = self.bond_site();
-        ids[top] = Some(self.get_atom(m.atoms[top].el)?);
+        ids[top] = Some(self.get_atom(want[top].el)?);
         for (i, j, colours) in steps {
             let xid = ids[i].unwrap();
             let new = ids[j].is_none();
-            let yid = if new { self.get_atom(m.atoms[j].el)? } else { ids[j].unwrap() };
+            let yid = if new { self.get_atom(want[j].el)? } else { ids[j].unwrap() };
             let triplex: Vec<(Hex, Hex)> = if colours != 0 {
                 let Some(c) = self.cells(GlyphType::Triplex) else { return self.fail("no triplex glyph") };
                 [(2u8, 0usize, 1usize), (1, 1, 2), (4, 2, 0)].iter().filter(|t| colours & t.0 != 0).map(|t| (c[t.1], c[t.2])).collect()
@@ -467,7 +474,8 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         }
         None
     };
-    let width = |m: &Molecule| m.atoms.iter().flat_map(|a| m.atoms.iter().map(move |b| hex_dist(a.u - b.u, a.v - b.v))).max().unwrap_or(0);
+    let span = |c: &[Hex]| c.iter().flat_map(|a| c.iter().map(move |b| hex_dist(a.0 - b.0, a.1 - b.1))).max().unwrap_or(0);
+    let width = |m: &Molecule| span(&m.atoms.iter().map(|a| (a.u, a.v)).collect::<Vec<_>>());
     // the directions a molecule's bonds run in, lying the way `rot` turns it
     let axes = |m: &Molecule, rot: i32| -> Vec<i32> {
         let mut seen = [false; 3];
@@ -481,6 +489,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         let (u, v, rot) = put(rng, &cells, false, side, &mut occ, &mut cursor)?;
         sol.inputs.push(IoPart { idx: i, u, v, rot });
         if m.atoms.len() > 1 {
+            if !an.allowed(GlyphType::Unbonder) { return None; }
             let w = width(m);
             cursor[side] += w;
             for r in axes(m, rot) {
@@ -510,25 +519,36 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         }
     }
     let reagents: i32 = an.reagents_used.iter().map(|&i| p.reagents[i].atoms.len() as i32).sum();
-    let radius = p.products.iter().map(width).max().unwrap_or(0) + 1;
-    let atoms = p.products.iter().map(|m| m.atoms.len() as i32).max().unwrap_or(1);
+    // each product the way it will lie: (turn, placed cells, whole chain)
+    let mut lying = vec![];
+    for m in &p.products {
+        let hold = m.atoms.iter().find(|a| a.el == REPEAT);
+        // a polymer's chain lies along the track where it can
+        let flat: Vec<i32> = (0..6).filter(|&r| hold.map_or(true, |h| rot_hex(h.u, h.v, r).1 == 0)).collect();
+        let rot = if flat.is_empty() { rng.int(6) as i32 } else { *rng.pick(&flat) };
+        let placed = place_molecule(m, 0, 0, rot);
+        let one: Vec<Cell> = placed.iter().copied().filter(|c| c.el != REPEAT).collect();
+        let off = hold.map_or((0, 0), |h| rot_hex(h.u, h.v, rot));
+        let reps = if hold.is_some() { 6 } else { 1 };
+        let chain: Vec<Hex> = (0..reps).flat_map(|r| one.iter().map(move |c| (c.u + r * off.0, c.v + r * off.1))).collect();
+        lying.push((rot, one, chain));
+    }
+    let radius = lying.iter().map(|l| span(&l.2)).max().unwrap_or(0) + 1;
+    let atoms = lying.iter().map(|l| l.2.len() as i32).max().unwrap_or(1);
     let waste = an.recipe.as_ref().map_or(0, |r| r.waste);
     // one row of buffers each side: they must stay open to the lane
     let stored = cursor[0].max(cursor[1]) + (atoms + 2 * reagents + 6 * waste + 4) / 2 + store;
     // outputs: each turned at random, sitting above the track
     let mut x = stored + 4 * (radius + 1) + 1;
-    let plain = p.products.iter().any(|m| m.bonds.iter().any(|b| !b.triplex));
-    let triplex = p.products.iter().any(|m| m.bonds.iter().any(|b| b.triplex));
-    let mut lie = vec![];
-    for i in 0..p.products.len() {
-        let m = &p.products[i];
-        let rot = rng.int(6) as i32;
-        let cells: Vec<Hex> = m.atoms.iter().map(|a| rot_hex(a.u, a.v, rot)).collect();
-        let (lo, left, right) = (cells.iter().map(|h| h.1).min()?, cells.iter().map(|h| h.0).min()?, cells.iter().map(|h| h.0).max()?);
+    let plain = lying.iter().any(|l| l.1.iter().any(|c| c.b != 0));
+    let triplex = lying.iter().any(|l| l.1.iter().any(|c| c.t != 0));
+    let mut lie: Vec<i32> = vec![];
+    for (i, (rot, one, chain)) in lying.iter().enumerate() {
+        let (lo, left, right) = (chain.iter().map(|h| h.1).min()?, chain.iter().map(|h| h.0).min()?, chain.iter().map(|h| h.0).max()?);
         let (u, v) = (x - left, 2 - lo);
-        take(&mut occ, &cells_at(&m.atoms.iter().map(|a| (a.u, a.v)).collect::<Vec<_>>(), u, v, rot));
-        sol.outputs.push(IoPart { idx: i, u, v, rot });
-        lie.extend(axes(m, rot));
+        take(&mut occ, &chain.iter().map(|h| (h.0 + u, h.1 + v)).collect::<Vec<_>>());
+        sol.outputs.push(IoPart { idx: i, u, v, rot: *rot });
+        for c in one { lie.extend((0..6).filter(|&d| c.b & (1 << d) != 0).map(|d| d % 3)); }
         x += right - left + radius + 1;
     }
     let end = x + 1;
@@ -539,6 +559,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
     if plain {
         lie.sort(); lie.dedup();
         let kind = if an.allowed(GlyphType::Bonder) { GlyphType::Bonder } else { GlyphType::Multi };
+        if !an.allowed(kind) { return None; }
         let mut at = stored + radius;
         for r in if kind == GlyphType::Bonder { lie } else { vec![0] } {
             let c = cells_at(kind.cells(), at, 2, r);
@@ -549,6 +570,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         }
     }
     if triplex {
+        if !an.allowed(GlyphType::Triplex) { return None; }
         let c = cells_at(GlyphType::Triplex.cells(), stored + radius, -3, 0);
         take(&mut occ, &c);
         sol.glyphs.push(GlyphPart { kind: GlyphType::Triplex, u: stored + radius, v: -3, rot: 0 });
@@ -560,7 +582,23 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
 
 pub struct Pipeline { base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32 }
 impl Pipeline {
-    pub fn new(p: &Puzzle, seed: u32) -> Pipeline { Pipeline { base: Base::new(p, seed), tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0 } }
+    pub fn new(p: &Puzzle, seed: u32) -> Pipeline {
+        let mut base = Base::new(p, seed);
+        // the other solvers cannot make polymers, this one needs only the chemistry of one monomer
+        if !base.an.supported && p.products.iter().any(|m| m.atoms.iter().any(|a| a.el == REPEAT)) && !p.production {
+            let mut q = p.clone();
+            q.unsupported_feature = None;
+            for m in &mut q.products {
+                let keep: Vec<usize> = (0..m.atoms.len()).filter(|&i| m.atoms[i].el != REPEAT).collect();
+                let at = |i: usize| keep.iter().position(|&k| k == i);
+                m.bonds = m.bonds.iter().filter_map(|b| Some(Bond { i: at(b.i)?, j: at(b.j)?, triplex: b.triplex, colors: b.colors })).collect();
+                m.atoms = keep.iter().map(|&i| m.atoms[i].clone()).collect();
+                m.open.clear();
+            }
+            base.an = analyze_puzzle(&q);
+        }
+        Pipeline { base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0 }
+    }
     fn attempt(&mut self) {
         self.tries += 1;
         let (p, an) = (self.base.p.clone(), self.base.an.clone());
