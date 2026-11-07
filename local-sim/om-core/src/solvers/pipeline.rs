@@ -673,8 +673,10 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32, zone: i32) -> O
     }
     // products grow above the track, so only that side needs room
     let site = (cursor[0] + radius).max(cursor[1]);
+    // stray bonds are refused anyway, so molecules can often pass closer: each attempt tries its own spacing
+    let gap = if zone > 0 { rng.range(3, radius + 1) } else { radius + 1 };
     // outputs: each turned at random, sitting above the track
-    let mut x = site + lying.iter().flat_map(|l| l.1.iter().flat_map(|c| (0..6).filter(move |&d| c.b & (1 << d) != 0).map(|d| d % 3))).collect::<FxHashSet<_>>().len() as i32 * (radius + 1) + 1;
+    let mut x = site + lying.iter().flat_map(|l| l.1.iter().flat_map(|c| (0..6).filter(move |&d| c.b & (1 << d) != 0).map(|d| d % 3))).collect::<FxHashSet<_>>().len() as i32 * gap + 1;
     let plain = lying.iter().any(|l| l.1.iter().any(|c| c.b != 0));
     let triplex = lying.iter().any(|l| l.1.iter().any(|c| c.t != 0));
     let mut lie: Vec<i32> = vec![];
@@ -684,7 +686,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32, zone: i32) -> O
         take(&mut occ, &chain.iter().map(|h| (h.0 + u, h.1 + v)).collect::<Vec<_>>());
         sol.outputs.push(IoPart { idx: i, u, v, rot: *rot });
         for c in one { lie.extend((0..6).filter(|&d| c.b & (1 << d) != 0).map(|d| d % 3)); }
-        x += right - left + radius + 1;
+        x += right - left + gap;
     }
     let end = x + 1;
     let track = Track { hexes: (0..=end).map(|u| (u, 0)).collect() };
@@ -701,7 +703,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32, zone: i32) -> O
             take(&mut occ, &c);
             sol.glyphs.push(GlyphPart { kind, u: at, v: 2, rot: r });
             // further apart than a molecule is wide, so one lying on a bonder is clear of the others
-            at += radius + 1;
+            at += gap;
         }
     }
     if triplex {
@@ -714,7 +716,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32, zone: i32) -> O
     // the track in zones with a piston each, cut where no molecule has to cross
     let mut cuts = vec![];
     // eight pistons at most, however much storage a puzzle needs
-    let zone = if zone > 0 { zone.max(site / 8 + 1) } else { 0 };
+    let zone = if zone > 0 { (zone + rng.range(-4, 4)).max(site / 8 + 1) } else { 0 };
     // back from the bonders, so that the first cut parts fetching from assembly
     let mut at = site - 2;
     while zone > 0 && at >= 4 {
