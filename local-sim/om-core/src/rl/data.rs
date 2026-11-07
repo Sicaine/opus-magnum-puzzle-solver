@@ -24,6 +24,8 @@ pub struct Episode {
     /// 0 leaderboard, 1 solver, 2 hindsight, 3 self-play
     pub source: u8,
     pub outcome: Option<Outcome>,
+    /// snapshots along a long episode, so that sampling need not replay it from the start
+    pub marks: std::sync::OnceLock<Vec<Env>>,
 }
 
 pub const SRC_LEADERBOARD: u8 = 0;
@@ -70,15 +72,29 @@ pub fn demo_from_solution(key: &str, p: &Puzzle, sol: &Solution, max_len: u32, v
         policy.extend_from_slice(&row);
         exec.push(b'!');
     }
-    Ok(Episode { task, exec, policy, value, max_len: max_len.max(cycles + 1), source, outcome: None })
+    Ok(Episode { task, exec, policy, value, max_len: max_len.max(cycles + 1), source, outcome: None, marks: Default::default() })
 }
 
 /// Replays an episode up to decision `j` (exclusive) and returns the env there.
 pub fn replay_to(ep: &Episode, j: usize) -> Env {
-    let mut env = Env::new(ep.task.clone(), ep.max_len);
-    for &c in &ep.exec[..j.min(ep.exec.len())] { if c == b'!' || env.done { break; } env.exec(c); }
-    env
+    let j = j.min(ep.exec.len());
+    let run = |mut env: Env, from: usize, to: usize| {
+        for &c in &ep.exec[from..to] { if c == b'!' || env.done { break; } env.exec(c); }
+        env
+    };
+    let start = || Env::new(ep.task.clone(), ep.max_len);
+    if ep.exec.len() < MARK_EVERY { return run(start(), 0, j); }
+    let marks = ep.marks.get_or_init(|| {
+        let mut env = start();
+        let mut out = vec![env.clone()];
+        for k in 1..=(ep.exec.len() - 1) / MARK_EVERY { env = run(env, (k - 1) * MARK_EVERY, k * MARK_EVERY); out.push(env.clone()); }
+        out
+    });
+    let k = j / MARK_EVERY;
+    run(marks[k].clone(), k * MARK_EVERY, j)
 }
+/// Decisions between snapshots of a long episode.
+const MARK_EVERY: usize = 64;
 
 // ---------------------------------------------------------------- hindsight relabelling
 

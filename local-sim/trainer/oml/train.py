@@ -42,7 +42,7 @@ REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
     "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True, "layout_scorer": True},
-    "common": {"model": "small (7M)", "teacher": False, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000},
+    "common": {"model": "small (7M)", "teacher": False, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 14000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
 PROFILES = {
@@ -301,10 +301,10 @@ class Trainer:
         self.infer_model = copy.deepcopy(model).to(self.dev_inf).eval()
         self.eval_model = copy.deepcopy(model).to(self.dev_inf).eval()
         self.weights_version += 1
-        if self.a.compile and self.dev_learn.type == "cuda":
-            self.model_c = torch.compile(model)
-        else:
-            self.model_c = model
+        # compiled inference is 60 % faster on mixed batch shapes; weights loaded later reach the compiled code
+        fast = lambda m, dev: torch.compile(m) if self.a.compile and dev.type == "cuda" else m
+        self.model_c = fast(model, self.dev_learn)
+        self.infer_fast, self.eval_fast = fast(self.infer_model, self.dev_inf), fast(self.eval_model, self.dev_inf)
 
     def lr(self):
         g = "imitation" if self.stage == "imitation" else "selfplay"
@@ -689,7 +689,7 @@ class Trainer:
                 t = self.tick("actor.pending", t)
                 nt = np.frombuffer(pend[3], np.int32)[:n]
                 self.batch_shape["actor"] = {"n": n, "longest": int(nt.max()), "mean_tokens": round(float(nt.mean()), 1)}
-                logits, values = self.infer(self.infer_model, self.dev_inf, pend)
+                logits, values = self.infer(self.infer_fast, self.dev_inf, pend)
                 t = self.tick("actor.infer", t)
                 self.sp.feed(logits.tobytes(), values.tobytes())
                 t = self.tick("actor.feed", t)
@@ -988,7 +988,7 @@ class Trainer:
         while not self.quit:
             n = sp.advance()
             if n:
-                logits, values = self.infer(self.eval_model, self.dev_inf, sp.pending(self.max_tok))
+                logits, values = self.infer(self.eval_fast, self.dev_inf, sp.pending(self.max_tok))
                 sp.feed(logits.tobytes(), values.tobytes())
             for f in json.loads(sp.drain(None, True)):
                 solved += bool(f["outcome"]["ok"])
@@ -1314,11 +1314,11 @@ def main(argv=None):
     p.add_argument("--set", action="append", help="offline setting override, e.g. imitation.lr=0.001")
     p.add_argument("--size", default=None, choices=sorted(SIZES), help="override the model size setting")
     p.add_argument("--cpu", action="store_true", help="never use CUDA")
-    p.add_argument("--compile", action="store_true", help="torch.compile the learner model")
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True, help="torch.compile the networks on GPU")
     p.add_argument("--threads", type=int, default=0, help="CPU threads for the simulator (default: cores - 1)")
     p.add_argument("--n-envs", type=int, default=0, help="parallel self-play searches")
     p.add_argument("--max-tok", type=int, default=0)
-    p.add_argument("--max-len", type=int, default=96, help="longest demonstration (cycles)")
+    p.add_argument("--max-len", type=int, default=4096, help="longest demonstration (cycles)")
     p.add_argument("--selfplay-max-len", type=int, default=48, help="longest self-play program (cycles)")
     p.add_argument("--gen-seeds", type=int, default=0)
     p.add_argument("--layouts-per-puzzle", type=int, default=8)

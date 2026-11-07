@@ -334,7 +334,7 @@ impl SelfPlay {
                                 let z = reward(&o, thr[s.task], cfg.obj);
                                 let vals = std::mem::take(&mut s.vals);
                                 let demo = if !o.ok && o.last_closed > 0 && !one_pass { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
-                                done.push((ci * chunk + k, vals, Some(Episode { task: s.env.task.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o) }), demo));
+                                done.push((ci * chunk + k, vals, Some(Episode { task: s.env.task.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default() }), demo));
                                 break;
                             }
                         }
