@@ -165,6 +165,34 @@ impl Plant {
         found
     }
     fn commit(&mut self, acts: &[u8]) { self.tape.extend_from_slice(acts); }
+    /// The board without its arms, to tell whether a round left it as it started.
+    fn board(st: &State) -> Vec<(i32, i32, u8, u8, u32)> {
+        let mut b: Vec<_> = st.alive_atoms().filter(|(_, a)| !a.wheel).map(|(_, a)| (a.u, a.v, a.el, a.b, a.t)).collect();
+        b.sort();
+        b
+    }
+    /// Walk every arm back to where it started; true if the board then is as it was, so the tape can loop.
+    fn close(&mut self, start: &State) -> bool {
+        if Self::board(&self.st) != Self::board(start) { return false; }
+        let home = start.arms[0].clone();
+        let got = self.search(&self.st.clone(), &[], 1, false, &mut |s| { let a = &s.arms[0]; a.track_idx == home.track_idx && a.rot == home.rot && a.len == home.len });
+        let Some((path, end)) = got.into_iter().next() else { return false };
+        self.commit(&path);
+        self.st = end;
+        for arm in 1..self.rt.arms.len() {
+            while self.st.arms[arm].rot != start.arms[arm].rot {
+                let mut ov = [b'O'; 3];
+                ov[arm] = b'a';
+                let mut n = self.st.clone();
+                n.step(&self.rt, Some(&ov[..self.rt.arms.len()]));
+                if n.err.is_some() { return false; }
+                self.spins.push((arm, self.tape.len(), b'a'));
+                self.tape.push(b'O');
+                self.st = n;
+            }
+        }
+        Self::board(&self.st) == Self::board(start)
+    }
     /// Move a molecule so each of its atoms lands on its hex, and let go.
     fn place(&mut self, target: &Pose) -> bool {
         if target.iter().all(|&(id, h)| self.pos(id) == Some(h)) { return true; }
@@ -451,7 +479,10 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
     if !an.allowed_track || !an.arm_types.contains(&ArmType::Piston) { return None; }
     let mut sol = Solution::default();
     let mut occ: FxHashSet<u32> = (-8..600).map(|u| hex_key(u, 0)).collect();
-    let mut cursor = [1i32, 1i32];
+    // buffers first, out of the way: atoms mostly travel from the stations to the bonders
+    let reagents: i32 = an.reagents_used.iter().map(|&i| p.reagents[i].atoms.len() as i32).sum();
+    let stored = (reagents + 8) / 2 + store;
+    let mut cursor = [stored, stored];
     let mut clearings: Vec<(Hex, i32)> = vec![];
     let take = |occ: &mut FxHashSet<u32>, cells: &[Hex]| { for &(u, v) in cells { occ.insert(hex_key(u, v)); } };
     // along the track, on either side, keeping the row next to the track free as a lane
@@ -482,10 +513,27 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         for b in &m.bonds { let (a, c) = (&m.atoms[b.i], &m.atoms[b.j]); if let Some(d) = dir_of(c.u - a.u, c.v - a.v) { seen[(d as i32 + rot).rem_euclid(3) as usize] = true; } }
         (0..3).filter(|&r| seen[r as usize]).collect()
     };
-    for &i in &an.reagents_used {
+    let skip = [GlyphType::Bonder, GlyphType::Multi, GlyphType::Unbonder, GlyphType::Triplex, GlyphType::Disposal];
+    for g in glyph_list(rng, an, 0.0).into_iter().filter(|g| !skip.contains(g)) {
+        let side = (cursor[1] < cursor[0]) as usize;
+        let (u, v, rot) = put(rng, g.cells(), true, side, &mut occ, &mut cursor)?;
+        sol.glyphs.push(GlyphPart { kind: g, u, v, rot });
+        // a wheel next to its glyph, with its ring clear of everything
+        let wheel = if g == GlyphType::Dup && an.wheel { Some(ArmType::Wheel) } else if g == GlyphType::Prolif && an.ravari { Some(ArmType::Ravari) } else { None };
+        if let Some(k) = wheel {
+            super::width::mount_wheel(&mut sol, &mut occ, rng, k, g)?;
+            let hub = sol.arms.last()?.u;
+            cursor[0] = cursor[0].max(hub + 3);
+            cursor[1] = cursor[1].max(hub + 3);
+        }
+    }
+    // single atoms last, nearest the bonders: their atoms have the most trips to make
+    let mut order = an.reagents_used.clone();
+    order.sort_by_key(|&i| std::cmp::Reverse(p.reagents[i].atoms.len()));
+    for i in order {
         let m = &p.reagents[i];
         let cells: Vec<Hex> = m.atoms.iter().map(|a| (a.u, a.v)).collect();
-        let side = rng.int(2);
+        let side = (cursor[1] < cursor[0]) as usize;
         let (u, v, rot) = put(rng, &cells, false, side, &mut occ, &mut cursor)?;
         sol.inputs.push(IoPart { idx: i, u, v, rot });
         if m.atoms.len() > 1 {
@@ -504,21 +552,6 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
             cursor[side] += w;
         }
     }
-    let skip = [GlyphType::Bonder, GlyphType::Multi, GlyphType::Unbonder, GlyphType::Triplex, GlyphType::Disposal];
-    for g in glyph_list(rng, an, 0.0).into_iter().filter(|g| !skip.contains(g)) {
-        let side = rng.int(2);
-        let (u, v, rot) = put(rng, g.cells(), true, side, &mut occ, &mut cursor)?;
-        sol.glyphs.push(GlyphPart { kind: g, u, v, rot });
-        // a wheel next to its glyph, with its ring clear of everything
-        let wheel = if g == GlyphType::Dup && an.wheel { Some(ArmType::Wheel) } else if g == GlyphType::Prolif && an.ravari { Some(ArmType::Ravari) } else { None };
-        if let Some(k) = wheel {
-            super::width::mount_wheel(&mut sol, &mut occ, rng, k, g)?;
-            let hub = sol.arms.last()?.u;
-            cursor[0] = cursor[0].max(hub + 3);
-            cursor[1] = cursor[1].max(hub + 3);
-        }
-    }
-    let reagents: i32 = an.reagents_used.iter().map(|&i| p.reagents[i].atoms.len() as i32).sum();
     // each product the way it will lie: (turn, placed cells, whole chain)
     let mut lying = vec![];
     for m in &p.products {
@@ -534,12 +567,9 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         lying.push((rot, one, chain));
     }
     let radius = lying.iter().map(|l| span(&l.2)).max().unwrap_or(0) + 1;
-    let atoms = lying.iter().map(|l| l.2.len() as i32).max().unwrap_or(1);
-    let waste = an.recipe.as_ref().map_or(0, |r| r.waste);
-    // one row of buffers each side: they must stay open to the lane
-    let stored = cursor[0].max(cursor[1]) + (atoms + 2 * reagents + 6 * waste + 4) / 2 + store;
+    let site = cursor[0].max(cursor[1]) + radius;
     // outputs: each turned at random, sitting above the track
-    let mut x = stored + 4 * (radius + 1) + 1;
+    let mut x = site + lying.iter().flat_map(|l| l.1.iter().flat_map(|c| (0..6).filter(move |&d| c.b & (1 << d) != 0).map(|d| d % 3))).collect::<FxHashSet<_>>().len() as i32 * (radius + 1) + 1;
     let plain = lying.iter().any(|l| l.1.iter().any(|c| c.b != 0));
     let triplex = lying.iter().any(|l| l.1.iter().any(|c| c.t != 0));
     let mut lie: Vec<i32> = vec![];
@@ -560,7 +590,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         lie.sort(); lie.dedup();
         let kind = if an.allowed(GlyphType::Bonder) { GlyphType::Bonder } else { GlyphType::Multi };
         if !an.allowed(kind) { return None; }
-        let mut at = stored + radius;
+        let mut at = site;
         for r in if kind == GlyphType::Bonder { lie } else { vec![0] } {
             let c = cells_at(kind.cells(), at, 2, r);
             take(&mut occ, &c);
@@ -571,16 +601,26 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
     }
     if triplex {
         if !an.allowed(GlyphType::Triplex) { return None; }
-        let c = cells_at(GlyphType::Triplex.cells(), stored + radius, -3, 0);
+        let c = cells_at(GlyphType::Triplex.cells(), site, -3, 0);
         take(&mut occ, &c);
-        sol.glyphs.push(GlyphPart { kind: GlyphType::Triplex, u: stored + radius, v: -3, rot: 0 });
+        sol.glyphs.push(GlyphPart { kind: GlyphType::Triplex, u: site, v: -3, rot: 0 });
     }
     let buffers: Vec<Hex> = reach.iter().copied().filter(|h| h.0 > 0 && h.0 < stored && h.1.abs() == 2 && !occ.contains(&hex_key(h.0, h.1)) && clearings.iter().all(|&(c, r)| hex_dist(h.0 - c.0, h.1 - c.1) > r)).collect();
     sol.arms.insert(0, arm);
     Some((sol, buffers))
 }
 
-pub struct Pipeline { base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32 }
+/// Cut the track down to the stretch the arm rides.
+fn trim(sol: &mut Solution, tape: &[u8]) {
+    let (mut at, mut lo, mut hi) = (0i32, 0i32, 0i32);
+    for &c in tape {
+        at += match c { b'g' => 1, b't' => -1, _ => 0 };
+        lo = lo.min(at); hi = hi.max(at);
+    }
+    if let Some(t) = &mut sol.arms[0].track { t.hexes = t.hexes[lo.max(0) as usize..=(hi as usize).min(t.hexes.len() - 1)].to_vec(); }
+}
+
+pub struct Pipeline { base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32, loops: u32 }
 impl Pipeline {
     pub fn new(p: &Puzzle, seed: u32) -> Pipeline {
         let mut base = Base::new(p, seed);
@@ -597,7 +637,7 @@ impl Pipeline {
             }
             base.an = analyze_puzzle(&q);
         }
-        Pipeline { base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0 }
+        Pipeline { base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0 }
     }
     fn attempt(&mut self) {
         self.tries += 1;
@@ -608,6 +648,8 @@ impl Pipeline {
         let wanted = an.recipe.as_ref().map_or(vec![1; p.products.len()], |r| r.product_counts.clone());
         let order: Vec<usize> = (0..plant.rt.outputs.len()).flat_map(|o| vec![o; wanted.get(plant.rt.outputs[o].idx).copied().unwrap_or(1).max(1) as usize]).collect();
         let finished = |pl: &Plant| pl.st.done || pl.st.out_count.iter().all(|&c| c >= target);
+        let start = plant.st.clone();
+        let mut first = true;
         'run: while !finished(&plant) {
             for &o in &order {
                 if finished(&plant) { break 'run; }
@@ -621,6 +663,9 @@ impl Pipeline {
                     return;
                 }
             }
+            // a clean board after one round: that round is the whole program
+            if first && !finished(&plant) && plant.close(&start) { self.loops += 1; break 'run; }
+            first = false;
         }
         self.nodes += plant.nodes as u64;
         for &(arm, at, act) in &plant.spins {
@@ -629,6 +674,7 @@ impl Pipeline {
             t.push(act as char);
         }
         sol.arms[0].tape = plant.tape.iter().map(|&c| c as char).collect();
+        trim(&mut sol, &plant.tape);
         let r = evaluate(&p, &sol, EvalOpts::stored());
         self.base.evals += 1;
         match r.score { Some(s) => { self.base.record(&sol, s, "built"); } None => *self.fails.entry("did not replay").or_default() += 1 }
@@ -641,6 +687,6 @@ impl Solver for Pipeline {
     fn progress(&self) -> serde_json::Value {
         let mut f: Vec<_> = self.fails.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         f.sort_by_key(|x| std::cmp::Reverse(x.1));
-        serde_json::json!({ "tries": self.tries, "steps": self.nodes, "fails": f })
+        serde_json::json!({ "tries": self.tries, "loops": self.loops, "steps": self.nodes, "fails": f })
     }
 }

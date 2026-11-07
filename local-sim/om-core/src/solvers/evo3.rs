@@ -781,7 +781,8 @@ impl Evo3 {
     fn slice(&mut self, ms: f64) {
         let end = deadline(ms);
         for s in std::mem::take(&mut self.foreign) {
-            let Some(sc) = self.base.eval(&s).score else { continue };
+            self.base.evals += 1;
+            let Some(sc) = evaluate(&self.base.p, &s, EvalOpts::stored()).score else { continue };
             let line = self.seeds % LINES; self.seeds += 1;
             self.offer(&s, sc, line, "seed from another runner");
         }
