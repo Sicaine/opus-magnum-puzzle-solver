@@ -864,6 +864,10 @@ pub struct EvalResult {
 #[derive(Clone, Copy, Debug)]
 pub struct EvalOpts { pub max_cycles: u32, pub progress: bool, pub early_stop: u32, pub area: bool }
 impl Default for EvalOpts { fn default() -> Self { EvalOpts { max_cycles: 3000, progress: false, early_stop: 0, area: true } } }
+impl EvalOpts {
+    /// For a machine that is already known to work: constructed ones can take long.
+    pub fn stored() -> Self { EvalOpts { max_cycles: 30000, ..Default::default() } }
+}
 
 pub fn evaluate(p: &Puzzle, sol: &Solution, opts: EvalOpts) -> EvalResult {
     let rt = match compile(p, sol, CompileOpts::default()) { Ok(r) => r, Err(e) => return EvalResult { compile_error: true, err: Some(e), ..Default::default() } };

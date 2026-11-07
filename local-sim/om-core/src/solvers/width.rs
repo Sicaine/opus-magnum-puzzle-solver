@@ -449,7 +449,7 @@ fn place(rng: &mut Rng, cells: &[(i32, i32)], need: &[usize], anchors: &[(i32, i
     None
 }
 /// A wheel with one atom on the source cell of `glyph` and the rest of its ring clear of everything placed so far.
-fn mount_wheel(sol: &mut Solution, occ: &mut FxHashSet<u32>, rng: &mut Rng, kind: ArmType, glyph: GlyphType) -> Option<()> {
+pub(super) fn mount_wheel(sol: &mut Solution, occ: &mut FxHashSet<u32>, rng: &mut Rng, kind: ArmType, glyph: GlyphType) -> Option<()> {
     let g = sol.glyphs.iter().find(|g| g.kind == glyph)?;
     let src = cells_at(glyph.cells(), g.u, g.v, g.rot)[0];
     let mut dirs = DIRS.to_vec();

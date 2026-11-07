@@ -63,7 +63,8 @@ impl Base {
     pub fn adopt(&mut self, saved: &Saved) -> Option<(Solution, Score)> {
         if saved.elapsed > self.elapsed { self.elapsed = saved.elapsed; }
         if self.history.is_empty() { self.history = saved.history.clone(); }
-        let ev = self.eval(&saved.best.sol);
+        self.evals += 1;
+        let ev = evaluate(&self.p, &saved.best.sol, EvalOpts::stored());
         let score = ev.score?;
         if self.best.as_ref().map_or(true, |b| score.sum < b.score.sum) {
             self.best = Some(Best { sol: saved.best.sol.clone(), score, at: saved.best.at, how: format!("{} (restored)", saved.best.how) });

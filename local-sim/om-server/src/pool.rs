@@ -228,7 +228,7 @@ impl Pool {
     pub fn add_result(&self, rid: &str, pid: &str, sol: om_core::Solution, ms: f64, how: &str) -> Result<bool, String> {
         if !RUNNERS.iter().any(|r| r.0 == rid) { return Err(format!("unknown runner {rid}")); }
         let p = self.puzzles.read().unwrap().get(pid).cloned().ok_or_else(|| format!("unknown puzzle {pid}"))?;
-        let score = om_core::evaluate(&p, &sol, om_core::EvalOpts::default()).score.ok_or("the machine does not work")?;
+        let score = om_core::evaluate(&p, &sol, om_core::EvalOpts::stored()).score.ok_or("the machine does not work")?;
         let mut res = self.results.lock().unwrap();
         let r = res.entry((rid.to_string(), pid.to_string())).or_default();
         if r.best.as_ref().map_or(false, |x| x.score.sum <= score.sum) { return Ok(false); }

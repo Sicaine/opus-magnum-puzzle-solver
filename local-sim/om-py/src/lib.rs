@@ -195,7 +195,7 @@ impl Library {
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
         let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
         Ok(py.allow_threads(|| {
-            let score = evaluate(&p, &sol, EvalOpts::default()).score?;
+            let score = evaluate(&p, &sol, EvalOpts::stored()).score?;
             let an = om_core::analyze_cached(&p);
             let mut po = om_core::solvers::evo::Polisher::new();
             po.reset(&p, &an, &sol, score);
@@ -229,14 +229,14 @@ impl Library {
         let g = self.inner.read().unwrap();
         let p = g.puzzles.get(puzzle_id).ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
         let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
-        Ok(serde_json::to_string(&evaluate(p, &sol, EvalOpts::default())).unwrap())
+        Ok(serde_json::to_string(&evaluate(p, &sol, EvalOpts::stored())).unwrap())
     }
     /// The game's `.solution` file for a solution (for omsim verification or importing in the game).
     fn solution_file<'py>(&self, py: Python<'py>, puzzle_id: &str, solution_json: &str, name: &str) -> PyResult<Bound<'py, PyBytes>> {
         let g = self.inner.read().unwrap();
         let p = g.puzzles.get(puzzle_id).ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
         let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
-        let score = evaluate(p, &sol, EvalOpts::default()).score;
+        let score = evaluate(p, &sol, EvalOpts::stored()).score;
         Ok(PyBytes::new(py, &om_core::files::write_solution(p, &sol, name, score.as_ref())))
     }
 }

@@ -221,7 +221,7 @@ async fn api_train_solution(State(app): State<Arc<App>>, Query(q): Query<TestSol
     let Some((sol, sum)) = app.training.test_solution(&q.run, &q.test, &q.pid) else { return StatusCode::NOT_FOUND.into_response() };
     let Ok(sol) = serde_json::from_value::<om_core::Solution>(sol) else { return StatusCode::NOT_FOUND.into_response() };
     let Some(p) = app.pool.puzzles.read().unwrap().get(&q.pid).cloned() else { return StatusCode::NOT_FOUND.into_response() };
-    let score = om_core::evaluate(&p, &sol, om_core::EvalOpts::default()).score;
+    let score = om_core::evaluate(&p, &sol, om_core::EvalOpts::stored()).score;
     let bytes = om_core::files::write_solution(&p, &sol, &format!("Opus Lab neural {sum}"), score.as_ref());
     let fname = format!("{}-neural-{}.solution", p.file_id.clone().unwrap_or_else(|| "puzzle".into()), sum);
     ([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{fname}\""))], bytes).into_response()
