@@ -850,3 +850,35 @@ impl Solver for Pipeline {
         serde_json::json!({ "tries": self.tries, "loops": self.loops, "steps": self.nodes, "fails": f })
     }
 }
+
+/// Pipeline and Evolution in turn: every new best machine goes to Evolution, whose splits and period tightening
+/// overlap the arms. This is how polymers get optimised at all, since Evolution cannot start one by itself.
+pub struct Squeezed { build: Pipeline, evo: super::evo3::Evo3, given: u32 }
+impl Squeezed {
+    pub fn new(p: &Puzzle, seed: u32, zone: i32) -> Squeezed {
+        let build = Pipeline::new(p, seed, zone);
+        let mut evo = super::evo3::Evo3::new(p, seed ^ 0x9e37_79b9, 6);
+        evo.base_mut().an = build.base.an.clone();
+        Squeezed { build, evo, given: u32::MAX }
+    }
+}
+impl Solver for Squeezed {
+    fn iterate(&mut self, ms: f64) {
+        // building until there is a machine, then mostly Evolution
+        let share = if self.build.base.best.is_some() { 0.15 } else { 1.0 };
+        self.build.iterate(ms * share);
+        if let Some(b) = self.build.base.best.as_ref().filter(|b| b.score.sum < self.given) {
+            self.given = b.score.sum;
+            let sol = b.sol.clone();
+            self.evo.seed(&sol);
+        }
+        if share < 1.0 { self.evo.iterate(ms * (1.0 - share)); }
+        // the best of both is this solver's result
+        let found = self.evo.base().best.clone();
+        if let Some(b) = found { self.build.base.record(&b.sol, b.score, &b.how); }
+    }
+    fn base(&self) -> &Base { &self.build.base }
+    fn base_mut(&mut self) -> &mut Base { &mut self.build.base }
+    fn seed(&mut self, sol: &Solution) { self.evo.seed(sol); }
+    fn progress(&self) -> serde_json::Value { serde_json::json!({ "build": self.build.progress(), "evolution": self.evo.progress() }) }
+}
