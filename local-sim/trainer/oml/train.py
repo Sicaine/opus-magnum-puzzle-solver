@@ -21,6 +21,7 @@ import math
 import os
 import random
 import statistics
+import sys
 import threading
 import time
 import traceback
@@ -36,7 +37,7 @@ import om
 from .client import Client
 from .data import batch_tensors, is_holdout_lb, obs_tensors, root_tensors
 from .demos import RUNNERS
-from .model import F_QUERY, SIZES, T_ARM, Net, losses, n_params
+from .model import F_QUERY, SIZES, T_ARM, Net, losses, n_params, padding_error
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -87,6 +88,9 @@ EVAL_SCORER_POOL, EVAL_SCORER_TOP = 2048, 8  # the evaluation's scored layouts p
 PLATEAU_WINDOW = 3  # evaluations averaged by the auto-pause, so one lucky evaluation does not reset it
 PLATEAU_MARGIN = 0.02  # of the evaluation's attempts: a smaller gain counts as no change
 LENGTH_BUCKETS = 4  # a batch is split by token count: attention cost grows with the square of the padded length
+PADDING_GAP = 0.1  # mean logit gap: bf16 rounding is about 0.03, compiling under autocast was 0.1 to 4
+BUCKET_SIZE = 512  # but every call costs about 5 ms whatever its size, so a small batch stays whole
+EVAL_ENVS = 1024  # attempts at once in a test: each search waits for one network call per round
 
 
 def now():
@@ -324,8 +328,8 @@ class Trainer:
         self.model = model
         self.opt = torch.optim.AdamW([p for n, p in model.named_parameters() if not n.startswith("lay_")], lr=self.lr(), weight_decay=0.01, betas=(0.9, 0.95))
         self.lay_opt = torch.optim.AdamW([p for n, p in model.named_parameters() if n.startswith("lay_")], lr=3e-4, weight_decay=0.05)
-        self.infer_model = copy.deepcopy(model).to(self.dev_inf).eval()
-        self.eval_model = copy.deepcopy(model).to(self.dev_inf).eval()
+        self.infer_model = self.inference_copy(model)
+        self.eval_model = self.inference_copy(model)
         self.weights_version += 1
         # compiled inference is about twice as fast on mixed batch shapes; weights loaded later reach the compiled code
         def fast(m, dev):
@@ -334,7 +338,7 @@ class Trainer:
             c = torch.compile(m)
             # Batch shapes change all the time, and a recompile holds the GIL and stalls every thread. So the shapes are
             # marked dynamic and everything compiles here, on one thread, in the mode `infer` runs in.
-            with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16):
+            with torch.no_grad():
                 for B in (1, 2, 64, 256):
                     for T in (4, 16, 32, 64, 96, 128, 160):
                         toks = torch.zeros(B, T, self.S, dtype=torch.long, device=dev)
@@ -353,6 +357,19 @@ class Trainer:
         if self.a.compile:
             torch.compiler.set_stance("eager_on_recompile")  # a compile in the running process deadlocked every thread
             self.log(f"networks compiled in {now() - t:.0f}s")
+
+    def inference_copy(self, model):
+        m = copy.deepcopy(model).to(self.dev_inf).eval()
+        return m.for_inference() if self.dev_inf.type == "cuda" else m
+
+    def check_inference(self):
+        """Stop rather than train on a network that answers differently from the one it is a copy of."""
+        with self.lock:
+            self.infer_model.load_state_dict(self.model.state_dict())
+        gap, moved = padding_error(self.infer_fast, self.infer_model, self.S, self.A, self.dev_inf)
+        self.log(f"inference check: padded batch against one by one: logit gap {gap:.4f}, {moved:.0%} of moves changed")
+        if gap > PADDING_GAP:
+            raise RuntimeError(f"compiled inference is wrong on padded batches: logit gap {gap:.3f}")
 
     def lr(self):
         g = "imitation" if self.stage == "imitation" else "selfplay"
@@ -399,6 +416,7 @@ class Trainer:
         self.cur_hi, self.auto_sims, self.la_best = auto.get("ceiling"), auto.get("lookaheads"), auto.get("progress")
         self.sp_len = max(self.sp_len, auto.get("length") or 0)
         self.log(f"loaded {run}/{cid} (step {self.step})")
+        self.check_inference()
         return True
 
     def export(self, cid):
@@ -436,10 +454,9 @@ class Trainer:
         n, toks, pos, ntok, mask = pend
         t, p, nt, m = obs_tensors(n, toks, pos, ntok, mask, self.max_tok, self.S, self.A, dev)
         logits, value = torch.empty(n, self.A, device=dev), torch.empty(n, device=dev)
-        for idx in nt.argsort().split(max(1, math.ceil(n / LENGTH_BUCKETS))):
+        for idx in nt.argsort().split(math.ceil(n / max(1, min(LENGTH_BUCKETS, n // BUCKET_SIZE)))):
             T = int(nt[idx].max())
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
-                logits[idx], value[idx] = model(t[idx, :T], p[idx, :T], nt[idx], m[idx])
+            logits[idx], value[idx] = model(t[idx, :T], p[idx, :T], nt[idx], m[idx])
         return logits.cpu().numpy().astype(np.float32), value.cpu().numpy().astype(np.float32)
 
     # ------------------------------------------------------------------ learner
@@ -733,8 +750,8 @@ class Trainer:
     def actor(self):
         last_drain, last_sync = now(), 0.0
         while not self.quit:
-            if self.status != "running" or self.stage != "selfplay" or self.restarting or self.eval_state["state"] == "running":
-                time.sleep(0.2)  # an evaluation gets the GPU to itself: small batches behind 1024 searches took an hour
+            if self.status != "running" or self.stage != "selfplay" or self.restarting:
+                time.sleep(0.2)
                 continue
             if self.sp is None or self.sp_dirty:
                 self.build_selfplay()
@@ -1004,6 +1021,7 @@ class Trainer:
         d = torch.load(path, map_location="cpu", weights_only=False)
         model = Net(self.C["slot_vocab"], self.A, d["size"]).to(self.dev_inf).eval()
         model.load_state_dict(d["model"])
+        model = model.for_inference() if self.dev_inf.type == "cuda" else model
         ids = self.test_puzzles(spec)
         sims, per = int(spec.get("lookaheads", 32)), int(spec.get("layouts", 8))
         rows, t0 = [], now()
@@ -1026,7 +1044,7 @@ class Trainer:
                 tasks += self.eval_solver_tasks.get(pid, [])
             best: dict[str, dict] = {}
             if tasks:
-                sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=min(self.sp_len, EVAL_MAX_LEN), threads=self.threads, one_pass=True)
+                sp = om.SelfPlay(self.lib, tasks, min(EVAL_ENVS, len(tasks)), sims=sims, max_len=min(self.sp_len, EVAL_MAX_LEN), threads=self.threads, one_pass=True)
                 while not self.quit:
                     if self.tests_wanted.get(tid, {}).get("status") == "stopping":
                         stopped = True
@@ -1067,19 +1085,29 @@ class Trainer:
         if not tasks:
             return best, solved
         self.eval_state.update({"pass": label, "pass_no": self.eval_state.get("pass_no", 0) + 1, "done": 0, "total": len(tasks)})
-        sp = om.SelfPlay(self.lib, tasks, min(256, len(tasks)), sims=sims, max_len=self.sp_len, threads=max(1, self.threads // 2), one_pass=True)
+        sp = om.SelfPlay(self.lib, tasks, min(EVAL_ENVS, len(tasks)), sims=sims, max_len=min(self.sp_len, EVAL_MAX_LEN), threads=max(1, self.threads // 2), one_pass=True)
+        t0, decisions, spared, flagged, flagged_won = now(), 0, 0, 0, 0
         while not self.quit:
             n = sp.advance()
             if n:
                 logits, values = self.infer(self.eval_fast, self.dev_inf, sp.pending(self.max_tok))
                 sp.feed(logits.tobytes(), values.tobytes())
             for f in json.loads(sp.drain(None, True)):
-                solved += bool(f["outcome"]["ok"])
+                o = f["outcome"]
+                solved += bool(o["ok"])
+                decisions += f["decisions"]
+                if o["resign_at"]:  # would resignation have been right here?
+                    flagged += 1
+                    flagged_won += bool(o["ok"])
+                    spared += f["decisions"] - o["resign_at"]
                 self.eval_state["done"] += 1
-                if f["outcome"]["ok"] and (f["task"] not in best or f["outcome"]["sum"] < best[f["task"]]["outcome"]["sum"]):
+                if o["ok"] and (f["task"] not in best or o["sum"] < best[f["task"]]["outcome"]["sum"]):
                     best[f["task"]] = f
             if n == 0 and json.loads(sp.stats())["active"] == 0:
                 break
+        dt = now() - t0
+        rate = json.loads(sp.stats())["leaf_evals"] / max(dt, 1e-3)
+        self.log(f"evaluation pass {label}: {solved}/{len(tasks)} solved in {dt:.0f}s at {rate:,.0f} evals/s; resigning would stop {flagged} attempts, {flagged_won} of them solved, and spare {spared}/{decisions} decisions")
         return best, solved
 
     def run_eval(self, cid):
@@ -1375,6 +1403,7 @@ class Trainer:
                 time.sleep(5)
 
     def main(self):
+        self.check_inference()
         workers = [threading.Thread(target=self.guard, args=(f,), daemon=True, name=f.__name__) for f in (self.learner, self.actor, self.data_job, self.eval_job)]
         for w in workers:
             w.start()
@@ -1448,6 +1477,7 @@ def main(argv=None):
         a.cpu = True
         torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
     import signal
+    sys.setswitchinterval(0.0005)  # at the default 5 ms the learner thread cost a search round 3x its time
     faulthandler.register(signal.SIGUSR1, all_threads=True)  # `kill -USR1 <pid>`: every thread's stack in the log
 
     def _term(*_):  # `kill` / start.sh: stop like Ctrl-C (checkpoint first)

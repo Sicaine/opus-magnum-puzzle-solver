@@ -31,9 +31,11 @@ other side gets, and speed is critical. This file tracks that. A row is done whe
 
 Each step ends with the frozen held-out test, and with omsim on any new kind of machine.
 
-- **P0 Speed. Done.** The CPU side costs microseconds per decision, the GPU is the limit. Compiled inference with dynamic
-  shapes: 31,700 to 43,000 evaluations per second in real self-play. Snapshots: 15,000 to 60,000 samples per second.
-  Resignation stops lost attempts.
+- **P0 Speed. Done.** The CPU side costs microseconds per decision, the GPU is the limit. Compiled inference with bf16
+  weights: about 32,000 evaluations per second in real self-play, 1,024 searches. Compiling under autocast looked faster
+  (31,700 to 43,000) but gave wrong answers on padded batches from 7 Nov 11:02 to 19:50, so numbers and self-play from
+  those hours are not trustworthy. The trainer now compares compiled and plain output and refuses to run if they differ.
+  Snapshots: 15,000 to 60,000 samples per second. Resignation stops lost attempts.
 - **P1 Data. Done.** Demonstrations up to 4,096 cycles: 7.1 M expert and 820 k solver decisions. Automatic episode length.
 - **P2 Polymers. Built.** They reach demos, self-play and a held-out test, through the rich generator. 667 of 2,274 rich demos were skipped, 439 of them for being over 4,096 cycles.
 - **P4 Layouts. Built, moved up.** Layout moves come first: layouts matter more than look-aheads.

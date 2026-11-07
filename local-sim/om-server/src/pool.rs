@@ -282,7 +282,8 @@ impl Pool {
         // the normal race always holds the newest versions, so a new solver version joins by itself
         let lineup = match &saved.compare { Some(f) => family_lineup(f), None => default_lineup() };
         let enabled = saved.enabled.into_iter().filter(|(r, _)| known(r)).chain(c.enabled.clone()).fold(BTreeMap::new(), |mut m, (r, v)| { m.entry(r).or_insert(v); m });
-        *c = Config { running: saved.running, mode: saved.mode, focus: saved.focus, threads, enabled, lineup, compare: saved.compare, set: saved.set, slice_ms: saved.slice_ms };
+        // a restart never starts the race by itself: it takes 21 cores, and training slows to a third
+        *c = Config { running: false, mode: saved.mode, focus: saved.focus, threads, enabled, lineup, compare: saved.compare, set: saved.set, slice_ms: saved.slice_ms };
         true
     }
     pub fn save_config(&self) {

@@ -32,6 +32,8 @@ pub struct Outcome {
     pub period: u32,
     /// last cycle count at which every arm was back at its start pose holding nothing (0 = never)
     pub last_closed: u32,
+    /// the decision at which resignation would have stopped this attempt (0 = never)
+    pub resign_at: u32,
 }
 
 /// Compiled layout shared by every env of one task.
@@ -224,7 +226,7 @@ impl Env {
         let r = evaluate(&self.task.puzzle, &sol, EvalOpts { max_cycles, progress: true, early_stop: 0, area: true });
         let progress = (0.6 * r.out_frac + 0.25 * r.best_out + 0.15 * r.best_asm) as f32;
         self.outcome = Some(match r.score {
-            Some(s) => Outcome { ok: true, sum: s.sum, cost: s.cost, cycles: s.cycles, area: s.area, instr: s.instr, progress: 1.0, err: None, period: self.t, last_closed: self.last_closed },
+            Some(s) => Outcome { ok: true, sum: s.sum, cost: s.cost, cycles: s.cycles, area: s.area, instr: s.instr, progress: 1.0, err: None, period: self.t, last_closed: self.last_closed, ..Default::default() },
             None => Outcome { ok: false, progress, err: r.err, period: self.t, last_closed: self.last_closed, ..Default::default() },
         });
     }

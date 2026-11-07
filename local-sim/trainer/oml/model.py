@@ -95,6 +95,13 @@ class Net(nn.Module):
         own = {n: v for n, v in self.state_dict().items() if n.startswith("lay_")}
         return super().load_state_dict({**own, **state_dict}, *a, **k)
 
+    def for_inference(self):
+        """Weights in bf16 without autocast. torch.compile under autocast gave wrong answers on padded batches:
+        up to 72 % of the moves changed. The angles stay float32, cast to bf16 only after the sine."""
+        self.bfloat16().eval()
+        self.rope.inv = self.rope.inv.float()
+        return self
+
     def encode(self, toks, pos, ntok):
         """Token features [B,T,D] and the mask of real tokens [B,T]."""
         B, T, S = toks.shape
@@ -127,6 +134,24 @@ class Net(nn.Module):
         logits = self.pol(torch.cat([hq, hc], dim=-1)).float().masked_fill(~mask, -1e9)
         value = torch.tanh(self.val(hc).squeeze(-1).float())
         return logits, value
+
+
+@torch.no_grad()
+def padding_error(fast, plain, n_slots: int, n_act: int, device, n=16, T=64) -> tuple[float, float]:
+    """Random padded batch through `fast` against each sample alone through `plain`: (mean logit gap, share of
+    moves that changed). Padding must not change an answer, and it is a silent failure when it does."""
+    g = torch.Generator().manual_seed(1)
+    toks = torch.zeros(n, T, n_slots, dtype=torch.long)
+    toks[:, :, 0] = torch.randint(1, 6, (n, T), generator=g)
+    toks[:, 0, 0], toks[:, 1, 0], toks[:, 1, 7] = 1, T_ARM, F_QUERY
+    pos = torch.randint(-8, 9, (n, T, 2), generator=g).float()
+    nt = torch.randint(4, T, (n,), generator=g)
+    nt[0] = T
+    toks, pos, nt = toks.to(device), pos.to(device), nt.to(device)
+    mask = torch.ones(n, n_act, dtype=torch.bool, device=device)
+    batch = fast(toks, pos, nt, mask)[0].float()
+    alone = torch.cat([plain(toks[i:i + 1, :nt[i]], pos[i:i + 1, :nt[i]], nt[i:i + 1], mask[i:i + 1])[0] for i in range(n)]).float()
+    return float((batch - alone).abs().mean()), float((batch.argmax(1) != alone.argmax(1)).float().mean())
 
 
 def n_params(m: nn.Module) -> int:

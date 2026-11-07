@@ -36,7 +36,7 @@ const HELP = {
   w_cycles: 'How much cycles count in the score. All three at 1 means the plain Sum.',
   w_area: 'How much area counts in the score. All three at 1 means the plain Sum.',
   checkpoint_every: 'Saves the network every this many steps.',
-  eval_every: 'Runs the held-out exam on every Nth checkpoint. Self-play pauses during the exam, so low values cost practice time.',
+  eval_every: 'Runs the held-out exam on every Nth checkpoint. Self-play carries on during an exam and shares the GPU with it.',
   fresh_layouts: 'Replaces the sampled layouts regularly, so the network sees new ones.',
   layout_scorer: 'Lets the network pick which layouts look promising, for half of the fresh layouts.',
   auto_pause: 'Pauses the run when the exam stops improving, so idle machine time costs nothing.',

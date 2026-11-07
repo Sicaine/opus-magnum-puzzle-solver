@@ -223,6 +223,7 @@ pub struct Slot {
     /// which shows whether giving up is right)
     low: u32,
     may_resign: bool,
+    resign_at: u32,
 }
 /// Failures score about −0.9, a valid but worse machine −0.5.
 const RESIGN_VALUE: f32 = -0.85;
@@ -296,7 +297,7 @@ impl SelfPlay {
             self.rng.weighted(&w)
         };
         let may_resign = !self.one_pass && !self.rng.chance(NEVER_RESIGN);
-        Some(Slot { env: Env::new(self.tasks[task].clone(), self.max_len), task, tree: None, exec: vec![], policy: vec![], vals: vec![], rng: Rng::new(seed.max(1)), low: 0, may_resign })
+        Some(Slot { env: Env::new(self.tasks[task].clone(), self.max_len), task, tree: None, exec: vec![], policy: vec![], vals: vec![], rng: Rng::new(seed.max(1)), low: 0, may_resign, resign_at: 0 })
     }
     pub fn threshold(&self, key: &str) -> f32 {
         match self.history.get(key) {
@@ -339,9 +340,10 @@ impl SelfPlay {
                             s.vals.push(d.root_value);
                             s.env.step(d.action);
                             s.low = if d.root_value < RESIGN_VALUE { s.low + 1 } else { 0 };
+                            if s.low >= RESIGN_AFTER && s.resign_at == 0 { s.resign_at = s.exec.len() as u32; }
                             if s.may_resign && s.low >= RESIGN_AFTER && !s.env.done && s.env.design.is_none() { s.env.resign(); }
                             if s.env.done {
-                                let o = s.env.outcome.clone().unwrap_or_default();
+                                let o = Outcome { resign_at: s.resign_at, ..s.env.outcome.clone().unwrap_or_default() };
                                 let z = reward(&o, thr[s.task], cfg.obj);
                                 let vals = std::mem::take(&mut s.vals);
                                 let demo = if !o.ok && o.last_closed > 0 && !one_pass { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
