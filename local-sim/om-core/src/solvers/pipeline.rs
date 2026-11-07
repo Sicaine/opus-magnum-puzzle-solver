@@ -87,10 +87,13 @@ struct Plant {
     rt: Runtime,
     fragments: Vec<Vec<Fragment>>,
     st: State,
-    tape: Vec<u8>,
-    /// wheel moves: (arm, cycle, instruction)
-    spins: Vec<(usize, usize, u8)>,
-    reach: FxHashSet<u32>,
+    /// one (arm, instruction) per cycle
+    tape: Vec<(u8, u8)>,
+    /// the arm on the move, and what each piston reaches
+    arm: usize,
+    reach: Vec<FxHashSet<u32>>,
+    /// where neighbouring pistons hand atoms over, nearest the lanes first
+    hand: Vec<Vec<Hex>>,
     buffers: Vec<Hex>,
     allowed: Vec<GlyphType>,
     elements: [i32; 17],
@@ -102,15 +105,15 @@ struct Plant {
 }
 
 impl Plant {
-    fn new(p: &Puzzle, an: &Analysis, sol: &Solution, buffers: Vec<Hex>, fragments: Vec<Vec<Fragment>>) -> Option<Plant> {
+    fn new(p: &Puzzle, an: &Analysis, sol: &Solution, buffers: Vec<Hex>, fragments: Vec<Vec<Fragment>>, hand: Vec<Vec<Hex>>) -> Option<Plant> {
         let rt = compile(p, sol, CompileOpts { allow_empty: true, partial: false }).ok()?;
         let st = State::new(&rt, false, true);
-        let reach = reach_list(&sol.arms[0]).into_iter().map(|h| hex_key(h.0, h.1)).collect();
+        let reach = sol.arms.iter().filter(|a| a.kind == ArmType::Piston).map(|a| reach_list(a).into_iter().map(|h| hex_key(h.0, h.1)).collect()).collect();
         let mut elements = [0; 17];
         for i in &sol.inputs { for a in &p.reagents[i.idx].atoms { elements[a.el as usize] += 1; } }
         let rec = an.recipe.as_ref()?;
         let allowed = rt.glyphs.iter().map(|g| g.kind).filter(|&g| rec.count(g) > 0).collect();
-        Some(Plant { rt, fragments, st, tape: vec![], spins: vec![], reach, buffers, allowed, elements, reserved: FxHashSet::default(), nodes: 0, why: "", bonds: 0 })
+        Some(Plant { rt, fragments, st, tape: vec![], arm: 0, reach, hand, buffers, allowed, elements, reserved: FxHashSet::default(), nodes: 0, why: "", bonds: 0 })
     }
     fn fail<T>(&mut self, why: &'static str) -> Option<T> { self.why = why; None }
     fn slot(&self, id: u32) -> Option<u32> { self.st.alive_atoms().find(|(_, a)| a.id == id).map(|(s, _)| s) }
@@ -120,8 +123,8 @@ impl Plant {
     fn molecule(&self, id: u32) -> Vec<u32> { self.slot(id).map_or(vec![], |s| self.st.component(s).into_iter().map(|x| self.st.atoms[x as usize].id).collect()) }
     fn step(&self, st: &State, act: u8) -> State {
         let mut n = st.clone();
-        let mut ov = [b'O'; 3];
-        ov[0] = act;
+        let mut ov = [b'O'; 12];
+        ov[self.arm] = act;
         n.step(&self.rt, Some(&ov[..self.rt.arms.len()]));
         n
     }
@@ -130,13 +133,10 @@ impl Plant {
     fn spin(&mut self, arm: usize, cell: Hex, el: u8) -> bool {
         for _ in 0..6 {
             if self.st.at(cell.0, cell.1).map_or(false, |a| self.st.atoms[a as usize].el == el) { return true; }
-            let mut ov = [b'O'; 3];
-            ov[arm] = b'a';
-            let mut n = self.st.clone();
-            n.step(&self.rt, Some(&ov[..self.rt.arms.len()]));
+            self.arm = arm;
+            let n = self.step(&self.st, b'a');
             if n.err.is_some() { self.why = "wheel blocked"; return false; }
-            self.spins.push((arm, self.tape.len(), b'a'));
-            self.tape.push(b'O');
+            self.commit(b"a");
             self.st = n;
         }
         self.why = "wheel has no such atom";
@@ -145,10 +145,10 @@ impl Plant {
 
     /// Shortest arm paths from `from` to states that pass `goal`, nearest first. Nothing may react on the way.
     fn search(&mut self, from: &State, mol: &[u32], max: usize, regrip: bool, goal: &mut dyn FnMut(&State) -> bool) -> Vec<(Vec<u8>, State)> {
-        let ev0 = from.ev;
+        let (ev0, me) = (from.ev, self.arm);
         let ends: Vec<u32> = mol.iter().copied().take(1).chain(mol.last().copied()).collect();
         let key = |s: &State| {
-            let a = &s.arms[0];
+            let a = &s.arms[me];
             let mut k = vec![a.track_idx, a.rot, a.len, a.grabbing as i32];
             for &e in &ends { if let Some((_, x)) = s.alive_atoms().find(|(_, x)| x.id == e) { k.push(x.u); k.push(x.v); } }
             k
@@ -158,14 +158,14 @@ impl Plant {
         seen.insert(key(from));
         let mut nodes: Vec<(u32, u8)> = vec![(0, 0)];
         let mut q: VecDeque<(u32, State)> = VecDeque::from([(0, from.clone())]);
-        let arm = self.rt.arms[0].clone();
+        let arm = self.rt.arms[me].clone();
         let limit = if regrip { REGRIP_NODES } else { SEARCH_NODES };
         let path = |nodes: &[(u32, u8)], mut i: u32| { let mut p = vec![]; while i != 0 { p.push(nodes[i as usize].1); i = nodes[i as usize].0; } p.reverse(); p };
         if goal(from) { found.push((vec![], from.clone())); if found.len() >= max { return found; } }
         while let Some((i, s)) = q.pop_front() {
             if nodes.len() > limit { break; }
-            let extra: &[u8] = if !regrip { &[] } else if s.arms[0].grabbing { b"r" } else {
-                let g = State::grip_pos(&arm, &s.arms[0], 0);
+            let extra: &[u8] = if !regrip { &[] } else if s.arms[me].grabbing { b"r" } else {
+                let g = State::grip_pos(&arm, &s.arms[me], 0);
                 if s.at(g.0, g.1).map_or(false, |x| mol.contains(&s.atoms[x as usize].id)) { b"f" } else { &[] }
             };
             for &act in MOVES.iter().chain(extra) {
@@ -187,7 +187,7 @@ impl Plant {
         }
         found
     }
-    fn commit(&mut self, acts: &[u8]) { self.tape.extend_from_slice(acts); }
+    fn commit(&mut self, acts: &[u8]) { let a = self.arm as u8; self.tape.extend(acts.iter().map(|&c| (a, c))); }
     /// The board without its arms, to tell whether a round left it as it started.
     fn board(st: &State) -> Vec<(i32, i32, u8, u8, u32)> {
         let mut b: Vec<_> = st.alive_atoms().filter(|(_, a)| !a.wheel).map(|(_, a)| (a.u, a.v, a.el, a.b, a.t)).collect();
@@ -197,37 +197,57 @@ impl Plant {
     /// Walk every arm back to where it started; true if the board then is as it was, so the tape can loop.
     fn close(&mut self, start: &State) -> bool {
         if Self::board(&self.st) != Self::board(start) { return false; }
-        let home = start.arms[0].clone();
-        let got = self.search(&self.st.clone(), &[], 1, false, &mut |s| { let a = &s.arms[0]; a.track_idx == home.track_idx && a.rot == home.rot && a.len == home.len });
-        let Some((path, end)) = got.into_iter().next() else { return false };
-        self.commit(&path);
-        self.st = end;
-        for arm in 1..self.rt.arms.len() {
+        for arm in 0..self.reach.len() {
+            self.arm = arm;
+            let home = start.arms[arm].clone();
+            let got = self.search(&self.st.clone(), &[], 1, false, &mut |s| { let a = &s.arms[arm]; a.track_idx == home.track_idx && a.rot == home.rot && a.len == home.len });
+            let Some((path, end)) = got.into_iter().next() else { return false };
+            self.commit(&path);
+            self.st = end;
+        }
+        for arm in self.reach.len()..self.rt.arms.len() {
+            self.arm = arm;
             while self.st.arms[arm].rot != start.arms[arm].rot {
-                let mut ov = [b'O'; 3];
-                ov[arm] = b'a';
-                let mut n = self.st.clone();
-                n.step(&self.rt, Some(&ov[..self.rt.arms.len()]));
+                let n = self.step(&self.st, b'a');
                 if n.err.is_some() { return false; }
-                self.spins.push((arm, self.tape.len(), b'a'));
-                self.tape.push(b'O');
+                self.commit(b"a");
                 self.st = n;
             }
         }
         Self::board(&self.st) == Self::board(start)
     }
-    /// Move a molecule so each of its atoms lands on its hex, and let go.
+    /// Move a molecule so each of its atoms lands on its hex, and let go. Atoms can pass from piston to piston.
     fn place(&mut self, target: &Pose) -> bool {
         if target.iter().all(|&(id, h)| self.pos(id) == Some(h)) { return true; }
         let ids: Vec<u32> = target.iter().map(|t| t.0).collect();
         if target.iter().any(|&(_, h)| self.id_at(h).map_or(false, |x| !ids.contains(&x))) { self.why = "target taken"; return false; }
-        let grips: FxHashMap<Hex, u32> = target.iter().filter(|t| self.reach.contains(&hex_key(t.1 .0, t.1 .1))).filter_map(|t| self.pos(t.0).map(|h| (h, t.0))).collect();
-        if grips.is_empty() { self.why = "target out of reach"; return false; }
+        self.why = "target out of reach";
+        let n = self.reach.len();
+        if (0..n).any(|a| self.move_with(a, target)) { return true; }
+        if target.len() > 1 || n < 2 { return false; }
+        let (id, to) = target[0];
+        let reaches = |s: &Self, a: usize, h: Hex| s.reach[a].contains(&hex_key(h.0, h.1));
+        let (Some(from), Some(goal)) = (self.pos(id).and_then(|h| (0..n).find(|&a| reaches(self, a, h))), (0..n).find(|&a| reaches(self, a, to))) else { return false };
+        let mut a = from;
+        while a != goal {
+            let next = if goal > a { a + 1 } else { a - 1 };
+            let spots = self.hand[a.min(next)].clone();
+            if !spots.into_iter().any(|h| self.st.at(h.0, h.1).is_none() && self.move_with(a, &vec![(id, h)])) { self.why = "no hand-over"; return false; }
+            a = next;
+        }
+        self.move_with(goal, target)
+    }
+    fn move_with(&mut self, me: usize, target: &Pose) -> bool {
+        self.arm = me;
+        let ids: Vec<u32> = target.iter().map(|t| t.0).collect();
+        let reach = &self.reach[me];
+        let grips: FxHashMap<Hex, u32> = target.iter().filter(|t| reach.contains(&hex_key(t.1 .0, t.1 .1))).filter_map(|t| self.pos(t.0).filter(|h| reach.contains(&hex_key(h.0, h.1))).map(|h| (h, t.0))).collect();
+        if grips.is_empty() { return false; }
         let st = self.st.clone();
-        let arm = self.rt.arms[0].clone();
+        let arm = self.rt.arms[me].clone();
         let hexes: FxHashSet<Hex> = grips.keys().copied().collect();
         let mut seen = FxHashSet::default();
-        let starts = self.search(&st, &[], 6, false, &mut |s| { let g = State::grip_pos(&arm, &s.arms[0], 0); hexes.contains(&g) && seen.insert(g) });
+        let starts = self.search(&st, &[], 6, false, &mut |s| { let g = State::grip_pos(&arm, &s.arms[me], 0); hexes.contains(&g) && seen.insert(g) });
         let want: FxHashMap<u32, Hex> = target.iter().copied().collect();
         let made = |s: &State| s.ev.map_or(0, |e| e[GlyphType::Bonder.idx()] + e[GlyphType::Triplex.idx()]);
         let (made0, bonds) = (made(&st), self.bonds);
@@ -246,7 +266,7 @@ impl Plant {
         }
         // let go and take hold somewhere else on the way
         if ids.len() > 1 {
-            let got = self.search(&st, &ids, 1, true, &mut |s| s.arms[0].grabbing && done(s));
+            let got = self.search(&st, &ids, 1, true, &mut |s| s.arms[me].grabbing && done(s));
             if let Some((mut path, end)) = got.into_iter().next() {
                 let free = self.step(&end, b'r');
                 if free.err.is_none() { path.push(b'r'); self.commit(&path); self.st = free; return true; }
@@ -525,7 +545,8 @@ impl Plant {
 
 /// One piston on a straight track, stations on both sides, buffers after them, then the bonders and the outputs,
 /// all above the track, with room for a growing product. Each reagent has its own unbonders.
-fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solution, Vec<Hex>, Vec<Vec<Fragment>>)> {
+#[allow(clippy::type_complexity)]
+fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32, zone: i32) -> Option<(Solution, Vec<Hex>, Vec<Vec<Fragment>>, Vec<Vec<Hex>>)> {
     if !an.allowed_track || !an.arm_types.contains(&ArmType::Piston) { return None; }
     let mut sol = Solution::default();
     let mut occ: FxHashSet<u32> = (-8..600).map(|u| hex_key(u, 0)).collect();
@@ -624,8 +645,11 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
             cursor[1] = cursor[1].max(hub + 3);
         }
     }
+    // stretches a molecule must cross in one arm's hands
+    let mut whole: Vec<(i32, i32)> = vec![];
     for i in order {
         let m = &p.reagents[i];
+        let from = cursor[0].min(cursor[1]);
         let cells: Vec<Hex> = m.atoms.iter().map(|a| (a.u, a.v)).collect();
         // a whole reagent stays above the track, as the product does: it must not need turning to cross it
         let side = if turned.contains_key(&i) { 0 } else { (cursor[1] <= cursor[0] + radius) as usize };
@@ -645,6 +669,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
             }
             cursor[side] += w;
         }
+        if m.atoms.len() > 1 { whole.push((from, if turned.contains_key(&i) { i32::MAX } else { cursor[side] })); }
     }
     // products grow above the track, so only that side needs room
     let site = (cursor[0] + radius).max(cursor[1]);
@@ -686,7 +711,31 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         sol.glyphs.push(GlyphPart { kind: GlyphType::Triplex, u: site, v: -3, rot: 0 });
     }
     let buffers: Vec<Hex> = reach.iter().copied().filter(|h| h.0 > 0 && h.0 < stored && h.1.abs() == 2 && !occ.contains(&hex_key(h.0, h.1)) && clearings.iter().all(|&(c, r)| hex_dist(h.0 - c.0, h.1 - c.1) > r)).collect();
-    sol.arms.insert(0, arm);
+    // the track in zones with a piston each, cut where no molecule has to cross
+    let mut cuts = vec![];
+    // eight pistons at most, however much storage a puzzle needs
+    let zone = if zone > 0 { zone.max(site / 8 + 1) } else { 0 };
+    // back from the bonders, so that the first cut parts fetching from assembly
+    let mut at = site - 2;
+    while zone > 0 && at >= 4 {
+        if let Some(w) = whole.iter().find(|w| w.0 < at && at <= w.1) { at = w.0; continue; }
+        cuts.push(at);
+        at -= zone;
+    }
+    cuts.reverse();
+    let mut arms = vec![];
+    for k in 0..=cuts.len() {
+        let a = if k == 0 { 0 } else { cuts[k - 1] };
+        let b = if k == cuts.len() { end } else { cuts[k] - 1 };
+        arms.push(ArmPart { u: a, track: Some(Track { hexes: (a..=b).map(|u| (u, 0)).collect() }), ..arm.clone() });
+    }
+    let hand: Vec<Vec<Hex>> = arms.windows(2).map(|w| {
+        let next = reach_list(&w[1]);
+        let mut both: Vec<Hex> = reach_list(&w[0]).into_iter().filter(|h| next.contains(h) && h.1 != 0 && !occ.contains(&hex_key(h.0, h.1))).collect();
+        both.sort_by_key(|h| h.1.abs());
+        both
+    }).collect();
+    for (k, a) in arms.into_iter().enumerate() { sol.arms.insert(k, a); }
     // whole reagents, per output; a polymer repeats its monomer's
     let mut fragments = vec![];
     for (out, (_, one, chain)) in lying.iter().enumerate() {
@@ -701,17 +750,28 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32) -> Option<(Solu
         }
         fragments.push(list);
     }
-    Some((sol, buffers, fragments))
+    Some((sol, buffers, fragments, hand))
 }
 
-/// Cut the track down to the stretch the arm rides.
-fn trim(sol: &mut Solution, tape: &[u8]) {
-    let (mut at, mut lo, mut hi) = (0i32, 0i32, 0i32);
-    for &c in tape {
-        at += match c { b'g' => 1, b't' => -1, _ => 0 };
-        lo = lo.min(at); hi = hi.max(at);
+/// Write the plan out as one tape per arm, and cut each track down to the stretch its arm rides.
+fn finish(sol: &mut Solution, plan: &[(u8, u8)]) {
+    let n = sol.arms.len();
+    let mut tapes = vec![vec![b'O'; plan.len()]; n];
+    for (i, &(a, c)) in plan.iter().enumerate() { tapes[a as usize][i] = c; }
+    // the simulator takes the period from the longest tape without its blanks: the arm that starts it must last
+    if let (Some(&(a, _)), Some(end)) = (plan.first(), plan.len().checked_sub(1)) { if tapes[a as usize][end] == b'O' { tapes[a as usize][end] = b'r'; } }
+    for (arm, t) in sol.arms.iter_mut().zip(&tapes) {
+        arm.tape = t.iter().map(|&c| c as char).collect();
+        if arm.kind != ArmType::Piston { continue; }
+        let (mut at, mut hi) = (0i32, 0i32);
+        for &c in t {
+            at += match c { b'g' => 1, b't' => -1, _ => 0 };
+            hi = hi.max(at);
+        }
+        if let Some(tr) = &mut arm.track { tr.hexes = tr.hexes[0..=(hi as usize).min(tr.hexes.len() - 1)].to_vec(); }
     }
-    if let Some(t) = &mut sol.arms[0].track { t.hexes = t.hexes[lo.max(0) as usize..=(hi as usize).min(t.hexes.len() - 1)].to_vec(); }
+    // pistons that never moved
+    sol.arms.retain(|a| a.kind != ArmType::Piston || a.tape.bytes().any(|c| c != b'O'));
 }
 
 /// The analysis this solver works from: the other solvers cannot make polymers, this one needs only the chemistry
@@ -731,18 +791,19 @@ pub fn analysis(p: &Puzzle) -> Analysis {
     crate::analyze_cached(&q)
 }
 
-pub struct Pipeline { base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32, loops: u32 }
+pub struct Pipeline { base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32, loops: u32, zone: i32 }
 impl Pipeline {
-    pub fn new(p: &Puzzle, seed: u32) -> Pipeline {
+    /// `zone`: hexes of track per piston, 0 for one piston on the whole track.
+    pub fn new(p: &Puzzle, seed: u32, zone: i32) -> Pipeline {
         let mut base = Base::new(p, seed);
         base.an = analysis(p);
-        Pipeline { base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0 }
+        Pipeline { base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0, zone }
     }
     fn attempt(&mut self) {
         self.tries += 1;
         let (p, an) = (self.base.p.clone(), self.base.an.clone());
-        let Some((mut sol, buffers, fragments)) = lay_out(&p, &an, &mut self.base.rng, self.store) else { *self.fails.entry("layout").or_default() += 1; return };
-        let Some(mut plant) = Plant::new(&p, &an, &sol, buffers, fragments) else { *self.fails.entry("compile").or_default() += 1; return };
+        let Some((mut sol, buffers, fragments, hand)) = lay_out(&p, &an, &mut self.base.rng, self.store, self.zone) else { *self.fails.entry("layout").or_default() += 1; return };
+        let Some(mut plant) = Plant::new(&p, &an, &sol, buffers, fragments, hand) else { *self.fails.entry("compile").or_default() += 1; return };
         let (mut rng, target) = (crate::geom::Rng::new(self.base.rng.int(1 << 30) as u32 + 1), self.base.target);
         let wanted = an.recipe.as_ref().map_or(vec![1; p.products.len()], |r| r.product_counts.clone());
         let order: Vec<usize> = (0..plant.rt.outputs.len()).flat_map(|o| vec![o; wanted.get(plant.rt.outputs[o].idx).copied().unwrap_or(1).max(1) as usize]).collect();
@@ -771,13 +832,7 @@ impl Pipeline {
             first = false;
         }
         self.nodes += plant.nodes as u64;
-        for &(arm, at, act) in &plant.spins {
-            let t = &mut sol.arms[arm].tape;
-            while t.len() < at { t.push('O'); }
-            t.push(act as char);
-        }
-        sol.arms[0].tape = plant.tape.iter().map(|&c| c as char).collect();
-        trim(&mut sol, &plant.tape);
+        finish(&mut sol, &plant.tape);
         let r = evaluate(&p, &sol, EvalOpts::stored());
         self.base.evals += 1;
         match r.score { Some(s) => { self.base.record(&sol, s, "built"); } None => *self.fails.entry(if r.cycles >= EvalOpts::stored().max_cycles { "too long" } else { "did not replay" }).or_default() += 1 }

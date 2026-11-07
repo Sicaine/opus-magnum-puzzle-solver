@@ -109,6 +109,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("width@1", "Width: best-first width search over recipe landmarks, spine layouts, multi-arm pipelining"),
     ("width@2", "Width v2: v1 + mixed arm kinds with hex hubs, up to 5 arms, spare stations"),
     ("pipeline@1", "Pipeline: builds a machine by construction, one atom at a time, on one piston arm and a long track"),
+    ("pipeline@2", "Pipeline v2: v1 + a piston per stretch of track, handing atoms along like a relay"),
 ];
 pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> {
     Some(match key {
@@ -127,7 +128,8 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "nrpa@2" => Box::new(nrpa::Nrpa::new(p, seed, true)),
         "width@1" | "width" => Box::new(width::Width::new(p, seed, false)),
         "width@2" => Box::new(width::Width::new(p, seed, true)),
-        "pipeline@1" | "pipeline" => Box::new(pipeline::Pipeline::new(p, seed)),
+        "pipeline@1" | "pipeline" => Box::new(pipeline::Pipeline::new(p, seed, 0)),
+        "pipeline@2" => Box::new(pipeline::Pipeline::new(p, seed, 12)),
         _ => return None,
     })
 }
