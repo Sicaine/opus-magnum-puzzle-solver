@@ -10,6 +10,7 @@ pub mod evo3;
 pub mod nrpa;
 pub mod hybrid;
 pub mod width;
+pub mod pipeline;
 
 use crate::chem::*;
 use crate::sim::*;
@@ -106,6 +107,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("nrpa@2", "Monte Carlo v2: policy keyed on distance to the goal, 160 steps, tracks, Planner v4 warm start"),
     ("width@1", "Width: best-first width search over recipe landmarks, spine layouts, multi-arm pipelining"),
     ("width@2", "Width v2: v1 + mixed arm kinds with hex hubs, up to 5 arms, spare stations"),
+    ("pipeline@1", "Pipeline: builds a machine by construction, one atom at a time, on one piston arm and a long track"),
 ];
 pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> {
     Some(match key {
@@ -124,6 +126,7 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "nrpa@2" => Box::new(nrpa::Nrpa::new(p, seed, true)),
         "width@1" | "width" => Box::new(width::Width::new(p, seed, false)),
         "width@2" => Box::new(width::Width::new(p, seed, true)),
+        "pipeline@1" | "pipeline" => Box::new(pipeline::Pipeline::new(p, seed)),
         _ => return None,
     })
 }
