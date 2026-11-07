@@ -6,7 +6,7 @@ const OM = window.OM;
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const store = { get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* ignore */ } } };
-const FAM_NAMES = { planner: 'Planner', evolution: 'Evolution', hybrid: 'Hybrid', nrpa: 'Monte Carlo', width: 'Width' };
+const FAM_NAMES = { planner: 'Planner', evolution: 'Evolution', hybrid: 'Hybrid', nrpa: 'Monte Carlo', width: 'Width', pipeline: 'Pipeline' };
 let RUNNERS = {}, FAMILIES = [];
 const S = {
   tab: 'race', info: null, sets: {}, set: 'lb', sel: store.get('opuslab.local.sel', null), full: {}, results: {}, stats: {}, listSums: {},
@@ -35,8 +35,16 @@ async function loadFull(id) {
 }
 function bestOf(pid) {
   let best = null, who = null;
-  for (const a of lineup()) { const r = S.results[a.id] && S.results[a.id][pid]; if (r && r.best && (!best || r.best.score.sum < best.score.sum)) { best = r.best; who = a.id; } }
+  // every version: an older one can hold the best machine
+  for (const id of Object.keys(RUNNERS)) { const r = S.results[id] && S.results[id][pid]; if (r && r.best && (!best || r.best.score.sum < best.score.sum)) { best = r.best; who = id; } }
   return { best, who };
+}
+// A column's Sum: the runner's own when comparing versions, otherwise the best of its family.
+function columnSum(sums, a) {
+  if (S.compare) return sums[a.id];
+  let v;
+  for (const id of Object.keys(sums)) if (RUNNERS[id] && RUNNERS[id].fam === a.fam && (v === undefined || sums[id] < v)) v = sums[id];
+  return v;
 }
 // ---------------------------------------------------------------- polling
 let polling = false;
@@ -78,17 +86,19 @@ function renderList() {
     }
   }
   const solved = {}; L.forEach((a) => { solved[a.id] = 0; });
+  let machines = 0;
   for (const b of ol.querySelectorAll('button[data-pid]')) {
     const pid = b.dataset.pid;
     b.setAttribute('aria-current', pid === S.sel ? 'true' : 'false');
     const box = b.querySelector('.pz-sums'); if (!box) continue;
-    const sums = S.listSums[pid] || {};
+    const sums = {}; for (const a of L) { const v = columnSum(S.listSums[pid] || {}, a); if (v != null) sums[a.id] = v; }
+    if (Object.keys(sums).length) machines++;
     let who = null; for (const a of L) if (sums[a.id] != null && (who == null || sums[a.id] < sums[who])) who = a.id;
     const html = L.map((a) => { const v = sums[a.id]; if (v != null) solved[a.id]++; return `<span class="${who === a.id ? 'win' : ''}" title="${a.name}"><i class="dot" style="background:${a.color}"></i>${v == null ? '–' : who === a.id ? '<b>' + v + '</b>' : v}</span>`; }).join('');
     if (box.innerHTML !== html) box.innerHTML = html;
   }
   const all = summaries();
-  $('setnote').textContent = `${all.filter((p) => p.supported).length} of ${all.length} puzzles can be simulated` + (S.set === 'lb' ? ' · oldest Sum record first' : '');
+  $('setnote').textContent = `${machines} of ${all.length} puzzles have a machine · ${all.filter((p) => p.supported).length} can be attempted` + (S.set === 'lb' ? ' · oldest Sum record first' : '');
   const th = L.map((a) => `<span title="${a.name} solved"><i class="dot" style="background:${a.color}"></i>${solved[a.id]}</span>`).join('');
   if ($('tally').innerHTML !== th) $('tally').innerHTML = th;
 }
