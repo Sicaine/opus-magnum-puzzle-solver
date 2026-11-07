@@ -65,6 +65,9 @@ LENGTH_PRESSED = 0.05  # share of those that the limit got in the way of, which 
 LENGTH_NEAR = 0.7  # a solved machine this close to the limit counts
 LENGTH_PROGRESS = 0.4  # as does a failed attempt that ran out of time this far along
 LENGTH_MAX = 4096
+DESIGN_SEEDS = 8  # tasks per puzzle whose episodes place their own parts
+DESIGN_SHARE = 0.25  # of self-play attempts
+EVAL_DESIGN_SEEDS = 16
 LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
 FRESH_LAYOUT_STEPS = 2000  # training steps between new sampled layouts for self-play
 POLISH_PER_BATCH, POLISH_MS = 4, 100  # a new best per puzzle is polished, at most this many per batch of finished attempts
@@ -281,6 +284,7 @@ class Trainer:
         per = a.layouts_per_puzzle
         names += lib.make_layouts_many(self.train_gen, per, 1, self.threads, WIDE_LAYOUTS)
         names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads, WIDE_LAYOUTS)
+        names += lib.add_design_tasks(self.train_gen + self.train_lb, DESIGN_SEEDS, 1)
         self.sp_tasks = sorted(set(names))
         self.task_pid = {n: json.loads(lib.task_json(n))["puzzle"] for n in self.sp_tasks}
         without = sorted(set(self.train_gen) - {self.task_pid[n] for n in self.sp_tasks})
@@ -639,7 +643,12 @@ class Trainer:
         n_lb = max(1, sum(is_lb))
         in_range = [not lb and lo <= (self.puzzles[self.task_pid[n]].get("difficulty") or 0) <= hi for n, lb in zip(self.sp_tasks, is_lb)]
         n_gen = max(1, sum(in_range))  # the whole generated share goes to the curriculum's range
-        return [share / n_lb if lb else (1 - share) / n_gen if ok else 1e-6 / n_gen for lb, ok in zip(is_lb, in_range)]
+        w = [share / n_lb if lb else (1 - share) / n_gen if ok else 1e-6 / n_gen for lb, ok in zip(is_lb, in_range)]
+        # a share of the attempts design their own layout, within the same curriculum
+        design = [n.startswith("design:") for n in self.sp_tasks]
+        ds = float(sp.get("design_share", DESIGN_SHARE))
+        here, there = sum(x for x, d in zip(w, design) if d) or 1.0, sum(x for x, d in zip(w, design) if not d) or 1.0
+        return [x * ds / here if d else x * (1 - ds) / there for x, d in zip(w, design)]
 
     def build_selfplay(self):
         sp = self.settings["selfplay"]
@@ -1064,6 +1073,10 @@ class Trainer:
             n_scored = len(scored)
             on_scored, won_scored = self.eval_pass(scored, sims)
             self.lib.drop_tasks([n for v in pool.values() for n in v])
+        # the network's own layouts: reported on their own, so that the fixed test above stays comparable
+        design = self.lib.add_design_tasks(self.eval_ids, EVAL_DESIGN_SEEDS, 930_000)
+        on_design, won_design = self.eval_pass(design, sims)
+        self.lib.drop_tasks(design)
         sum_of = lambda d, pid: d[pid]["outcome"]["sum"] if pid in d else None
         passes = (on_sampled, on_solver, on_scored)
         best = {pid: min((d[pid] for d in passes if pid in d), key=lambda f: f["outcome"]["sum"]) for pid in {k for d in passes for k in d}}
@@ -1073,7 +1086,7 @@ class Trainer:
             classical = self.classical.get(pid)
             record = self.puzzles[pid].get("record_sum")
             rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": neural, "classical": classical, "record": record,
-                         "sampled": sum_of(on_sampled, pid), "solver_layout": sum_of(on_solver, pid), "scored": sum_of(on_scored, pid)})
+                         "sampled": sum_of(on_sampled, pid), "solver_layout": sum_of(on_solver, pid), "scored": sum_of(on_scored, pid), "designed": sum_of(on_design, pid)})
             if neural and classical:
                 gaps_c.append((neural - classical) / classical)
             if neural and record:
@@ -1085,6 +1098,7 @@ class Trainer:
               "lookaheads": sims, "layouts_per_puzzle": self.a.eval_layouts or self.prof.get("eval_layouts", 3),
               "solved_sampled": len(on_sampled), "solved_solver_layouts": len(on_solver),
               "attempts": len(self.eval_tasks) + len(by_solver), "attempts_solved": won_sampled + won_solver,
+              "solved_designed": len(on_design), "designed_attempts": len(design), "designed_attempts_solved": won_design,
               "solved_scored": len(on_scored), "scored_attempts": n_scored, "scored_attempts_solved": won_scored,
               "classical_layouts": len(by_solver), "classical_runner": "Best of " + ", ".join(RUNNERS), "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
         self.outbox["eval"] = ev
@@ -1094,6 +1108,7 @@ class Trainer:
         for f in best.values():
             self.set_sample(f, f"evaluation of {cid}")
             break
+        self.log(f"evaluation of {cid}: own layouts solved {len(on_design)}/{len(rows)} puzzles, {won_design}/{len(design)} attempts")
         self.log(f"evaluation of {cid}: solved {solved}/{len(rows)} ({len(on_sampled)} on sampled layouts, {len(on_solver)} on solver layouts, {len(on_scored)} on scored layouts), {ev['attempts_solved']}/{ev['attempts']} attempts, {won_scored}/{n_scored} scored, median gap vs classical {ev['median_gap_classical']}, vs record {ev['median_gap_record']} ({now() - t0:.0f}s)")
         self.check_plateau(ev)
 

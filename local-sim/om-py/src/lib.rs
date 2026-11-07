@@ -127,6 +127,21 @@ impl Library {
         let mut g = self.inner.write().unwrap();
         Ok(add_layouts(&mut g, puzzle_id, made))
     }
+    /// Tasks whose episodes design their own layout, `per` seeds for each puzzle that has a recipe.
+    fn add_design_tasks(&self, puzzle_ids: Vec<String>, per: u32, seed: u32) -> PyResult<Vec<String>> {
+        let mut g = self.inner.write().unwrap();
+        let mut names = vec![];
+        for id in puzzle_ids {
+            let p = g.puzzles.get(&id).cloned().ok_or_else(|| PyKeyError::new_err(id.clone()))?;
+            if !om_core::solvers::pipeline::analysis(&p).supported { continue; }
+            for k in 0..per {
+                let name = format!("design:{id}:{}", seed + k);
+                g.tasks.insert(name.clone(), Task::designed(&p.id, p.clone(), seed.wrapping_mul(7919).wrapping_add(k + 1)).map_err(err)?);
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
     /// Forget tasks no search needs any more.
     fn drop_tasks(&self, names: Vec<String>) {
         let mut g = self.inner.write().unwrap();

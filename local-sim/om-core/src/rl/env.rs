@@ -43,13 +43,24 @@ pub struct Task {
     pub rt: Runtime,
     /// cycles an episode may run on this layout, when a machine for it is known: 0 uses the run's limit
     pub limit: u32,
+    /// nonzero: the episode designs its own layout first, from this seed
+    pub design: u32,
 }
 impl Task {
     pub fn new(key: &str, puzzle: Puzzle, mut layout: Solution) -> Result<Arc<Task>, String> {
         for a in &mut layout.arms { a.tape.clear(); a.start = 0; }
         if layout.arms.is_empty() { return Err("layout has no arms".into()); }
         let rt = compile(&puzzle, &layout, CompileOpts { allow_empty: true, partial: false })?;
-        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout, rt, limit: 0 }))
+        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout, rt, limit: 0, design: 0 }))
+    }
+    /// A task whose episodes place the parts themselves.
+    pub fn designed(key: &str, puzzle: Puzzle, seed: u32) -> Result<Arc<Task>, String> {
+        let rt = compile(&puzzle, &Solution::default(), CompileOpts { allow_empty: true, partial: true })?;
+        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout: Solution::default(), rt, limit: 0, design: seed.max(1) }))
+    }
+    fn partial(key: &str, puzzle: &Puzzle, layout: Solution) -> Result<Arc<Task>, String> {
+        let rt = compile(puzzle, &layout, CompileOpts { allow_empty: true, partial: true })?;
+        Ok(Arc::new(Task { key: key.to_string(), puzzle: puzzle.clone(), layout, rt, limit: 0, design: 0 }))
     }
 }
 
@@ -71,15 +82,18 @@ pub struct Env {
     pub arm0: Vec<ArmState>,
     /// see `Outcome::last_closed`
     pub last_closed: u32,
+    /// parts still to place, in an episode that designs its layout
+    pub design: Option<Box<super::design::Design>>,
 }
 
 impl Env {
     pub fn new(task: Arc<Task>, max_len: u32) -> Env {
         let max_len = max_len.max(task.limit);
+        let design = (task.design != 0).then(|| super::design::Design::new(&task.puzzle, task.design)).flatten().map(|mut d| { d.offer(&task.puzzle); Box::new(d) });
         let st = State::new(&task.rt, false, false);
         let arm0 = st.arms.clone();
         let n = task.rt.arms.len();
-        Env { st, grid: vec![vec![]; n], pending: vec![], k: 0, t: 0, max_len: max_len.max(1), done: false, outcome: None, arm0, last_closed: 0, task }
+        Env { st, grid: vec![vec![]; n], pending: vec![], k: 0, t: 0, max_len: max_len.max(1), done: false, outcome: None, arm0, last_closed: 0, design, task }
     }
     pub fn n_arms(&self) -> usize { self.task.rt.arms.len() }
 
@@ -91,6 +105,7 @@ impl Env {
     /// Legal without simulating: excludes instructions that would do nothing.
     pub fn useful(&self, a: usize) -> bool {
         if self.done { return false; }
+        if let Some(d) = &self.design { return a < d.offers.len(); }
         if a == END { return self.k == 0 && self.t >= 1 && self.grid.iter().any(|r| r.iter().any(|&c| c != b'O')); }
         let (arm, s) = (&self.task.rt.arms[self.k], &self.st.arms[self.k]);
         let wheel = arm.kind.wheel();
@@ -113,6 +128,7 @@ impl Env {
     /// Legal-action mask: useful, and the cycle simulates without error given the choices of the
     /// arms already decided and no-ops for the arms still to decide.
     pub fn legal_mask(&self) -> [bool; N_ACT] {
+        if let Some(d) = &self.design { let mut m = [false; N_ACT]; for x in &mut m[..d.offers.len().min(END)] { *x = true; } return m; }
         let mut m = [false; N_ACT];
         if self.done { return m; }
         let n = self.n_arms();
@@ -131,13 +147,36 @@ impl Env {
     /// Apply an action (assumed legal). Returns true when the episode ended.
     pub fn step(&mut self, a: usize) -> bool {
         if self.done { return true; }
+        if self.design.is_some() { self.design_step(a); return self.done; }
         if a == END { self.finish(); return true; }
         self.exec(ACTIONS[a]);
         self.done
     }
 
+    /// A design move: take the offer and show the board with the part on it. The last part starts the program.
+    fn design_step(&mut self, a: usize) {
+        let Some(mut d) = self.design.take() else { return };
+        d.take(a);
+        let (key, p) = (self.task.key.clone(), self.task.puzzle.clone());
+        let task = if d.todo.is_empty() { Task::new(&key, p.clone(), d.sol.clone()) } else { Task::partial(&key, &p, d.sol.clone()) };
+        let Ok(task) = task else { self.fail_design(); return };
+        let env = Env::new(task, self.max_len);
+        let last = d.todo.is_empty();
+        *self = env;
+        if !last {
+            d.offer(&self.task.puzzle);
+            if d.offers.is_empty() { self.fail_design(); return; }
+            self.design = Some(d);
+        }
+    }
+    fn fail_design(&mut self) {
+        self.done = true;
+        self.outcome = Some(Outcome { ok: false, err: Some("no place for a part".into()), ..Default::default() });
+    }
+
     /// Execute a raw instruction for the current arm (used to replay demonstrations: no checks).
     pub fn exec(&mut self, c: u8) {
+        if self.design.is_some() { self.design_step(action_index(c)); return; }
         let c = if c == b' ' { b'O' } else { c };
         self.pending.push(c);
         self.k += 1;

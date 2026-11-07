@@ -3,6 +3,7 @@
 //! self-play driver. The network lives in Python (`trainer/`); `om-py` exposes this module.
 
 pub mod data;
+pub mod design;
 pub mod env;
 pub mod feat;
 pub mod search;

@@ -186,3 +186,37 @@ fn reach_sees_parts_out_of_range() {
     for x in &mut sol.inputs { x.u += 100; }
     assert!(!reachable_parts(&p, &sol)[0]);
 }
+
+/// Episodes that place their own parts: valid layouts, the program phase starts, and actions replay exactly.
+#[test]
+fn designed_layouts_replay() {
+    use om_core::rl::data::{replay_to, Episode};
+    let puzzles = om_core::gen::generate_puzzles(7, 24);
+    let (mut finished, mut failed) = (0, 0);
+    for (i, p) in puzzles.iter().enumerate() {
+        for seed in 1..=8u32 {
+            let task = Task::designed(&p.id, p.clone(), seed * 31 + i as u32).unwrap();
+            let mut env = Env::new(task.clone(), 48);
+            if env.design.is_none() { continue; }
+            let mut exec = vec![];
+            while env.design.is_some() && !env.done {
+                let m = env.legal_mask();
+                let legal: Vec<usize> = (0..N_ACT).filter(|&a| m[a]).collect();
+                assert!(!legal.is_empty(), "no offers");
+                let a = legal[(seed as usize * 7 + exec.len()) % legal.len()];
+                exec.push(ACTIONS[a]);
+                env.step(a);
+            }
+            if env.done { failed += 1; continue; }
+            finished += 1;
+            assert!(env.task.layout.arms.len() >= 1 && env.task.layout.outputs.len() == p.products.len());
+            assert_eq!(env.task.design, 0);
+            let ep = Episode { task: task.clone(), policy: vec![0.0; exec.len() * N_ACT], exec: exec.clone(), value: 0.0, max_len: 48, source: 3, outcome: None, marks: Default::default() };
+            let again = replay_to(&ep, exec.len());
+            assert_eq!(again.task.layout, env.task.layout, "design does not replay");
+            assert!(again.design.is_none());
+        }
+    }
+    eprintln!("designed layouts: {finished} finished, {failed} ran out of places");
+    assert!(finished > failed, "{finished} finished, {failed} failed");
+}

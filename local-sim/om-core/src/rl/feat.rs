@@ -33,6 +33,8 @@ pub const T_GRIP: u8 = 7;
 pub const T_TRACK: u8 = 8;
 /// The teacher's direction: a token on the hex the arm being decided should head for.
 pub const T_DIRECTION: u8 = 9;
+/// A placement on offer while an episode designs its layout: slot 15 holds the action that takes it.
+pub const T_OFFER: u8 = 10;
 pub const DIR_INPUT: u8 = 1;
 pub const DIR_TRANSMUTE: u8 = 2;
 pub const DIR_BOND: u8 = 3;
@@ -153,6 +155,14 @@ impl Env {
             if let Some(tr) = &arm.track {
                 for (j, &(u, v)) in tr.hexes.iter().enumerate() {
                     if let Some(t) = o.push(T_TRACK, u, v) { t[6] = c(1 + j, 24); t[7] = query; t[15] = c(1 + i, 16); }
+                }
+            }
+        }
+        if let Some(d) = &self.design {
+            for (i, x) in d.offers.iter().enumerate() {
+                if let Some(t) = o.push(T_OFFER, qu, qv) { t[15] = c(1 + i, 16); t[4] = c(super::design::Design::glyph_index(x), 128); }
+                for (u, v, el, b) in d.cells(&self.task.puzzle, x) {
+                    if let Some(t) = o.push(T_OFFER, u, v) { t[15] = c(1 + i, 16); t[1] = c(el as usize, 32); t[2] = rot_mask(b, rot); t[4] = c(super::design::Design::glyph_index(x), 128); }
                 }
             }
         }
