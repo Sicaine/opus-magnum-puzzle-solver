@@ -135,7 +135,12 @@ self-play tasks. Run-6 tested that together with fresh layouts (`selfplay.fresh_
 250 000: better Sum and solver-layout results, no gain on sampled layouts or the leaderboard (RL_REVIEW section 0).
 The learned layout scorer is built (`selfplay.layout_scorer`, same section); run-7 is paused at step 264 000 after checking it in the trainer.
 
-**Newest state: 191 of 224 leaderboard puzzles have an omsim-checked machine, 27 of 41 polymers among them, 119 of them
+**Network, newest state: `docs/PARITY.md` tracks parity with the classical runners.** Episodes can design their own layout
+(`rl/design.rs`), self-play length grows by itself (`auto_length`), lost attempts resign, and demonstrations reach 4,096
+cycles. Stacks of a stuck trainer: `kill -USR1 <pid>`, then read `logs/trainer.log`. Never let `torch.compile` run from
+several threads or see unmarked shapes: it recompiles, holds the GIL and everything stalls.
+
+**Newest state: 192 of 224 leaderboard puzzles have an omsim-checked machine, 27 of 41 polymers among them, 119 of them
 from `pipeline@1` alone.** Those machines are long: median Sum across all puzzles is about 11× the record. Polymers are
 `unsupported` for every other solver and for the trainer, on purpose (`pipeline::analysis`). Still unsolved: puzzles that
 forbid track or piston (pipeline needs both), products with bonds no glyph can make and no reagent brings, and disjoint
