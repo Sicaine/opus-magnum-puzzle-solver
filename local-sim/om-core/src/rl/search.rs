@@ -219,7 +219,15 @@ pub struct Slot {
     policy: Vec<f32>,
     vals: Vec<f32>,
     rng: Rng,
+    /// decisions in a row that the search thought lost, and whether this attempt may give up (a share never does,
+    /// which shows whether giving up is right)
+    low: u32,
+    may_resign: bool,
 }
+/// Failures score about −0.9, a valid but worse machine −0.5.
+const RESIGN_VALUE: f32 = -0.85;
+const RESIGN_AFTER: u32 = 12;
+const NEVER_RESIGN: f64 = 0.1;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Finished {
@@ -287,7 +295,8 @@ impl SelfPlay {
             let w: Vec<(usize, f64)> = self.weights.iter().enumerate().map(|(i, &w)| (i, w)).collect();
             self.rng.weighted(&w)
         };
-        Some(Slot { env: Env::new(self.tasks[task].clone(), self.max_len), task, tree: None, exec: vec![], policy: vec![], vals: vec![], rng: Rng::new(seed.max(1)) })
+        let may_resign = !self.one_pass && !self.rng.chance(NEVER_RESIGN);
+        Some(Slot { env: Env::new(self.tasks[task].clone(), self.max_len), task, tree: None, exec: vec![], policy: vec![], vals: vec![], rng: Rng::new(seed.max(1)), low: 0, may_resign })
     }
     pub fn threshold(&self, key: &str) -> f32 {
         match self.history.get(key) {
@@ -329,6 +338,8 @@ impl SelfPlay {
                             s.policy.extend_from_slice(&d.policy);
                             s.vals.push(d.root_value);
                             s.env.step(d.action);
+                            s.low = if d.root_value < RESIGN_VALUE { s.low + 1 } else { 0 };
+                            if s.may_resign && s.low >= RESIGN_AFTER && !s.env.done && s.env.design.is_none() { s.env.resign(); }
                             if s.env.done {
                                 let o = s.env.outcome.clone().unwrap_or_default();
                                 let z = reward(&o, thr[s.task], cfg.obj);

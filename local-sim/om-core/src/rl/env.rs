@@ -169,6 +169,11 @@ impl Env {
             self.design = Some(d);
         }
     }
+    /// Give up on this attempt: the search is sure it is lost.
+    pub fn resign(&mut self) {
+        self.finish();
+        if let Some(o) = self.outcome.as_mut() { if !o.ok { o.err = Some("resigned".into()); } }
+    }
     fn fail_design(&mut self) {
         self.done = true;
         self.outcome = Some(Outcome { ok: false, err: Some("no place for a part".into()), ..Default::default() });
