@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import collections
 import copy
+import faulthandler
 import json
 import math
 import os
@@ -35,7 +36,7 @@ import om
 from .client import Client
 from .data import batch_tensors, is_holdout_lb, obs_tensors, root_tensors
 from .demos import RUNNERS
-from .model import SIZES, Net, losses, n_params
+from .model import F_QUERY, SIZES, T_ARM, Net, losses, n_params
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -301,10 +302,30 @@ class Trainer:
         self.infer_model = copy.deepcopy(model).to(self.dev_inf).eval()
         self.eval_model = copy.deepcopy(model).to(self.dev_inf).eval()
         self.weights_version += 1
-        # compiled inference is 60 % faster on mixed batch shapes; weights loaded later reach the compiled code
-        fast = lambda m, dev: torch.compile(m) if self.a.compile and dev.type == "cuda" else m
-        self.model_c = fast(model, self.dev_learn)
+        # compiled inference is about twice as fast on mixed batch shapes; weights loaded later reach the compiled code
+        def fast(m, dev):
+            if not self.a.compile or dev.type != "cuda":
+                return m
+            c = torch.compile(m)
+            # Batch shapes change all the time, and a recompile holds the GIL and stalls every thread. So the shapes are
+            # marked dynamic and everything compiles here, on one thread, in the mode `infer` runs in.
+            with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16):
+                for B in (1, 2, 64, 256):
+                    for T in (4, 16, 32, 64, 96, 128, 160):
+                        toks = torch.zeros(B, T, self.S, dtype=torch.long, device=dev)
+                        toks[:, 0, 0], toks[:, 1, 0], toks[:, 1, 7] = 1, T_ARM, F_QUERY
+                        args = (toks, torch.zeros(B, T, 2, device=dev), torch.full((B,), T, device=dev), torch.ones(B, self.A, dtype=torch.bool, device=dev))
+                        for x in args:
+                            torch._dynamo.mark_dynamic(x, 0)
+                        for x in args[:2]:
+                            torch._dynamo.mark_dynamic(x, 1)
+                        c(*args)
+            return c
+        t = now()
+        self.model_c = model
         self.infer_fast, self.eval_fast = fast(self.infer_model, self.dev_inf), fast(self.eval_model, self.dev_inf)
+        if self.a.compile:
+            self.log(f"networks compiled in {now() - t:.0f}s")
 
     def lr(self):
         g = "imitation" if self.stage == "imitation" else "selfplay"
@@ -1314,7 +1335,7 @@ def main(argv=None):
     p.add_argument("--set", action="append", help="offline setting override, e.g. imitation.lr=0.001")
     p.add_argument("--size", default=None, choices=sorted(SIZES), help="override the model size setting")
     p.add_argument("--cpu", action="store_true", help="never use CUDA")
-    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True, help="torch.compile the networks on GPU")
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True, help="torch.compile the inference networks on GPU")
     p.add_argument("--threads", type=int, default=0, help="CPU threads for the simulator (default: cores - 1)")
     p.add_argument("--n-envs", type=int, default=0, help="parallel self-play searches")
     p.add_argument("--max-tok", type=int, default=0)
@@ -1336,6 +1357,7 @@ def main(argv=None):
         a.cpu = True
         torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
     import signal
+    faulthandler.register(signal.SIGUSR1, all_threads=True)  # `kill -USR1 <pid>`: every thread's stack in the log
 
     def _term(*_):  # `kill` / start.sh: stop like Ctrl-C (checkpoint first)
         raise KeyboardInterrupt
