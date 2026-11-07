@@ -588,7 +588,7 @@ function renderPanel() {
   $('threads-auto').onclick = () => control({ threads: 0 });
   $('forget').onclick = () => modal({
     title: 'Delete all saved results?',
-    html: `<p>This permanently deletes the <b>${S.saved} best machines</b> the solvers have found, on every puzzle. The solvers then start again from nothing, and the overview goes back to empty.</p><p>It does not touch training or checkpoints. <b>This cannot be undone.</b></p>`,
+    html: `<p>This permanently deletes the <b>${S.saved} best machines</b> the solvers have found, on every puzzle. The solvers then start again from nothing, and the overview goes back to empty.</p><p>Checkpoints stay, but the next trainer start has fewer solver machines to learn from. <b>This cannot be undone.</b></p>`,
     actions: [{ label: 'Cancel' }, { label: 'Delete everything', cls: 'danger', fn: () => { S.results = {}; S.stats = {}; for (const id of Object.keys(RUNNERS)) { S.results[id] = {}; S.stats[id] = {}; } control({ forget: true }); toast('Saved results deleted'); } }],
   });
 }

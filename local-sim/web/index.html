@@ -43,6 +43,7 @@ button { cursor: pointer; }
 header.top { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 10px 18px; padding-bottom: 12px; border-bottom: 1px solid var(--line); margin-bottom: 14px; }
 @media (max-width: 720px) { header.top { grid-template-columns: minmax(0, 1fr); justify-items: center; } }
 .brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.brand h1 { white-space: nowrap; }
 .brand span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .brand h1 { font-family: var(--font-display); font-weight: 600; font-size: 22px; letter-spacing: 0.06em; margin: 0; }
 .brand span { color: var(--muted); font-size: 13px; }
