@@ -60,6 +60,7 @@ FULL_SOURCE = 200_000  # decisions a data source must hold to get its full share
 CURRICULUM_WINDOW = 1500  # attempts per curriculum decision: more than are in flight, so a change has taken effect
 LOOKAHEAD_WINDOW = 2000  # recent attempts on generated puzzles that an auto look-ahead decision looks at
 LOOKAHEAD_STEPS = 4000  # training steps between decisions: the network must have learned from the last change
+WATCHDOG_SECONDS = 600
 LENGTH_WINDOW = 2000  # attempts per decision on the length limit
 LENGTH_PRESSED = 0.05  # share of those that the limit got in the way of, which raises it
 LENGTH_NEAR = 0.7  # a solved machine this close to the limit counts
@@ -333,8 +334,10 @@ class Trainer:
             return c
         t = now()
         self.model_c = model
+        torch.compiler.set_stance("default")
         self.infer_fast, self.eval_fast = fast(self.infer_model, self.dev_inf), fast(self.eval_model, self.dev_inf)
         if self.a.compile:
+            torch.compiler.set_stance("eager_on_recompile")  # a compile in the running process deadlocked every thread
             self.log(f"networks compiled in {now() - t:.0f}s")
 
     def lr(self):
@@ -503,17 +506,24 @@ class Trainer:
         return out
 
     def learner(self):
-        seed = 1
+        seed, armed = 1, 0.0
         while not self.quit:
             if self.status != "running" or self.stage not in ("imitation", "selfplay") or self.restarting:
                 self.learner_state = f"idle ({'restarting' if self.restarting else self.status})"
+                faulthandler.cancel_dump_traceback_later()
+                armed = 0.0
                 time.sleep(0.2)
                 continue
             batch = int(self.settings["imitation"]["batch"])
             if len(self.replay) < max(256, batch // 4):
                 self.learner_state = f"waiting for data ({len(self.replay)} decisions)"
+                faulthandler.cancel_dump_traceback_later()
+                armed = 0.0
                 time.sleep(0.5)
                 continue
+            if now() - armed > 30:  # works without the GIL: no step for this long dumps every stack and exits, start.sh restarts
+                faulthandler.dump_traceback_later(WATCHDOG_SECONDS, exit=True)
+                armed = now()
             seed += 1
             self.learner_state = "sampling"
             w = self.source_weights()

@@ -164,15 +164,25 @@ for _ in $(seq 120); do curl -sf -m 2 "http://127.0.0.1:$PORT/api/train/state" >
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 say "== web UI: http://${IP:-localhost}:$PORT  (training: http://${IP:-localhost}:$PORT/#training)"
 
-if [ "$TRAINER" = 1 ]; then
+start_trainer() {
   say "== trainer: python -m oml.train --server http://127.0.0.1:$PORT ${ARGS[*]}"
   (cd "$LS/trainer" && exec python -m oml.train --server "http://127.0.0.1:$PORT" "${ARGS[@]}" >>"$LOGS/trainer.log" 2>&1) &
   TRAINER_PID=$!
+}
+if [ "$TRAINER" = 1 ]; then
+  start_trainer
 fi
 say "== running; press Ctrl-C to stop everything"
-# if either process ends on its own, stop the other one too
+# if the server ends, or the trainer stops for good, stop the other one too
+RESTARTS=0
 while true; do
   kill -0 "$SERVER_PID" 2>/dev/null || { echo "server exited"; break; }
-  if [ -n "$TRAINER_PID" ] && ! kill -0 "$TRAINER_PID" 2>/dev/null; then echo "trainer exited"; break; fi
+  if [ -n "$TRAINER_PID" ] && ! kill -0 "$TRAINER_PID" 2>/dev/null; then
+    code=0; wait "$TRAINER_PID" || code=$?
+    RESTARTS=$((RESTARTS + 1))
+    # a crash or the trainer's watchdog: the server and web UI stay up, and training resumes from its last checkpoint
+    if [ "$code" != 0 ] && [ "$RESTARTS" -le 5 ]; then say "== trainer exited with $code, restart $RESTARTS of 5"; sleep 10; start_trainer; continue; fi
+    echo "trainer exited"; break
+  fi
   sleep 1
 done
