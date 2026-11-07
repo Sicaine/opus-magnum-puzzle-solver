@@ -47,7 +47,9 @@ pub fn demo_from_solution(key: &str, p: &Puzzle, sol: &Solution, max_len: u32, v
     let exact = rt.arms.iter().all(|a| a.tape.is_empty() || a.start as u32 + a.tape.len() as u32 <= period);
     let cycles = if exact { period } else { period + max_start };
     if cycles > max_len { return Err(format!("program too long ({cycles} cycles)")); }
-    let task = Task::new(key, p.clone(), sol.clone())?;
+    let mut task = Task::new(key, p.clone(), sol.clone())?;
+    // self-play may run as long as this machine does, within reason: long episodes eat search slots
+    if let Some(t) = Arc::get_mut(&mut task) { t.limit = (cycles + cycles / 4 + 4).min(SELFPLAY_LIMIT); }
     let mut env = Env::new(task.clone(), max_len.max(cycles + 1));
     let n = env.n_arms();
     let mut exec = Vec::with_capacity(cycles as usize * n + 1);
@@ -93,6 +95,8 @@ pub fn replay_to(ep: &Episode, j: usize) -> Env {
     let k = j / MARK_EVERY;
     run(marks[k].clone(), k * MARK_EVERY, j)
 }
+/// Longest self-play episode on a layout with a known machine, in cycles.
+const SELFPLAY_LIMIT: u32 = 256;
 /// Decisions between snapshots of a long episode.
 const MARK_EVERY: usize = 64;
 

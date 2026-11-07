@@ -41,13 +41,15 @@ pub struct Task {
     pub puzzle: Puzzle,
     pub layout: Solution,
     pub rt: Runtime,
+    /// cycles an episode may run on this layout, when a machine for it is known: 0 uses the run's limit
+    pub limit: u32,
 }
 impl Task {
     pub fn new(key: &str, puzzle: Puzzle, mut layout: Solution) -> Result<Arc<Task>, String> {
         for a in &mut layout.arms { a.tape.clear(); a.start = 0; }
         if layout.arms.is_empty() { return Err("layout has no arms".into()); }
         let rt = compile(&puzzle, &layout, CompileOpts { allow_empty: true, partial: false })?;
-        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout, rt }))
+        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout, rt, limit: 0 }))
     }
 }
 
@@ -73,6 +75,7 @@ pub struct Env {
 
 impl Env {
     pub fn new(task: Arc<Task>, max_len: u32) -> Env {
+        let max_len = max_len.max(task.limit);
         let st = State::new(&task.rt, false, false);
         let arm0 = st.arms.clone();
         let n = task.rt.arms.len();
