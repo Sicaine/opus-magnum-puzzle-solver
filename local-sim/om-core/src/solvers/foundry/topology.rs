@@ -111,8 +111,11 @@ pub fn offloads(p: &Puzzle, an: &Analysis, sol: &Solution) -> Vec<Solution> {
                     if used.contains(&hex_key(s.0, s.1)) { continue; }
                     let (Some(df), Some(dd)) = (dir_of_len((f.0 - s.0, f.1 - s.1), len), dir_of_len((d.0 - s.0, d.1 - s.1), len)) else { continue };
                     let k = mod6(dd as i32 - df as i32);
-                    let (word, back): (Vec<u8>, Vec<u8>) = if k <= 3 { (vec![b'a'; k as usize], vec![b'd'; k as usize]) } else { (vec![b'd'; (6 - k) as usize], vec![b'a'; (6 - k) as usize]) };
-                    let signed = if k <= 3 { k } else { k - 6 };
+                    // both ways round: the short way first, the long one may pass clear of something
+                    for way in [if k <= 3 { k } else { k - 6 }, if k <= 3 { k - 6 } else { k }] {
+                    if k == 0 && way != 0 { continue; }
+                    let (word, back): (Vec<u8>, Vec<u8>) = if way >= 0 { (vec![b'a'; way as usize], vec![b'd'; way as usize]) } else { (vec![b'd'; (-way) as usize], vec![b'a'; (-way) as usize]) };
+                    let signed = way;
                     let pv = if single { 0 } else { mod6(turn - signed) };
                     if pv != 0 && !pivot_ok { continue; }
                     let piv: Vec<u8> = if pv <= 3 { vec![b'q'; pv as usize] } else { vec![b'e'; (6 - pv) as usize] };
@@ -133,6 +136,7 @@ pub fn offloads(p: &Puzzle, an: &Analysis, sol: &Solution) -> Vec<Solution> {
                     cand.arms.push(ArmPart { kind: ArmType::Arm1, u: s.0, v: s.1, rot: df as i32, len, start: a.start + t0 as i32, tape: String::from_utf8(bt).unwrap_or_default(), track: None });
                     out.push(cand);
                     if out.len() >= MAX_CANDIDATES { return out; }
+                    }
                 }}
             }
         }
