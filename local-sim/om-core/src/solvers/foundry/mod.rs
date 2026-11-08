@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 
 /// Machines waiting to be retimed: at most this many, the best kept.
 const QUEUE: usize = 24;
+/// Size caps: a queued machine is retimed once and may take a second or two; Evolution's hook runs often.
+const QUEUE_OPS: usize = 20_000;
+const HOOK_OPS: usize = 3_000;
 
 pub struct Foundry {
     base: Base,
@@ -98,7 +101,7 @@ impl Foundry {
         let (sum0, sol, from) = self.queue.remove(0);
         let before = self.base.best.as_ref().map_or(u32::MAX, |b| b.score.sum);
         self.retimed += 1;
-        let r = match retime::retime(&self.base.p, &sol) {
+        let r = match retime::retime(&self.base.p, &sol, QUEUE_OPS) {
             Ok(r) => r,
             Err(e) => { *self.skips.entry(e.name()).or_default() += 1; return 0.0; }
         };
@@ -138,7 +141,7 @@ fn retimed_best(p: &Puzzle, sol: &Solution) -> Option<(Solution, Score)> {
     out
 }
 fn retimed_best_inner(p: &Puzzle, sol: &Solution) -> Option<(Solution, Score)> {
-    let r = retime::retime(p, sol).ok()?;
+    let r = retime::retime(p, sol, HOOK_OPS).ok()?;
     let mut best: Option<(Solution, Score)> = None;
     for (_, s) in r.sols {
         if !retime::permitted(p, &s) { continue; }

@@ -1,6 +1,6 @@
 //! Exact retiming of a working machine (docs/FOUNDRY.md, X for a fixed topology and fixed instruction order).
 //!
-//! The machine runs once in the simulator with `State::trace` on. Every instruction is an operation; every hex it
+//! The machine runs once in the simulator with `State::trace` on, from the empty board to its last product. Every instruction is an operation; every hex it
 //! touches, and every glyph, input or output whose cells it changes, is a resource. Consecutive uses of one resource
 //! keep their order (one tick apart at least), and uses in the same cycle stay together. Each arm's instructions keep
 //! their order and its loop wraps after one period. The shortest period P that admits such a schedule is a modulo
@@ -18,16 +18,16 @@ use rustc_hash::FxHashMap;
 
 /// Why a machine could not be retimed (counted in the runner's progress).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Skip { Compile, Halts, NoSteadyWindow, TooLarge, SeedNotReproduced, NoGain }
+pub enum Skip { Compile, Halts, Unfinished, TooLarge, SeedNotReproduced, NoGain }
 impl Skip {
     pub fn name(self) -> &'static str {
-        match self { Skip::Compile => "compile", Skip::Halts => "halting arm", Skip::NoSteadyWindow => "no steady window", Skip::TooLarge => "too large", Skip::SeedNotReproduced => "seed order infeasible", Skip::NoGain => "no shorter period" }
+        match self { Skip::Compile => "compile", Skip::Halts => "halting arm", Skip::Unfinished => "does not finish", Skip::TooLarge => "too large", Skip::SeedNotReproduced => "seed order infeasible", Skip::NoGain => "no shorter period" }
     }
 }
 
-/// Operations above this are not retimed in one call (the graph search would take seconds).
-const MAX_OPS: usize = 6000;
 const MAX_RELAX: u64 = 60_000_000;
+/// The stored evaluation's limit.
+const MAX_CYCLES: u32 = 30_000;
 
 pub struct Retimed { pub sols: Vec<(usize, Solution)>, pub ops: usize, pub edges: usize, pub period0: usize }
 
@@ -65,11 +65,12 @@ impl Graph {
 }
 
 /// Retime `sol`: machines at the shortest period found and the next two, for the caller to check.
-pub fn retime(p: &Puzzle, sol: &Solution) -> Result<Retimed, Skip> {
+/// `max_ops` caps the work: a machine with more instructions is skipped (its graph search would take seconds).
+pub fn retime(p: &Puzzle, sol: &Solution, max_ops: usize) -> Result<Retimed, Skip> {
     let rt = compile(p, sol, CompileOpts::default()).map_err(|_| Skip::Compile)?;
     if rt.arms.iter().any(|a| a.halts) { return Err(Skip::Halts); }
     let p0 = rt.period as usize;
-    if p0 == 0 { return Err(Skip::NoSteadyWindow); }
+    if p0 == 0 { return Err(Skip::Unfinished); }
     // operations: the non-blank instructions of every tape, in tape order
     let mut op_of: Vec<Vec<i32>> = vec![];
     let mut ops: Vec<(usize, usize)> = vec![]; // (arm, tape index)
@@ -78,19 +79,15 @@ pub fn retime(p: &Puzzle, sol: &Solution) -> Result<Retimed, Skip> {
         for (i, &c) in arm.tape.iter().enumerate() { if c != b'O' { row[i] = ops.len() as i32; ops.push((a, i)); } }
         op_of.push(row);
     }
-    if ops.is_empty() { return Err(Skip::NoSteadyWindow); }
-    if ops.len() > MAX_OPS { return Err(Skip::TooLarge); }
-    // run past the start-up and record two loops of steady state
-    let max_start = rt.arms.iter().filter(|a| !a.tape.is_empty()).map(|a| a.start as u32).max().unwrap_or(0);
-    let t0 = max_start + p0 as u32;
-    let t1 = t0 + 2 * p0 as u32;
+    if ops.is_empty() { return Err(Skip::Unfinished); }
+    if ops.len() > max_ops { return Err(Skip::TooLarge); }
+    // record the whole run, from the empty board to the last product: Sum needs nothing beyond it, and every order
+    // that start-up, growing polymer chains or waste piles impose is then in the graph
     let mut st = State::new(&rt, false, false);
     st.trace = Some(Box::default());
-    while st.cycle < t1 && st.err.is_none() { st.step(&rt, None); }
-    let end = if st.err.is_some() { st.cycle.saturating_sub(1) } else { t1 };
-    if end < t0 + p0 as u32 { return Err(Skip::NoSteadyWindow); }
-    let mut touches = *st.trace.take().unwrap();
-    touches.retain(|t| t.cycle >= t0 && t.cycle < end);
+    while !st.done && st.err.is_none() && st.cycle < MAX_CYCLES { st.step(&rt, None); }
+    if !st.done { return Err(Skip::Unfinished); }
+    let touches = *st.trace.take().unwrap();
     // resources: every hex, plus one per glyph, input and output for the hexes it watches
     let mut watch: FxHashMap<u32, u32> = FxHashMap::default();
     let mut nres = 0u32;
