@@ -71,7 +71,7 @@ DESIGN_SEEDS = 8  # tasks per puzzle whose episodes place their own parts
 DESIGN_SHARE = 0.25  # of self-play attempts
 EVAL_DESIGN_SEEDS = 4
 EVAL_RICH_LAYOUTS = 4
-EVAL_MAX_LEN = 256  # evaluations must stay cheap and comparable while self-play's limit grows
+EVAL_MAX_LEN = 256  # exams always run to this limit, whatever self-play is at, so that two exams compare
 RICH_SEED, RICH_PUZZLES, RICH_HOLDOUT_EVERY = 1, 2448, 50  # every 50th is held out, across all difficulties
 RICH_SHARE, RICH_STRETCH = 0.3, 3.0
 LOOKAHEAD_MIN_GAIN = 0.03  # progress (difficulty ceiling + solve rate) that counts as not stalled
@@ -1053,7 +1053,7 @@ class Trainer:
                 tasks += self.eval_solver_tasks.get(pid, [])
             best: dict[str, dict] = {}
             if tasks:
-                sp = om.SelfPlay(self.lib, tasks, min(EVAL_ENVS, len(tasks)), sims=sims, max_len=min(self.sp_len, EVAL_MAX_LEN), threads=self.threads, one_pass=True)
+                sp = om.SelfPlay(self.lib, tasks, min(EVAL_ENVS, len(tasks)), sims=sims, max_len=EVAL_MAX_LEN, threads=self.threads, one_pass=True)
                 while not self.quit:
                     if self.tests_wanted.get(tid, {}).get("status") == "stopping":
                         stopped = True
@@ -1094,7 +1094,7 @@ class Trainer:
         if not tasks:
             return best, solved
         self.eval_state.update({"pass": label, "pass_no": self.eval_state.get("pass_no", 0) + 1, "done": 0, "total": len(tasks)})
-        sp = om.SelfPlay(self.lib, tasks, min(EVAL_ENVS, len(tasks)), sims=sims, max_len=min(self.sp_len, EVAL_MAX_LEN), threads=max(1, self.threads // 2), one_pass=True)
+        sp = om.SelfPlay(self.lib, tasks, min(EVAL_ENVS, len(tasks)), sims=sims, max_len=EVAL_MAX_LEN, threads=max(1, self.threads // 2), one_pass=True)
         t0, decisions, spared, flagged, flagged_won = now(), 0, 0, 0, 0
         while not self.quit:
             n = sp.advance()
