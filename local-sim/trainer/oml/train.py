@@ -300,9 +300,9 @@ class Trainer:
         names = [n for n in lib.task_names("lbdemo:") if n.split(":", 1)[1].rsplit(":", 1)[0] not in self.holdout_lb]
         names += lib.task_names("solver:") + lib.task_names("result:")
         per = a.layouts_per_puzzle
-        names += lib.make_layouts_many(self.train_gen, per, 1, self.threads, WIDE_LAYOUTS)
-        names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads, WIDE_LAYOUTS)
-        names += lib.make_layouts_many(self.train_rich, per, 70_000, self.threads, WIDE_LAYOUTS)
+        names += lib.make_layouts_many(self.train_gen, per, 1, self.threads, self.wide_share())
+        names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads, self.wide_share())
+        names += lib.make_layouts_many(self.train_rich, per, 70_000, self.threads, self.wide_share())
         names += lib.add_design_tasks(self.train_gen + self.train_lb + self.train_rich, DESIGN_SEEDS, 1)
         self.sp_tasks = sorted(set(names))
         self.task_pid = {n: json.loads(lib.task_json(n))["puzzle"] for n in self.sp_tasks}
@@ -326,8 +326,7 @@ class Trainer:
             model.load_state_dict(old.state_dict())
         self.size = size
         self.model = model
-        self.opt = torch.optim.AdamW([p for n, p in model.named_parameters() if not n.startswith("lay_")], lr=self.lr(), weight_decay=0.01, betas=(0.9, 0.95))
-        self.lay_opt = torch.optim.AdamW([p for n, p in model.named_parameters() if n.startswith("lay_")], lr=3e-4, weight_decay=0.05)
+        self.new_optimizers()
         self.infer_model = self.inference_copy(model)
         self.eval_model = self.inference_copy(model)
         self.weights_version += 1
@@ -358,6 +357,12 @@ class Trainer:
             torch.compiler.set_stance("eager_on_recompile")  # a compile in the running process deadlocked every thread
             self.log(f"networks compiled in {now() - t:.0f}s")
 
+    def new_optimizers(self):
+        """Fresh moments: another run's would push newly loaded weights a full step in that run's direction."""
+        model = self.model
+        self.opt = torch.optim.AdamW([p for n, p in model.named_parameters() if not n.startswith("lay_")], lr=self.lr(), weight_decay=0.01, betas=(0.9, 0.95))
+        self.lay_opt = torch.optim.AdamW([p for n, p in model.named_parameters() if n.startswith("lay_")], lr=3e-4, weight_decay=0.05)
+
     def inference_copy(self, model):
         m = copy.deepcopy(model).to(self.dev_inf).eval()
         return m.for_inference() if self.dev_inf.type == "cuda" else m
@@ -370,6 +375,9 @@ class Trainer:
         self.log(f"inference check: padded batch against one by one: logit gap {gap:.4f}, {moved:.0%} of moves changed")
         if gap > PADDING_GAP:
             raise RuntimeError(f"compiled inference is wrong on padded batches: logit gap {gap:.3f}")
+
+    def wide_share(self):
+        return float(self.settings["selfplay"].get("wide_layouts", WIDE_LAYOUTS))
 
     def lr(self):
         g = "imitation" if self.stage == "imitation" else "selfplay"
@@ -407,11 +415,12 @@ class Trainer:
         if d.get("size") != self.size:
             self.a.size = d["size"]
             self.build_model(keep_weights=False)
-        with self.lock:
+        with self.lock:  # the learner sets its rate and steps under this lock, so it never mixes two runs
             self.model.load_state_dict(d["model"])
             self.weights_version += 1
-        self.step = int(d.get("step", 0))
-        self.stage_step0 = self.step
+            self.step = int(d.get("step", 0))
+            self.stage_step0 = self.step
+            self.new_optimizers()
         auto = d.get("auto") or {}
         self.cur_hi, self.auto_sims, self.la_best = auto.get("ceiling"), auto.get("lookaheads"), auto.get("progress")
         self.sp_len = max(self.sp_len, auto.get("length") or 0)
@@ -568,8 +577,6 @@ class Trainer:
             b = batch_tensors(s, self.max_tok, self.S, self.A, self.dev_learn)
             self.batch_shape["learner"] = {"n": b["b"], "longest": b["toks"].shape[1], "mean_tokens": round(b["ntok"].float().mean().item(), 1)}
             t = self.tick("learner.to_gpu", t)
-            for g in self.opt.param_groups:
-                g["lr"] = self.lr()
             self.learner_state = "training"
             # micro-batches of similar length, each padded only to its own longest
             order = b["ntok"].argsort()
@@ -578,6 +585,8 @@ class Trainer:
             micro = min(self.micro or math.ceil(b["b"] / LENGTH_BUCKETS), b["b"])
             with self.lock:
                 t = self.tick("learner.lock_wait", t)
+                for g in self.opt.param_groups:
+                    g["lr"] = self.lr()
                 self.model.train()
                 self.opt.zero_grad(set_to_none=True)
                 pls, vls, accs = [], [], []
@@ -713,7 +722,7 @@ class Trainer:
         self.layout_round += 1
         scored = self.scorer_ready(self.infer_model)
         new = collections.defaultdict(list)
-        for n in self.lib.make_layouts_many(list(spots), SCORER_POOL if scored else self.a.layouts_per_puzzle, 2_000_000 + 10_000 * self.layout_round, self.threads, WIDE_LAYOUTS):
+        for n in self.lib.make_layouts_many(list(spots), SCORER_POOL if scored else self.a.layouts_per_puzzle, 2_000_000 + 10_000 * self.layout_round, self.threads, self.wide_share()):
             new[n[len("layout:"):].rsplit(":", 1)[0]].append(n)
         all_new = [n for v in new.values() for n in v]
         if scored:  # half stay random: the network must not forget other layouts, and the scorer needs them too
@@ -1242,6 +1251,10 @@ class Trainer:
             return
         if ans["run"] != self.run:
             self.log(f"run {ans['run']} ({ans.get('name')})")
+            self.restarting = True  # learner and actor stand still until the new run's weights are in
+            t = now()
+            while not self.learner_state.startswith(("idle", "waiting", "starting")) and now() - t < 60:
+                time.sleep(0.05)
             self.run, self.run_name = ans["run"], ans.get("name")
             om.set_teacher(bool((ans.get("settings") or self.settings)["common"].get("teacher", False)))
             self.ckpt_n = 0
@@ -1260,13 +1273,10 @@ class Trainer:
                 self.load_checkpoint(par["run"], par["checkpoint"])
                 self.auto_sims, self.la_best = None, None  # a branch judges its own progress from the setting
             else:  # from scratch: new weights of the run's size, imitation first
-                self.restarting = True
-                time.sleep(0.5)
                 self.a.size = None
                 with self.lock:
                     self.build_model(keep_weights=False)
                 self.cur_hi, self.auto_sims, self.la_best, self.sp_len = None, None, None, self.a.selfplay_max_len
-                self.restarting = False
             self.stage = ans.get("stage", self.stage)
             self.stage_step0 = self.step
             self.sp_dirty = True
@@ -1274,6 +1284,7 @@ class Trainer:
             self.promoted = ans.get("promoted")
             if ans.get("restart_pending"):
                 self.outbox["restarted"] = True  # a fresh start already uses every current setting
+            self.restarting = False
         if ans.get("stage") and ans["stage"] != self.stage:
             self.switch_stage(ans["stage"])
         if ans.get("status") and ans["status"] != self.status:
@@ -1459,7 +1470,7 @@ def main(argv=None):
     p.add_argument("--threads", type=int, default=0, help="CPU threads for the simulator (default: cores - 1)")
     p.add_argument("--n-envs", type=int, default=0, help="parallel self-play searches")
     p.add_argument("--max-tok", type=int, default=0)
-    p.add_argument("--max-len", type=int, default=4096, help="longest demonstration (cycles)")
+    p.add_argument("--max-len", type=int, default=96, help="longest demonstration (cycles): 4096 cost about 15 of 55 solved exam attempts, see docs/PARITY.md")
     p.add_argument("--selfplay-max-len", type=int, default=96, help="longest self-play program at the start (cycles), see auto_length")
     p.add_argument("--gen-seeds", type=int, default=0)
     p.add_argument("--layouts-per-puzzle", type=int, default=8)

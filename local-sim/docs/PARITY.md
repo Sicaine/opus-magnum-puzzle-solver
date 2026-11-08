@@ -10,7 +10,7 @@ other side gets, and speed is critical. This file tracks that. A row is done whe
 | All glyphs, both wheels, halt | Yes | Environment and tokens yes, wheels only as demos | Check every part in self-play |
 | Polymers | `pipeline@1-3` | In demos and self-play, design tasks included. 8 in the rich held-out test | Measure |
 | Puzzle mix | Solves the same puzzles | `generate_rich`: 2,400 for training, 48 held out, shaped like the leaderboard. Pipeline solves 45 of the 48, polymers 7 of 8 | Beat that bar. Adversary aimed at weak spots is not built |
-| Long programs | Up to 30,000 cycles | Demos 4,096. Self-play 96, grows by itself to 4,096, known machines up to 256 | Measure |
+| Long programs | Up to 30,000 cycles | Demos 96 cycles: at 4,096 the network lost about 15 of 55 solved exam attempts. Self-play 96, grows by itself to 4,096, known machines up to 256 | Bring long demos back with a small share |
 | Multi-atom reagents kept whole, fragments | Pipeline | Only if the network finds it | P3 |
 | Move a molecule to a pose | Pipeline's search | One instruction at a time | P3: macro actions |
 | Regrip | Pipeline, `evolution@4+` | Only by instruction | P3 |
@@ -43,6 +43,14 @@ Each step ends with the frozen held-out test, and with omsim on any new kind of 
   construction steps, so every puzzle Pipeline solves becomes reachable for the network.
 - **P5 Edit actions.** Evolution's operators as moves the network chooses.
 - **P6 Back to classical.** Scorer and policy in the classical runners, `neural@1` in the race.
+
+## Measuring
+
+The fixed test is the exam's 384 sampled layouts: 64 look-aheads, 256 cycles, solved attempts counted
+(`.cache/bench/old_exam.py <run>/<ckpt>`, about 6 minutes). Healthy run-6 and run-7 checkpoints solve 53 to 60.
+Every restart costs a lot: from R7·6 (55), 2,000 steps later the code of 7 Nov 02:28 solves 43, current code 35,
+current code with 4,096-cycle demos 20. It recovers with training (R12: 27, 32, then 41 at 16,000 steps). Replay is
+rebuilt at every start and self-play history is lost; keeping it is the next fix to try.
 
 ## Done means
 
