@@ -5,6 +5,9 @@ designed against the simulator (`om-core/src/sim.rs`) and omsim's source (`data/
 `reports/New Opus Magnum solver approach.md` and `reports/Opus Magnum optimization strategy.md`. Nothing is built.
 Numbers marked *estimate* are not measured.
 
+The build follows `FOUNDRY_CHECKLIST.md`. It lists every item from the simulator, omsim, both file formats, the code
+foundry plugs into, the lessons and `OPTIMIZATIONS.md`, each with the part of this plan that covers it.
+
 ## Scope
 
 Every puzzle the project scores by Sum (cost + cycles + area):
@@ -89,6 +92,7 @@ must follow them exactly, and the simulator remains the judge.
 | Wheels | Grip permanently, never grab or drop, rotate like arms. Their atoms collide like any atom |
 | Two grippers on one molecule | It must move identically under both, or not at all. A still arm holding a moving atom fails |
 | Period | The longest non-halting tape. Shorter tapes idle to it; `start` delays only the first loop; halting tapes play once |
+| Permissions (omsim `decode.c`, not checked by our simulator) | Parts: arm1 bit 0; arm2, arm3, arm6 and the equilibrium glyph bit 1; piston 2; track 3; bonder 8, multi-bonder 10, triplex 11, unbonder 9, glyphs 12–21, Van Berlo 28, Ravari 29. Instructions: rotate and drop 22, grab 23, reset 24, repeat and explicit no-op 25, pivot 26, extend 2, track move 3. Among the 224: pivot forbidden in 1, multi-gripper arms in 1, piston in 2, track in 2 |
 
 ### R: exact recipe
 
@@ -226,6 +230,10 @@ by some sequence of moves, which the completeness argument below needs.
   these marks, so it does not depend on order and comes out exact.
 - Words are computed once per arm frame, rotated or translated by table, and cached across puzzles in a sharded
   global map.
+- **Permissions.** Words use only the instructions the puzzle allows (the Permissions row above): no pivot words where
+  bit 26 is off, and so on. Seats use only allowed arms. Since our simulator does not check permissions, V checks every
+  part and instruction against the puzzle's bits before `Base::record`. That catches omsim's "disabled in the puzzle
+  file" rejection before it can happen.
 
 **Variables:** per arm, the cyclic order of its transfers, one word per transfer and per return, the blanks between
 them, and a phase. Wheels: one rotation word per needed spin.
