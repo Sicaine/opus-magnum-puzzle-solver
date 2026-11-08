@@ -102,6 +102,8 @@ struct Plant {
     why: &'static str,
     /// bonds the move may make when it arrives
     bonds: u32,
+    /// when set, every top-level move as (board before it, the move, where its cycles start on the tape)
+    log: Option<Vec<(State, Move, usize)>>,
 }
 
 impl Plant {
@@ -113,7 +115,7 @@ impl Plant {
         for i in &sol.inputs { for a in &p.reagents[i.idx].atoms { elements[a.el as usize] += 1; } }
         let rec = an.recipe.as_ref()?;
         let allowed = rt.glyphs.iter().map(|g| g.kind).filter(|&g| rec.count(g) > 0).collect();
-        Some(Plant { rt, fragments, st, tape: vec![], arm: 0, reach, hand, buffers, allowed, elements, reserved: FxHashSet::default(), nodes: 0, why: "", bonds: 0 })
+        Some(Plant { rt, fragments, st, tape: vec![], arm: 0, reach, hand, buffers, allowed, elements, reserved: FxHashSet::default(), nodes: 0, why: "", bonds: 0, log: None })
     }
     fn fail<T>(&mut self, why: &'static str) -> Option<T> { self.why = why; None }
     fn slot(&self, id: u32) -> Option<u32> { self.st.alive_atoms().find(|(_, a)| a.id == id).map(|(s, _)| s) }
@@ -136,6 +138,7 @@ impl Plant {
             self.arm = arm;
             let n = self.step(&self.st, b'a');
             if n.err.is_some() { self.why = "wheel blocked"; return false; }
+            if let Some(l) = &mut self.log { l.push((self.st.clone(), Move::Turn(arm as u8), self.tape.len())); }
             self.commit(b"a");
             self.st = n;
         }
@@ -187,6 +190,8 @@ impl Plant {
         }
         found
     }
+    /// Moves undone by a step back to tape position `at`.
+    fn forget(&mut self, at: usize) { if let Some(l) = &mut self.log { l.retain(|m| m.2 < at); } }
     fn commit(&mut self, acts: &[u8]) { let a = self.arm as u8; self.tape.extend(acts.iter().map(|&c| (a, c))); }
     /// The board without its arms, to tell whether a round left it as it started.
     fn board(st: &State) -> Vec<(i32, i32, u8, u8, u32)> {
@@ -219,6 +224,12 @@ impl Plant {
     /// Move a molecule so each of its atoms lands on its hex, and let go. Atoms can pass from piston to piston.
     fn place(&mut self, target: &Pose) -> bool {
         if target.iter().all(|&(id, h)| self.pos(id) == Some(h)) { return true; }
+        let before = self.log.is_some().then(|| (self.st.clone(), self.tape.len()));
+        let ok = self.place_now(target);
+        if let (true, Some((st, at)), Some(l)) = (ok, before, self.log.as_mut()) { l.push((st, Move::Place(target.clone()), at)); }
+        ok
+    }
+    fn place_now(&mut self, target: &Pose) -> bool {
         let ids: Vec<u32> = target.iter().map(|t| t.0).collect();
         if target.iter().any(|&(_, h)| self.id_at(h).map_or(false, |x| !ids.contains(&x))) { self.why = "target taken"; return false; }
         self.why = "target out of reach";
@@ -446,9 +457,9 @@ impl Plant {
             let save = (self.st.clone(), self.tape.len());
             let single = |s: &mut Self, t: &Pose, last: bool| { s.bonds = last as u32; let ok = s.place(t); s.bonds = 0; ok };
             if single(self, &pose, joined) && (joined || single(self, &new, true)) { return true; }
-            self.st = save.0.clone(); self.tape.truncate(save.1);
+            self.st = save.0.clone(); self.tape.truncate(save.1); self.forget(save.1);
             if !joined && single(self, &new, false) && single(self, &pose, true) { return true; }
-            self.st = save.0; self.tape.truncate(save.1);
+            self.st = save.0; self.tape.truncate(save.1); self.forget(save.1);
         }
         self.why = "cannot bond";
         false
@@ -881,4 +892,115 @@ impl Solver for Squeezed {
     fn base_mut(&mut self) -> &mut Base { &mut self.build.base }
     fn seed(&mut self, sol: &Solution) { self.evo.seed(sol); }
     fn progress(&self) -> serde_json::Value { serde_json::json!({ "build": self.build.progress(), "evolution": self.evo.progress() }) }
+}
+
+// ---------------------------------------------------------------- moves for the network (docs/P3.md)
+
+/// One construction step: carry a molecule to a pose, or turn a wheel one step.
+#[derive(Clone, Debug)]
+pub enum Move { Place(Pose), Turn(u8) }
+
+/// A carry the network can be offered: atom `x` of its molecule onto `cell`, the molecule turned by `turn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Carry { pub x: u32, pub cell: Hex, pub turn: u8 }
+
+impl Plant {
+    /// Molecules nothing holds, as atom ids; wheel atoms are not carried.
+    fn loose_molecules(&self) -> Vec<Vec<u32>> {
+        let mut seen = FxHashSet::default();
+        let mut out = vec![];
+        for (s, a) in self.st.alive_atoms() {
+            if a.wheel || seen.contains(&s) { continue; }
+            let c = self.st.component(s);
+            seen.extend(c.iter().copied());
+            if c.iter().any(|&x| self.st.atoms[x as usize].g != 0 || self.st.atoms[x as usize].wheel) { continue; }
+            out.push(c.into_iter().map(|x| self.st.atoms[x as usize].id).collect());
+        }
+        out
+    }
+    /// Cells worth carrying an atom to: glyph cells, buffers and output cells.
+    fn target_cells(&self) -> Vec<Hex> {
+        let mut c: Vec<Hex> = self.rt.glyphs.iter().flat_map(|g| g.cells.iter().copied()).collect();
+        c.extend(self.buffers.iter().copied());
+        for o in &self.rt.outputs { c.extend(o.cells.iter().map(|x| (x.u, x.v))); }
+        let mut seen = FxHashSet::default();
+        c.retain(|h| seen.insert(*h));
+        c
+    }
+    /// The pose of `mol` with atom `x` on `cell`, turned by `turn` about `x`.
+    fn carry_pose(&self, mol: &[u32], c: Carry) -> Option<Pose> {
+        let px = self.pos(c.x)?;
+        mol.iter().map(|&id| { let h = self.pos(id)?; let (u, v) = rot_hex(h.0 - px.0, h.1 - px.1, c.turn as i32); Some((id, (c.cell.0 + u, c.cell.1 + v))) }).collect()
+    }
+    /// Every carry whose pose lands on free cells and moves something: the offers before the search checks them.
+    fn carries(&self) -> Vec<(Carry, Pose)> {
+        let cells = self.target_cells();
+        let mut out = vec![];
+        for mol in self.loose_molecules() {
+            let turns = if mol.len() == 1 { 1 } else { 6 };
+            for &x in &mol {
+                for &cell in &cells {
+                    for turn in 0..turns {
+                        let c = Carry { x, cell, turn };
+                        let Some(pose) = self.carry_pose(&mol, c) else { continue };
+                        if pose.iter().all(|&(id, h)| self.pos(id) == Some(h)) { continue; }
+                        if pose.iter().any(|&(_, h)| self.id_at(h).map_or(false, |o| !mol.contains(&o))) { continue; }
+                        out.push((c, pose));
+                    }
+                }
+            }
+        }
+        out
+    }
+    /// Carry out a move from the current board; the board and tape are left as they were when it fails.
+    fn try_carry(&mut self, pose: &Pose) -> bool {
+        let save = (self.st.clone(), self.tape.len());
+        self.bonds = 6;
+        let ok = self.place_now(pose);
+        self.bonds = 0;
+        if !ok { self.st = save.0; self.tape.truncate(save.1); }
+        ok
+    }
+}
+
+/// Stage A of docs/P3.md on one puzzle: Pipeline builds a machine with its moves logged; at every logged move the
+/// offers are listed, the move is looked for among them, and the search checks up to `check` offers.
+pub fn survey_moves(p: &Puzzle, seed: u32, tries: u32, check: usize) -> serde_json::Value {
+    let an = analysis(p);
+    let mut rng = Rng::new(seed.max(1));
+    for t in 0..tries {
+        let Some((sol, buffers, fragments, hand)) = lay_out(p, &an, &mut rng, 0, 0) else { continue };
+        let Some(mut plant) = Plant::new(p, &an, &sol, buffers, fragments, hand) else { continue };
+        plant.log = Some(vec![]);
+        let mut brng = Rng::new(rng.int(1 << 30) as u32 + 1);
+        let wanted = an.recipe.as_ref().map_or(vec![1; p.products.len()], |r| r.product_counts.clone());
+        let order: Vec<usize> = (0..plant.rt.outputs.len()).flat_map(|o| vec![o; wanted.get(plant.rt.outputs[o].idx).copied().unwrap_or(1).max(1) as usize]).collect();
+        // one round: every product once
+        if !order.iter().all(|&o| plant.build(o, &mut brng).is_some()) { continue; }
+        let log = plant.log.take().unwrap_or_default();
+        let (mut found, mut places, mut turns, mut offers, mut checked, mut passed, mut nodes) = (0, 0, 0, 0usize, 0usize, 0usize, 0usize);
+        let mut misses: Vec<String> = vec![];
+        let t0 = std::time::Instant::now();
+        for (st, mv, _) in &log {
+            let Move::Place(pose) = mv else { turns += 1; continue };
+            places += 1;
+            plant.st = st.clone();
+            let cs = plant.carries();
+            offers += cs.len();
+            let want: FxHashMap<u32, Hex> = pose.iter().copied().collect();
+            // the move is offered when some carry moves its atoms where it does (the rest of the molecule may differ)
+            if cs.iter().any(|(_, q)| want.iter().all(|(id, h)| q.iter().any(|(i, g)| i == id && g == h))) { found += 1; } else if misses.len() < 3 { misses.push(format!("{pose:?}")); }
+            let n0 = plant.nodes;
+            for (_, q) in cs.iter().take(check) {
+                checked += 1;
+                plant.st = st.clone();
+                plant.tape.clear();
+                if plant.try_carry(q) { passed += 1; }
+            }
+            nodes += plant.nodes - n0;
+        }
+        return serde_json::json!({ "puzzle": p.id, "try": t, "places": places, "turns": turns, "found": found, "offers_mean": offers as f64 / places.max(1) as f64,
+            "checked": checked, "passed": passed, "ms_per_check": t0.elapsed().as_secs_f64() * 1e3 / checked.max(1) as f64, "nodes_per_check": nodes / checked.max(1), "misses": misses });
+    }
+    serde_json::json!({ "puzzle": p.id, "built": false })
 }
