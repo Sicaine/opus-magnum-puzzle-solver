@@ -106,6 +106,9 @@ must follow them exactly, and the simulator remains the judge.
 - **Method:** branch and bound in Rust over small integers, ordered by the cost of the glyphs needed, with the
   current `balance` result as the first incumbent. It is exact: no `searches` budget.
 - **Output:** a ranked list of recipes, not one, because the cheapest recipe is not always the fastest machine.
+- **One recipe loop is one iteration** of the schedule. A loop may make several products, of several kinds, from
+  reagent counts that are not multiples of one product: m per product comes from here.
+- Each recipe is also converted to the existing `Recipe` struct for the embedded `Evo3`, whose `rate_floor` reads it.
 
 ### B: bounds (microseconds, used everywhere)
 
@@ -136,7 +139,8 @@ Two embedded engines, chosen so that no work is done twice:
   with R's recipe. The embedded Planner and Width keep the generic one and simply idle on polymers.
 - **Grow (new):** compact hub clusters around the recipe's glyphs, built from a station library of hub arm1, arm2
   shuttle, arm6 spinner, piston push and two arms per input. Seat priors favour plain arms over pistons (pistons are 37 % of sampled arms but 0.3 % of record arms).
-  Placements are mined from non-held-out records:
+  Placements are mined from non-held-out records. Held out means the trainer's rules, ported to Rust: a leaderboard
+  puzzle whose id's character codes sum to a multiple of 5 (`is_holdout_lb`), and every 50th rich puzzle. Placements:
   relative positions of arm, glyph and input per recipe step, as counts by canonical shape.
 - **Records (optional, flag):** the leaderboard's own record machine as a seed, for runs that aim at the leaderboard
   itself. Off for honest held-out tests.
@@ -153,8 +157,12 @@ cell is the one grabbed there next.
 - **From a machine (any seed or elite):** run it with events on, and cut every grab…drop of every gripper of every
   arm into transfers. This generalises Evolution's `trace` to multi-gripper arms, wheels and pistons on tracks. A
   carry whose molecule changes on the way is split at the event.
-- **From a recipe:** Pipeline's plan (which atom goes to which glyph, where it sits in the product) becomes transfers
-  between station cells instead of track rides.
+- **From a recipe (T-plan, foundry's own):** a planner that turns R's recipe into transfers between station ports.
+  It decides which reagent fragment fills which product slot (`embed`), which conversion chain each atom takes
+  (`reactions`), and at which glyph each bond forms. It reuses those two functions but **not** Pipeline's layout code
+  (`lay_out`, `Plant`), which needs a track and a piston and a recipe Pipeline itself found. That matters: the 32
+  puzzles with no machine today have no seed, so Grow, R and T-plan must reach them alone. That covers the 5 balance
+  puzzles, the 2 forbidden-bonder puzzles, the no-track and no-piston puzzles, and the polymers Pipeline misses.
 - **Persistent molecules:** a polymer chain, a molecule held across iterations, or a buffer stock become recurrence
   edges with iteration distance 1.
 - **Polymer chains grow.** A growing chain's sweep differs every iteration, so its masks are not periodic. The chain is
@@ -245,7 +253,8 @@ period is too long; P ≤ 64 takes a fast two-word path:
 |---|---|
 | Cells | At most one atom or base per cell per half-tick. Static parts, resting atoms, inputs (occupied except while their atom is carried off, refilled at the end of that half-cycle) and conversion outputs (from the tick they appear) count |
 | Moving against moving | Two moving atoms at the same half-tick conflict if their touched cells intersect. That is conservative: it never accepts a collision. When it rejects, the exact pairwise check (the simulator's own sample points, stored with the word) decides, so no valid near-miss is lost |
-| Glyph cells | Only the intended rest at the intended tick; bonder and triplex cells checked as pairs, since a bonder bonds any two atoms |
+| Glyph cells | Only the intended rest at the intended tick. Bonder and triplex cells are checked as pairs, since a bonder bonds any two atoms, including two atoms *of the same molecule* that were not meant to be bonded |
+| Meets | A reaction with several inputs needs them all present at once: a bond, projection's quicksilver and metal, purification's two metals, animismus' two salts, unification's four atoms, duplication's pair. Each such event is a meet constraint: every input's presence interval on its glyph cell includes the event's half-tick, with the free-or-held rule of that glyph. After a bond the two molecules are one, and later transfers hold the merged shape |
 | Grabs | Every gripper of the arm grabs whatever is under it (`grab_phase`), so the other grippers' cells must be empty |
 | Holds | Two arms holding one molecule move identically or not at all |
 | Hand-offs | Two kinds. Put down: drop before grab on the shared cell, the resting interval occupies it, and it fits before the next delivery. Direct, in the air: the receiving gripper grabs in the same tick the giver releases. `grab_phase` applies both before anything moves, in either arm order, so it costs no tick. Records use it constantly |
@@ -305,6 +314,9 @@ Every improvement goes back to the archive.
   more arms is still worse on Sum.
 - **Fixpoint:** every new elite is traced again by T, so a machine improved by L gets a new exact schedule and a new
   topology search around it.
+- **Restored machines:** when the race restarts it hands a runner its saved best through `adopt()`. Foundry's
+  `adopt()` puts that machine into the archive and into T, as `Evo3`'s `adopt` does, instead of only setting
+  `Base.best`.
 
 ### P: portfolio controller
 
@@ -388,6 +400,7 @@ Every improvement goes back to the archive.
 | T transfers (multi-gripper, wheels, tracks, persistent molecules) | `solvers/foundry/transfer.rs` | 500 |
 | Motion library and the `motion_phase` hook | `solvers/foundry/motion.rs`, `sim.rs` | 500 |
 | G topology search, all moves, LNS, Grow and station mining | `solvers/foundry/topology.rs`, `stations.rs` | 1,100 |
+| T-plan: transfers from R's recipe, independent of Pipeline's layout | `solvers/foundry/plan.rs` | 400 |
 | X ring-mask scheduler | `solvers/foundry/schedule.rs` | 700 |
 | F finite horizon | `solvers/foundry/finite.rs` | 350 |
 | V steady-state cut-off | `sim.rs` | 150 |
@@ -395,12 +408,17 @@ Every improvement goes back to the archive.
 | Topology ranker | `solvers/foundry/rank.rs` | 200 |
 | `om-py` exposure | `om-py/src/lib.rs` | 150 |
 
-About 5,200 lines of Rust, about 5,500 with the refinements. The runner appears in the Race tab next to Planner,
+About 5,900 lines of Rust with the refinements and T-plan. The runner appears in the Race tab next to Planner,
 Evolution, Width and Pipeline.
 
 **Small changes to existing files:** `reactions` and `embed` in `pipeline.rs` become `pub(crate)`. `RUNNERS` and
 `make_solver` get the entry `("foundry@1", "Foundry: ...")`. The sampling hook in `motion_phase` is an `Option` that is
 `None` for every other caller.
+- **`write_solution` writes a shared track once.** Today it writes one `track` part per arm that has a track, so two
+  arms on one track would export two overlapping tracks. No machine shares a track today, so nothing that exists
+  changes.
+- **No rule changes,** so the browser engine (`src/engine.js`) needs none. The project rule is that rule changes go
+  into both simulators.
 
 **Build order**, so every layer already pays when the one after it is weak:
 1. B, T, motion library, X, F, V: *reschedule* every seed machine exactly on its own layout. That alone is a

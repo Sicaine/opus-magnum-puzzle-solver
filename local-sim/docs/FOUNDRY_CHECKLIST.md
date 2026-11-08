@@ -40,6 +40,8 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | `outputs[]`: exactly one per product, any position and rotation | G (move or turn an output) | [ ] |
 | `spare_track` (costs and takes room; records only) | Cost in B; foundry never adds it | [ ] |
 | Export: `files.rs` writes concrete instructions and `B`; no reset or repeat needed | V, store | [ ] |
+| Export: a shared track written once, not once per arm (`write_solution` today writes one per arm) | Small changes | [ ] |
+| Export: polymer outputs as `out-rep`, others as `out-std` (already in `write_solution`) | V | [ ] |
 
 ## 3. Legality checks (`compile` in `sim.rs`; omsim `decode.c`)
 
@@ -68,6 +70,8 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | Outputs consumed when matching exactly with nothing held | Rule table; F (drop at output) | [ ] |
 | Polymer output matching (`Polymer::matches`, count grows) | T lane, X recurrence | [ ] |
 | Each glyph's half, held or free inputs, wheel atoms, produced atoms | Rule table; X glyph cells and produced-cell masks | [ ] |
+| Reactions with several inputs need them present together (meets) | X meets | [ ] |
+| A bonder bonds any two atoms on its cells, two of one molecule too | X glyph cells | [ ] |
 | Wheels: permanent grip, no grab or drop, atoms collide | Rule table; motion words for wheels | [ ] |
 | Unbonding breaks a molecule's links | T (never unbond a linked molecule before use) | [ ] |
 | Area: parts, gripper and base cells every half, long-arm swings, moving atoms | Motion library (area by `mark`) | [ ] |
@@ -87,6 +91,9 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | Sampling hook in `motion_phase` as an `Option`, `None` for every other caller | Motion library | [ ] |
 | Steady-state cut-off only inside foundry; off for polymers; `Base::record` uses plain `evaluate` | V | [ ] |
 | Race: `pool.rs` lists, creates and seeds it; Race tab shows `progress` | Verified table | [ ] |
+| `adopt()` feeds restored machines into the archive and T | A | [ ] |
+| R's recipe also as the existing `Recipe` struct for `Evo3`'s `rate_floor` | R | [ ] |
+| Browser engine untouched (no rule change) | Small changes | n/a |
 | `oml.budget` and `om-py` `solve` run it | Verified table | [ ] |
 | Store: results file → `tools/save_progress.py` → `results/` | P | [ ] |
 | omsim gate through `oml.budget publish` | Correctness | [ ] |
@@ -109,7 +116,7 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | Wall-clock deadlines make reruns differ 10–20 % | P determinism in foundry's own stages | [ ] |
 | Pistons are over-sampled (37 % against 0.3 % in records) | S seat priors | [ ] |
 | Record cost is half the Sum: do not buy arms freely | B Sum bound, arm pricing | [ ] |
-| Held-out puzzles stay out of mined priors and record seeds in honest tests | S (records flag, mining excludes held-out) | [ ] |
+| Held-out puzzles stay out of mined priors and record seeds in honest tests | S: trainer's rules ported (`is_holdout_lb`: id character sum % 5 == 0; every 50th rich puzzle) | [ ] |
 
 ## 7. `OPTIMIZATIONS.md`, every item
 
@@ -183,12 +190,29 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | Beam restarts with growing width | G | [ ] |
 | R exact, without a search budget | R | [ ] |
 
-## 10. Build order (each step pays before the next)
+## 10. Internal dependencies (every stage's input has a provider for every puzzle in scope)
+
+| Stage | Needs | Provided by, also when no seed exists |
+|---|---|---|
+| R | Puzzle, permissions | The puzzle |
+| B | Recipe, transfers, motion words | R, T, motion library |
+| T | A machine **or** a recipe | Seeds and elites, **or** T-plan from R (no Pipeline needed) |
+| G | Transfers, recipe, bounds, station priors | T, R, B, mining (held-out excluded) |
+| X | A topology with stations, transfers and words | G, motion library |
+| F | A modulo schedule (or none: finite mode from scratch) | X |
+| V | A `Solution` | X, F, L |
+| L | Elites, foundry's analysis | A; `Base.an` replaced |
+| A | Machines | V, seeds, `adopt()` |
+| P | Gains per stage, bounds | All stages' counters, B |
+
+The 32 puzzles without a machine today depend on the right-hand column's second half: R → T-plan → G (Grow) → X.
+
+## 11. Build order (each step pays before the next)
 
 | Step | Contents | Built |
 |---:|---|---|
 | 1 | B, T, motion library with hook and permissions, X (both modes), F, V; reschedule every seed machine | [ ] |
-| 2 | R, G with all moves, Benders feedback, exact assignment, LNS | [ ] |
+| 2 | R, T-plan, G with all moves, Benders feedback, exact assignment, LNS | [ ] |
 | 3 | Grow, station mining, records flag | [ ] |
 | 4 | L with embedded `Evo3`, A, P with flat stop and heartbeat, ranker, `om-py` exposure | [ ] |
 | 5 | Registry entry; appears in the Race tab; one commit per step | [ ] |
