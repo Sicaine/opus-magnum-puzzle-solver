@@ -13,6 +13,7 @@
 //! Time goes to the parts by their recent gain per millisecond, with floors so that none starves.
 
 pub mod retime;
+pub mod topology;
 
 use super::evo3::Evo3;
 use super::pipeline::{self, Pipeline};
@@ -29,7 +30,7 @@ const HOOK_OPS: usize = 3_000;
 const HOOK_CYCLES: u32 = 2_000;
 
 /// The parts that share the time.
-const PARTS: [&str; 2] = ["construction", "evolution"];
+const PARTS: [&str; 3] = ["construction", "evolution", "topology"];
 
 pub struct Foundry {
     base: Base,
@@ -40,8 +41,11 @@ pub struct Foundry {
     seen: FxHashSet<u64>,
     given: [u32; 2],
     /// discounted Sum gained and milliseconds spent, per part
-    gain: [f64; 2],
-    spent: [f64; 2],
+    gain: [f64; 3],
+    spent: [f64; 3],
+    /// machines whose offloads were tried, and the counts (candidates, accepted, improved)
+    topo_seen: FxHashSet<u64>,
+    topo: (u32, u32, u32),
     retimed: u32,
     improved: u32,
     rejected: u32,
@@ -66,7 +70,7 @@ impl Foundry {
         let mut evo = Evo3::new(p, seed ^ 0x9e37_79b9, 6);
         evo.base_mut().an = base.an.clone();
         evo.retime = Some(retimed_best);
-        Foundry { base, build, evo, queue: vec![], seen: FxHashSet::default(), given: [u32::MAX; 2], gain: [1.0; 2], spent: [1.0; 2], retimed: 0, improved: 0, rejected: 0, forbidden: 0, skips: BTreeMap::new(), last: None, held: vec![] }
+        Foundry { base, build, evo, queue: vec![], seen: FxHashSet::default(), given: [u32::MAX; 2], gain: [1.0; 3], spent: [1.0; 3], topo_seen: FxHashSet::default(), topo: (0, 0, 0), retimed: 0, improved: 0, rejected: 0, forbidden: 0, skips: BTreeMap::new(), last: None, held: vec![] }
     }
 
     /// Keep a machine if the puzzle allows its parts and instructions and it beats the best.
@@ -141,12 +145,41 @@ impl Foundry {
         if after < before { (before - after) as f64 } else { 0.0 }
     }
 
+    /// G: offload carries of the best machine not tried yet to new arms; every accepted candidate is retimed. The
+    /// best accepted one goes to Evolution even when it is not better yet (a stepping stone with one more arm).
+    fn topology(&mut self, ms: f64) -> f64 {
+        let end = deadline(ms);
+        let Some(best) = self.base.best.clone() else { return 0.0 };
+        let before = best.score.sum;
+        let mut src = vec![best.sol];
+        if let Some(e) = self.evo.base().best.as_ref() { src.push(e.sol.clone()); }
+        for sol in src {
+            if std::time::Instant::now() >= end { break; }
+            if !self.topo_seen.insert(retime::machine_hash(&sol)) { continue; }
+            let cands = topology::offloads(&self.base.p, &self.base.an, &sol);
+            let mut stone: Option<(Solution, Score)> = None;
+            for c in cands {
+                if std::time::Instant::now() >= end { break; }
+                self.topo.0 += 1;
+                self.base.evals += 1;
+                let Some(sc) = evaluate(&self.base.p, &c, EvalOpts::stored()).score else { continue };
+                self.topo.1 += 1;
+                let (s, sc) = match retimed_best(&self.base.p, &c) { Some((s, r)) if r.sum < sc.sum => (s, r), _ => (c, sc) };
+                if self.offer(&s, sc, "topology: a carry offloaded to a new arm, retimed") { self.topo.2 += 1; }
+                if stone.as_ref().map_or(true, |x| sc.sum < x.1.sum) { stone = Some((s, sc)); }
+            }
+            if let Some((s, _)) = stone { self.feed(&s); }
+        }
+        let after = self.base.best.as_ref().map_or(before, |b| b.score.sum);
+        (before - after.min(before)) as f64
+    }
+
     /// Run part `i` for `ms`, then book its time and gain (discounted, so the shares follow recent progress).
     fn run(&mut self, i: usize, ms: f64) {
         if ms < 0.5 { return; }
         let t = std::time::Instant::now();
-        self.part(i).iterate(ms);
-        let g = self.collect();
+        let g0 = if i == 2 { self.topology(ms) } else { self.part(i).iterate(ms); 0.0 };
+        let g = self.collect() + g0;
         self.spent[i] = self.spent[i] * 0.97 + t.elapsed().as_secs_f64() * 1e3;
         self.gain[i] = self.gain[i] * 0.97 + g;
     }
@@ -188,11 +221,16 @@ impl Solver for Foundry {
             self.run(0, left * 0.6);
             self.run(1, left * 0.4);
         } else {
-            // construction keeps 15 % (as in `pipeline@3`), 40 % while it gains clearly faster per ms
+            // construction keeps 15 % (as in `pipeline@3`), 40 % while it gains clearly faster per ms; topology runs
+            // when its best machines are new to it, 10 % to 30 % of the slice by its gain
             let rate = |i: usize, s: &Self| (s.gain[i] + 0.1) / s.spent[i];
             let fb = if rate(0, self) > 2.0 * rate(1, self) { 0.4 } else { 0.15 };
-            self.run(0, left * fb);
-            self.run(1, left * (1.0 - fb));
+            let fresh = |s: &Self, sol: Option<&Solution>| sol.map_or(false, |x| !s.topo_seen.contains(&retime::machine_hash(x)));
+            let todo = fresh(self, self.base.best.as_ref().map(|b| &b.sol)) || fresh(self, self.evo.base().best.as_ref().map(|b| &b.sol));
+            let ft = if !todo { 0.0 } else if rate(2, self) > rate(1, self) { 0.3 } else { 0.1 };
+            self.run(2, left * ft);
+            self.run(0, left * fb * (1.0 - ft));
+            self.run(1, left * (1.0 - fb) * (1.0 - ft));
         }
         self.release();
         self.base.evals = self.base.evals.max(self.build.base().evals + self.evo.base().evals);
@@ -221,6 +259,7 @@ impl Solver for Foundry {
             "retime": { "tried": self.retimed, "improved": self.improved, "rejectedBySimulator": self.rejected, "skipped": self.skips, "queued": self.queue.len(), "last": self.last.map(|l| serde_json::json!({"ops": l.0, "edges": l.1, "periodBefore": l.2, "periodAfter": l.3})) },
             "hook": { "calls": calls, "msPerCall": us as f64 / 1e3 / calls.max(1) as f64 },
             "forbiddenParts": self.forbidden,
+            "topology": { "candidates": self.topo.0, "accepted": self.topo.1, "improved": self.topo.2, "machinesTried": self.topo_seen.len() },
             "gainPerMs": PARTS.iter().enumerate().map(|(i, n)| (n.to_string(), serde_json::json!(self.gain[i] / self.spent[i]))).collect::<serde_json::Map<_, _>>(),
             "best": self.base.best.as_ref().map(|b| b.how.clone()),
             "construction": self.build.progress(),
