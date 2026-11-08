@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// Pointer actions: action `N_INS + i` takes pick `i`.
 pub const MAX_PICKS: usize = N_ACT - N_INS;
 /// Decisions an episode may take before it is scored as it stands.
-pub const MAX_DECISIONS: u32 = 1500;
+pub const MAX_DECISIONS: u32 = 300;
 /// Back to picking an atom: the only move when no turn of the molecule can reach the cell.
 pub const BACK: usize = 0;
 

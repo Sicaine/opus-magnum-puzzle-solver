@@ -150,6 +150,26 @@ impl Library {
         }
         Ok(names)
     }
+    /// Macro tasks (docs/P3.md): one of Pipeline's layouts per seed, `per` seeds for each puzzle Pipeline can
+    /// analyse; episodes pick construction moves and may run `limit` cycles. Named `macro:<puzzle>:<seed>`.
+    #[pyo3(signature = (puzzle_ids, per, seed, threads, limit=30_000))]
+    fn add_macro_tasks(&self, py: Python<'_>, puzzle_ids: Vec<String>, per: u32, seed: u32, threads: usize, limit: u32) -> PyResult<Vec<String>> {
+        let jobs: Vec<(String, Puzzle, u32)> = {
+            let g = self.inner.read().unwrap();
+            puzzle_ids.iter().filter_map(|id| g.puzzles.get(id).map(|p| (id.clone(), p.clone()))).flat_map(|(id, p)| (0..per).map(move |k| (id.clone(), p.clone(), seed + k))).collect()
+        };
+        let made: Vec<(String, Arc<Task>)> = py.allow_threads(|| {
+            let chunk = jobs.len().div_ceil(threads.max(1)).max(1);
+            std::thread::scope(|s| {
+                let hs: Vec<_> = jobs.chunks(chunk).map(|c| s.spawn(move || c.iter().filter_map(|(id, p, sd)| Task::macro_task(&p.id, p.clone(), *sd, limit).ok().map(|t| (format!("macro:{id}:{sd}"), t))).collect::<Vec<_>>())).collect();
+                hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            })
+        });
+        let mut g = self.inner.write().unwrap();
+        let names = made.iter().map(|m| m.0.clone()).collect();
+        for (n, t) in made { g.tasks.insert(n, t); }
+        Ok(names)
+    }
     /// Forget tasks no search needs any more.
     fn drop_tasks(&self, names: Vec<String>) {
         let mut g = self.inner.write().unwrap();
@@ -270,7 +290,7 @@ struct Replay { inner: Mutex<om_core::rl::Replay> }
 fn stats_json(r: &om_core::rl::Replay) -> String {
     let c = r.counts();
     json!({ "episodes": r.eps.len(), "decisions": r.decisions, "capacity": r.capacity,
-            "by_source": { "leaderboard": c[0], "solver": c[1], "hindsight": c[2], "selfplay": c[3] },
+            "by_source": { "leaderboard": c[0], "solver": c[1], "hindsight": c[2], "selfplay": c[3], "macro": c[4] },
             "added": { "leaderboard": r.added[0], "solver": r.added[1], "hindsight": r.added[2], "selfplay": r.added[3] } }).to_string()
 }
 
@@ -285,6 +305,20 @@ impl Replay {
         let eps = self.inner.lock().unwrap().selfplay();
         let n = py.allow_threads(|| om_core::rl::data::save_episodes(&eps, std::path::Path::new(path))).map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok((eps.len(), n))
+    }
+    /// Write every episode to `path` (a store built for one purpose, such as the macro demonstrations).
+    fn save_all(&self, py: Python<'_>, path: &str) -> PyResult<(usize, usize)> {
+        let eps: Vec<Arc<Episode>> = self.inner.lock().unwrap().eps.iter().cloned().collect();
+        let n = py.allow_threads(|| om_core::rl::data::save_episodes(&eps, std::path::Path::new(path))).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((eps.len(), n))
+    }
+    /// Add the episodes saved in `path`, keeping what is there. Returns (episodes, decisions).
+    fn load_more(&self, py: Python<'_>, path: &str) -> PyResult<(usize, usize)> {
+        let eps = py.allow_threads(|| om_core::rl::data::load_episodes(std::path::Path::new(path))).map_err(PyValueError::new_err)?;
+        let mut r = self.inner.lock().unwrap();
+        let (n, d) = (eps.len(), eps.iter().map(|e| e.exec.len()).sum());
+        for e in eps { r.push(e); }
+        Ok((n, d))
     }
     /// Replace the self-play episodes with those saved in `path`. Returns (episodes, decisions).
     fn load_selfplay(&self, py: Python<'_>, path: &str) -> PyResult<(usize, usize)> {
@@ -412,6 +446,27 @@ impl Replay {
     /// Solutions from `oml.demos` (one JSON object per line: pid, rid, sum, solution) as solver
     /// demonstrations. Value target: rank by Sum among the puzzle's solutions, as for leaderboard
     /// records. Each layout becomes a task `solver:<puzzle>:<runner>`. Puzzles in `holdout` are skipped.
+    /// Pipeline's builds on these macro tasks, as demonstrations of their moves (value 1). Returns JSON counts.
+    fn add_macro_demos(&self, py: Python<'_>, lib: &Library, task_names: Vec<String>, threads: usize) -> PyResult<String> {
+        let tasks: Vec<Arc<Task>> = { let g = lib.inner.read().unwrap(); task_names.iter().filter_map(|n| g.tasks.get(n).cloned()).collect() };
+        let res: Vec<Result<Episode, String>> = py.allow_threads(|| {
+            let chunk = tasks.len().div_ceil(threads.max(1)).max(1);
+            std::thread::scope(|s| {
+                let hs: Vec<_> = tasks.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|t| om_core::rl::macros::macro_demo(t, t.macro_seed, 1.0, om_core::rl::data::SRC_SOLVER)).collect::<Vec<_>>())).collect();
+                hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            })
+        });
+        let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+        let (mut added, mut decisions) = (0, 0);
+        let mut r = self.inner.lock().unwrap();
+        for e in res {
+            match e {
+                Ok(ep) => { added += 1; decisions += ep.exec.len(); r.push(ep); }
+                Err(e) => *why.entry(e.split(':').next().unwrap_or("").to_string()).or_default() += 1,
+            }
+        }
+        Ok(json!({ "added": added, "decisions": decisions, "failed": why }).to_string())
+    }
     fn add_solver_file(&self, lib: &Library, path: &str, holdout: Vec<String>, max_len: u32) -> PyResult<String> {
         let text = std::fs::read_to_string(path).map_err(err)?;
         let rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|r| r["sum"].is_number()).collect();
@@ -455,7 +510,7 @@ impl Replay {
     /// policy f32[b,A], value f32[b], source u8[b]) as bytes.
     #[pyo3(signature = (batch, max_tok, seed, augment=true, threads=4, source_weights=None))]
     fn sample<'py>(&self, py: Python<'py>, batch: usize, max_tok: usize, seed: u32, augment: bool, threads: usize, source_weights: Option<Vec<f32>>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
-        let w = source_weights.map(|v| { let mut a = [1.0f32; 4]; for (i, x) in v.iter().take(4).enumerate() { a[i] = *x; } a });
+        let w = source_weights.map(|v| { let mut a = [1.0f32; N_KINDS]; for (i, x) in v.iter().take(N_KINDS).enumerate() { a[i] = *x; } a });
         let picks = self.inner.lock().unwrap().pick(batch, seed, augment, w);
         let b = py.allow_threads(|| build_batch(&picks, max_tok, threads));
         let mask: Vec<u8> = b.mask.iter().map(|&m| m as u8).collect();

@@ -52,6 +52,10 @@ pub const SRC_SOLVER: u8 = 1;
 pub const SRC_HINDSIGHT: u8 = 2;
 pub const SRC_SELFPLAY: u8 = 3;
 pub const SOURCE_NAMES: [&str; 4] = ["leaderboard", "solver", "hindsight", "selfplay"];
+/// What a batch draws by: the four sources for ordinary episodes, and macro episodes of any source on their own.
+pub const N_KINDS: usize = 5;
+pub const KIND_MACRO: usize = 4;
+pub fn kind(ep: &Episode) -> usize { if ep.mrec.is_some() { KIND_MACRO } else { ep.source.min(3) as usize } }
 
 /// Turn a complete solution into a decision sequence for its layout. The instruction an arm executes
 /// at every cycle becomes the target (relabelled to no-op where it does nothing). When no arm's tape
@@ -294,20 +298,20 @@ pub struct Replay {
     prefix: Vec<usize>,
     dirty: bool,
     pub added: [u64; 4],
-    by_src: [usize; 4],
+    by_src: [usize; N_KINDS],
     /// largest share of the buffer self-play may take before it evicts its own oldest episodes
     pub selfplay_share: f64,
 }
 
 impl Replay {
     pub fn new(capacity_decisions: usize) -> Replay {
-        Replay { eps: Default::default(), capacity: capacity_decisions, decisions: 0, prefix: vec![], dirty: true, added: [0; 4], by_src: [0; 4], selfplay_share: 0.7 }
+        Replay { eps: Default::default(), capacity: capacity_decisions, decisions: 0, prefix: vec![], dirty: true, added: [0; 4], by_src: [0; N_KINDS], selfplay_share: 0.7 }
     }
     pub fn push(&mut self, ep: Episode) {
         if ep.exec.is_empty() { return; }
         self.decisions += ep.exec.len();
         self.added[ep.source.min(3) as usize] += 1;
-        self.by_src[ep.source.min(3) as usize] += ep.exec.len();
+        self.by_src[kind(&ep)] += ep.exec.len();
         self.eps.push_back(Arc::new(ep));
         // When full, evict the oldest self-play episode while self-play holds more than
         // `selfplay_share` of the buffer, otherwise the oldest hindsight episode (or self-play when
@@ -319,11 +323,12 @@ impl Replay {
             let Some(idx) = self.eps.iter().position(|e| e.source == first).or_else(|| self.eps.iter().position(|e| e.source >= SRC_HINDSIGHT)) else { break };
             let old = self.eps.remove(idx).unwrap();
             self.decisions -= old.exec.len();
-            self.by_src[old.source.min(3) as usize] -= old.exec.len();
+            self.by_src[kind(&old)] -= old.exec.len();
         }
         self.dirty = true;
     }
-    pub fn counts(&self) -> [usize; 4] { self.by_src }
+    /// Decisions by kind (`N_KINDS`).
+    pub fn counts(&self) -> [usize; N_KINDS] { self.by_src }
     fn rebuild(&mut self) {
         self.prefix.clear();
         let mut s = 0;
@@ -332,7 +337,7 @@ impl Replay {
     }
 
     /// Pick `b` decisions uniformly (optionally weighting sources) with a random board rotation each.
-    pub fn pick(&mut self, b: usize, seed: u32, augment: bool, source_weight: Option<[f32; 4]>) -> Vec<(Arc<Episode>, usize, i32)> {
+    pub fn pick(&mut self, b: usize, seed: u32, augment: bool, source_weight: Option<[f32; N_KINDS]>) -> Vec<(Arc<Episode>, usize, i32)> {
         if self.dirty { self.rebuild(); }
         if self.decisions == 0 { return vec![]; }
         let mut rng = Rng::new(seed.max(1));
@@ -343,13 +348,13 @@ impl Replay {
             let x = rng.int(self.decisions);
             let ei = self.prefix.partition_point(|&p| p <= x);
             let ep = &self.eps[ei];
-            if let Some(w) = source_weight { if (rng.next_f64() as f32) > w[ep.source.min(3) as usize] { continue; } }
+            if let Some(w) = source_weight { if (rng.next_f64() as f32) > w[kind(ep)] { continue; } }
             let j = x - if ei == 0 { 0 } else { self.prefix[ei - 1] };
             picks.push((ep.clone(), j, if augment { rng.int(6) as i32 } else { 0 }));
         }
         picks
     }
-    pub fn sample(&mut self, b: usize, max_tok: usize, seed: u32, augment: bool, source_weight: Option<[f32; 4]>, threads: usize) -> Batch {
+    pub fn sample(&mut self, b: usize, max_tok: usize, seed: u32, augment: bool, source_weight: Option<[f32; N_KINDS]>, threads: usize) -> Batch {
         let picks = self.pick(b, seed, augment, source_weight);
         build_batch(&picks, max_tok, threads)
     }
@@ -476,7 +481,8 @@ impl Replay {
     pub fn drop_source(&mut self, src: u8) {
         self.eps.retain(|e| e.source != src);
         self.decisions = self.eps.iter().map(|e| e.exec.len()).sum();
-        self.by_src[src.min(3) as usize] = 0;
+        self.by_src = [0; N_KINDS];
+        for e in &self.eps { self.by_src[kind(e)] += e.exec.len(); }
         self.dirty = true;
     }
 }

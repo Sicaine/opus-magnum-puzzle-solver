@@ -69,6 +69,12 @@ LENGTH_PROGRESS = 0.4  # as does a failed attempt that ran out of time this far 
 LENGTH_MAX = 4096
 DESIGN_SEEDS = 8  # tasks per puzzle whose episodes place their own parts
 DESIGN_SHARE = 0.25  # of self-play attempts
+# construction moves on Pipeline's layouts (docs/P3.md): a self-play of their own, because one move's arm search
+# takes a quarter of a second and would hold up every other search in the same step
+MACRO_ENVS, MACRO_THREADS = 64, 6
+MACRO_SEEDS, EVAL_MACRO_SEEDS = 2, 2  # Pipeline layouts per rich puzzle, for training and for the exam
+MACRO_BATCH_SHARE = 0.1  # of a training batch: macro episodes, demonstrations and self-play
+MACRO_DEMO_VERSION = 1  # bump when the moves or their encoding change: the kept demonstrations are made again
 EVAL_DESIGN_SEEDS = 4
 EVAL_RICH_LAYOUTS = 4
 EVAL_MAX_LEN = 256  # exams always run to this limit, whatever self-play is at, so that two exams compare
@@ -156,6 +162,8 @@ class Trainer:
         (self.out / "exports").mkdir(exist_ok=True)
         self.client = Client(a.server)
         self.lock = threading.RLock()
+        self.infer_lock = threading.Lock()  # two actors share the inference network
+        self.macro_tasks, self.macro_recent, self.macro_logged = [], [], 0.0
         self.quit = False
         # desired state (from the server, or the command line when offline)
         self.run = None if a.server else "offline"
@@ -304,6 +312,17 @@ class Trainer:
         names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads, self.wide_share())
         names += lib.make_layouts_many(self.train_rich, per, 70_000, self.threads, self.wide_share())
         names += lib.add_design_tasks(self.train_gen + self.train_lb + self.train_rich, DESIGN_SEEDS, 1)
+        t_m = now()
+        self.macro_tasks = lib.add_macro_tasks(self.train_rich, MACRO_SEEDS, 1, self.threads)
+        # Pipeline's builds as demonstrations: slow to make (every turn is searched), so made once and kept
+        demos = self.out / f"macro-demos-{MACRO_DEMO_VERSION}.bin"
+        if not demos.exists():
+            tmp = om.Replay(50_000_000)
+            st = json.loads(tmp.add_macro_demos(lib, [n for n in self.macro_tasks if n.endswith(":1")], self.threads))
+            tmp.save_all(str(demos))
+            self.log(f"macro demonstrations made: {st['added']} episodes, {st['decisions']} decisions, failed {st['failed']} ({now() - t_m:.0f}s)")
+        n_eps, n_dec = self.replay.load_more(str(demos))
+        self.log(f"macro tasks: {len(self.macro_tasks)} on {len(self.train_rich)} rich puzzles; demonstrations {n_eps} episodes, {n_dec} decisions ({now() - t_m:.0f}s)")
         self.sp_tasks = sorted(set(names))
         self.task_pid = {n: json.loads(lib.task_json(n))["puzzle"] for n in self.sp_tasks}
         without = sorted(set(self.train_gen) - {self.task_pid[n] for n in self.sp_tasks})
@@ -493,9 +512,12 @@ class Trainer:
         # a source only gets its share in proportion to what it holds: 30 % of a batch from a few hundred
         # decisions would repeat them endlessly, and rejection sampling gives up before filling the batch
         share = {k: v * min(1.0, c[k] / FULL_SOURCE) for k, v in share.items()}
-        dens = {k: share[k] / c[k] if c[k] > 0 else 0.0 for k in share}
+        ms = float(self.settings["selfplay"].get("macro_batch_share", MACRO_BATCH_SHARE)) * min(1.0, c.get("macro", 0) / FULL_SOURCE)
+        share = {k: v * (1 - ms) for k, v in share.items()}
+        share["macro"] = ms
+        dens = {k: share[k] / c[k] if c.get(k, 0) > 0 else 0.0 for k in share}
         mx = max(dens.values()) or 1.0  # acceptance weights: the relative density of each source
-        return [dens[k] / mx for k in ("leaderboard", "solver", "hindsight", "selfplay")]
+        return [dens[k] / mx for k in ("leaderboard", "solver", "hindsight", "selfplay", "macro")]
 
     # ------------------------------------------------------------------ layout scorer
     def scorer_add(self, pid, o, root):
@@ -799,7 +821,8 @@ class Trainer:
                 t = self.tick("actor.pending", t)
                 nt = np.frombuffer(pend[3], np.int32)[:n]
                 self.batch_shape["actor"] = {"n": n, "longest": int(nt.max()), "mean_tokens": round(float(nt.mean()), 1)}
-                logits, values = self.infer(self.infer_fast, self.dev_inf, pend)
+                with self.infer_lock:
+                    logits, values = self.infer(self.infer_fast, self.dev_inf, pend)
                 t = self.tick("actor.infer", t)
                 self.sp.feed(logits.tobytes(), values.tobytes())
                 t = self.tick("actor.feed", t)
@@ -811,6 +834,36 @@ class Trainer:
                 self.handle_finished(json.loads(self.sp.drain(self.replay, True)), "selfplay")
                 self.relabelled = json.loads(self.sp.stats())["relabelled"]
                 self.tick("actor.drain", t)
+
+    def macro_actor(self):
+        """Self-play of macro episodes: its own searches and threads, the same network and replay."""
+        msp, last_drain = None, now()
+        while not self.quit:
+            n_envs = int(self.settings["selfplay"].get("macro_envs", MACRO_ENVS))
+            if self.status != "running" or self.stage != "selfplay" or self.restarting or not n_envs or not self.macro_tasks:
+                msp = None
+                time.sleep(0.5)
+                continue
+            if msp is None:
+                msp = om.SelfPlay(self.lib, self.macro_tasks, n_envs, sims=self.lookaheads(), max_k=8, max_len=EVAL_MAX_LEN, seed=random.randint(1, 1 << 30), threads=MACRO_THREADS)
+                self.log(f"macro self-play: {n_envs} searches over {len(self.macro_tasks)} tasks")
+            n = msp.advance()
+            if n:
+                with self.infer_lock:
+                    logits, values = self.infer(self.infer_fast, self.dev_inf, msp.pending(self.max_tok))
+                msp.feed(logits.tobytes(), values.tobytes())
+                self.rates["evals"].add(n)
+            else:
+                time.sleep(0.05)
+            if now() - last_drain > 1.0:
+                last_drain = now()
+                fin = json.loads(msp.drain(self.replay, True))
+                self.macro_recent = (self.macro_recent + [f["outcome"]["ok"] for f in fin])[-200:]
+                self.handle_finished(fin, "macro")
+                if now() - self.macro_logged > 600 and self.macro_recent:
+                    self.macro_logged = now()
+                    st = json.loads(msp.stats())
+                    self.log(f"macro self-play: {sum(self.macro_recent)} of the last {len(self.macro_recent)} attempts solved, {st.get('leaf_evals', 0)} evaluations")
 
     def curriculum_ceiling(self):
         """Effective difficulty ceiling of the auto curriculum, inside [difficulty_min, difficulty_max]."""
@@ -892,7 +945,7 @@ class Trainer:
             o = f["outcome"]
             pid = f["task"]
             root = f.pop("root", None)
-            if root:
+            if root and where != "macro":  # the scorer ranks layouts for instruction episodes
                 self.scorer_add(pid, o, root)
             self.rates["attempts"].add()
             self.rates["samples_produced"].add(f["decisions"])
@@ -1169,6 +1222,10 @@ class Trainer:
         rich = self.lib.make_layouts_many(self.holdout_rich, EVAL_RICH_LAYOUTS, 940_000, self.threads, WIDE_LAYOUTS)
         on_rich, won_rich = self.eval_pass(rich, sims, "rich puzzles")
         self.lib.drop_tasks(rich)
+        # the same puzzles with construction moves on Pipeline's layouts
+        macro = self.lib.add_macro_tasks(self.holdout_rich, EVAL_MACRO_SEEDS, 950_000, self.threads)
+        on_macro, won_macro = self.eval_pass(macro, sims, "rich puzzles, macro moves")
+        self.lib.drop_tasks(macro)
         polymers = [i for i in self.holdout_rich if not self.puzzles[i]["supported"]]
         sum_of = lambda d, pid: d[pid]["outcome"]["sum"] if pid in d else None
         passes = (on_sampled, on_solver, on_scored)
@@ -1193,6 +1250,8 @@ class Trainer:
               "attempts": len(self.eval_tasks) + len(by_solver), "attempts_solved": won_sampled + won_solver,
               "solved_rich": len(on_rich), "rich_puzzles": len(self.holdout_rich), "rich_attempts_solved": won_rich, "rich_attempts": len(rich),
               "solved_polymers": sum(i in on_rich for i in polymers), "polymers": len(polymers),
+              "solved_macro": len(on_macro), "macro_attempts": len(macro), "macro_attempts_solved": won_macro, "solved_macro_polymers": sum(i in on_macro for i in polymers),
+              "macro_median_sum": statistics.median([f["outcome"]["sum"] for f in on_macro.values()]) if on_macro else None,
               "solved_designed": len(on_design), "designed_attempts": len(design), "designed_attempts_solved": won_design,
               "solved_scored": len(on_scored), "scored_attempts": n_scored, "scored_attempts_solved": won_scored,
               "classical_layouts": len(by_solver), "classical_runner": "Best of " + ", ".join(RUNNERS), "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
@@ -1206,6 +1265,7 @@ class Trainer:
             break
         self.log(f"evaluation of {cid}: own layouts solved {len(on_design)}/{len(rows)} puzzles, {won_design}/{len(design)} attempts")
         self.log(f"evaluation of {cid}: rich held out solved {len(on_rich)}/{len(self.holdout_rich)}, polymers {ev['solved_polymers']}/{len(polymers)}, {won_rich}/{len(rich)} attempts")
+        self.log(f"evaluation of {cid}: rich held out with macro moves solved {len(on_macro)}/{len(self.holdout_rich)}, polymers {ev['solved_macro_polymers']}/{len(polymers)}, {won_macro}/{len(macro)} attempts, median Sum {ev['macro_median_sum']}")
         self.log(f"evaluation of {cid}: solved {solved}/{len(rows)} ({len(on_sampled)} on sampled layouts, {len(on_solver)} on solver layouts, {len(on_scored)} on scored layouts), {ev['attempts_solved']}/{ev['attempts']} attempts, {won_scored}/{n_scored} scored, median gap vs classical {ev['median_gap_classical']}, vs record {ev['median_gap_record']} ({now() - t0:.0f}s)")
         self.check_plateau(ev)
 
@@ -1435,7 +1495,7 @@ class Trainer:
 
     def main(self):
         self.check_inference()
-        workers = [threading.Thread(target=self.guard, args=(f,), daemon=True, name=f.__name__) for f in (self.learner, self.actor, self.data_job, self.eval_job)]
+        workers = [threading.Thread(target=self.guard, args=(f,), daemon=True, name=f.__name__) for f in (self.learner, self.actor, self.macro_actor, self.data_job, self.eval_job)]
         for w in workers:
             w.start()
         t_end = now() + self.a.duration if self.a.duration else None
