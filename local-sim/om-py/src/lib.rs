@@ -280,6 +280,21 @@ impl Replay {
     fn new(capacity_decisions: usize) -> Self { Replay { inner: Mutex::new(om_core::rl::Replay::new(capacity_decisions)) } }
     fn __len__(&self) -> usize { self.inner.lock().unwrap().decisions }
     fn stats(&self) -> String { stats_json(&self.inner.lock().unwrap()) }
+    /// Write the self-play episodes to `path`; the lock is held only to take them. Returns (episodes, decisions).
+    fn save_selfplay(&self, py: Python<'_>, path: &str) -> PyResult<(usize, usize)> {
+        let eps = self.inner.lock().unwrap().selfplay();
+        let n = py.allow_threads(|| om_core::rl::data::save_episodes(&eps, std::path::Path::new(path))).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((eps.len(), n))
+    }
+    /// Replace the self-play episodes with those saved in `path`. Returns (episodes, decisions).
+    fn load_selfplay(&self, py: Python<'_>, path: &str) -> PyResult<(usize, usize)> {
+        let eps = py.allow_threads(|| om_core::rl::data::load_episodes(std::path::Path::new(path))).map_err(PyValueError::new_err)?;
+        let mut r = self.inner.lock().unwrap();
+        r.drop_source(om_core::rl::data::SRC_SELFPLAY);
+        let (n, d) = (eps.len(), eps.iter().map(|e| e.exec.len()).sum());
+        for e in eps { r.push(e); }
+        Ok((n, d))
+    }
 
     /// Demonstrations from a clone of the community leaderboard repository. Records of puzzles in
     /// `holdout` are skipped. The expert layouts become tasks named `lbdemo:<puzzle>:<n>`.

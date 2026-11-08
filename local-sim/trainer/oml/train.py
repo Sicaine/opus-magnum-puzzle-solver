@@ -398,6 +398,10 @@ class Trainer:
             sd = {k: v.detach().cpu() for k, v in self.model.state_dict().items()}
         torch.save({"model": sd, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
                     "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best, "length": self.sp_len}}, p)
+        if self.stage == "selfplay":
+            t = now()
+            n_eps, n_dec = self.replay.save_selfplay(str(p.parent / "selfplay.bin"))
+            self.log(f"self-play history saved: {n_eps} episodes, {n_dec} decisions in {now() - t:.1f}s")
         metrics = {k: round(v, 5) for k, v in self.metrics().items()}
         self.outbox["checkpoint"] = {"id": cid, "step": self.step, "stage": self.stage, "metrics": metrics}
         self.log(f"checkpoint {cid} at step {self.step}")
@@ -425,6 +429,14 @@ class Trainer:
         self.cur_hi, self.auto_sims, self.la_best = auto.get("ceiling"), auto.get("lookaheads"), auto.get("progress")
         self.sp_len = max(self.sp_len, auto.get("length") or 0)
         self.log(f"loaded {run}/{cid} (step {self.step})")
+        hist = p.parent / "selfplay.bin"
+        if hist.exists():
+            t = now()
+            try:
+                n_eps, n_dec = self.replay.load_selfplay(str(hist))
+                self.log(f"self-play history loaded from {run}: {n_eps} episodes, {n_dec} decisions in {now() - t:.1f}s")
+            except ValueError as e:
+                self.log(f"self-play history of {run} not loaded: {e}")
         self.check_inference()
         return True
 
@@ -557,6 +569,14 @@ class Trainer:
             batch = int(self.settings["imitation"]["batch"])
             if len(self.replay) < max(256, batch // 4):
                 self.learner_state = f"waiting for data ({len(self.replay)} decisions)"
+                faulthandler.cancel_dump_traceback_later()
+                armed = 0.0
+                time.sleep(0.5)
+                continue
+            # after a start, self-play's history is gone: batches of nearly pure demos would undo what self-play taught
+            sp_held = json.loads(self.replay.stats())["by_source"]["selfplay"] if self.stage == "selfplay" else FULL_SOURCE
+            if sp_held < FULL_SOURCE:
+                self.learner_state = f"waiting for self-play ({sp_held} of {FULL_SOURCE} decisions)"
                 faulthandler.cancel_dump_traceback_later()
                 armed = 0.0
                 time.sleep(0.5)

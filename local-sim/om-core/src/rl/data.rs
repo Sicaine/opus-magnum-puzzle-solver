@@ -439,3 +439,94 @@ pub fn leaderboard_demos(repo: &std::path::Path, puzzles: &HashMap<String, Puzzl
     eps.sort_by(|a, b| a.task.key.cmp(&b.task.key));
     (eps, stats)
 }
+
+// ---------------------------------------------------------------- self-play history on disk
+// A restart used to lose all self-play: for thousands of steps batches were nearly all demonstrations, and the
+// network lost about a third of what it solved. The episodes are saved with each checkpoint and loaded at start.
+
+const MAGIC: &[u8; 8] = b"OMSP0001";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedTask { key: String, puzzle: Puzzle, layout: Solution, limit: u32, design: u32 }
+
+impl Replay {
+    /// The self-play episodes, oldest first: cheap to take under a lock, written out without it.
+    pub fn selfplay(&self) -> Vec<Arc<Episode>> { self.eps.iter().filter(|e| e.source == SRC_SELFPLAY).cloned().collect() }
+    /// Drop every episode of one source (another run's self-play, before loading this one's).
+    pub fn drop_source(&mut self, src: u8) {
+        self.eps.retain(|e| e.source != src);
+        self.decisions = self.eps.iter().map(|e| e.exec.len()).sum();
+        self.by_src[src.min(3) as usize] = 0;
+        self.dirty = true;
+    }
+}
+
+/// Write episodes to `path` (through a temporary file, so a crash never leaves half a file). Returns decisions written.
+pub fn save_episodes(eps: &[Arc<Episode>], path: &std::path::Path) -> std::io::Result<usize> {
+    use std::io::Write;
+    let mut tasks: Vec<&Arc<Task>> = vec![];
+    let mut index: HashMap<*const Task, u32> = HashMap::new();
+    for e in eps { index.entry(Arc::as_ptr(&e.task)).or_insert_with(|| { tasks.push(&e.task); tasks.len() as u32 - 1 }); }
+    let tmp = path.with_extension("tmp");
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    let u32le = |w: &mut std::io::BufWriter<std::fs::File>, x: u32| w.write_all(&x.to_le_bytes());
+    w.write_all(MAGIC)?;
+    u32le(&mut w, tasks.len() as u32)?;
+    for t in &tasks {
+        let j = serde_json::to_vec(&SavedTask { key: t.key.clone(), puzzle: t.puzzle.clone(), layout: t.layout.clone(), limit: t.limit, design: t.design }).map_err(std::io::Error::other)?;
+        u32le(&mut w, j.len() as u32)?; w.write_all(&j)?;
+    }
+    u32le(&mut w, eps.len() as u32)?;
+    let mut n = 0;
+    for e in eps {
+        u32le(&mut w, index[&Arc::as_ptr(&e.task)])?;
+        u32le(&mut w, e.max_len)?;
+        w.write_all(&e.value.to_le_bytes())?;
+        w.write_all(&[e.source])?;
+        let o = e.outcome.as_ref().map(|o| serde_json::to_vec(o).unwrap_or_default()).unwrap_or_default();
+        u32le(&mut w, o.len() as u32)?; w.write_all(&o)?;
+        u32le(&mut w, e.exec.len() as u32)?; w.write_all(&e.exec)?;
+        u32le(&mut w, e.policy.len() as u32)?;
+        for x in &e.policy { w.write_all(&x.to_le_bytes())?; }
+        n += e.exec.len();
+    }
+    w.flush()?;
+    drop(w);
+    std::fs::rename(&tmp, path)?;
+    Ok(n)
+}
+
+/// Read episodes written by `save_episodes`, oldest first.
+pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
+    let b = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Result<&[u8], String> { let s = b.get(at..at + n).ok_or("file ends early")?; at += n; Ok(s) };
+    if take(8)? != MAGIC { return Err("not a self-play file".into()); }
+    let rd = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
+    let nt = rd(take(4)?) as usize;
+    let mut tasks = Vec::with_capacity(nt);
+    for _ in 0..nt {
+        let n = rd(take(4)?) as usize;
+        let t: SavedTask = serde_json::from_slice(take(n)?).map_err(|e| e.to_string())?;
+        let mut task = if t.design != 0 { Task::designed(&t.key, t.puzzle, t.design)? } else { Task::new(&t.key, t.puzzle, t.layout)? };
+        if let Some(x) = Arc::get_mut(&mut task) { x.limit = t.limit; }
+        tasks.push(task);
+    }
+    let ne = rd(take(4)?) as usize;
+    let mut eps = Vec::with_capacity(ne);
+    for _ in 0..ne {
+        let task = tasks.get(rd(take(4)?) as usize).ok_or("bad task index")?.clone();
+        let max_len = rd(take(4)?);
+        let value = f32::from_le_bytes(take(4)?.try_into().unwrap());
+        let source = take(1)?[0];
+        let n = rd(take(4)?) as usize;
+        let o = take(n)?;
+        let outcome = if n == 0 { None } else { serde_json::from_slice(o).ok() };
+        let n = rd(take(4)?) as usize;
+        let exec = take(n)?.to_vec();
+        let n = rd(take(4)?) as usize;
+        let policy = take(n * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        eps.push(Episode { task, exec, policy, value, max_len, source, outcome, marks: Default::default() });
+    }
+    Ok(eps)
+}

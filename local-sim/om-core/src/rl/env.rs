@@ -22,7 +22,7 @@ pub fn action_index(c: u8) -> usize {
     match c { b'a' => 1, b'd' => 2, b'q' => 3, b'e' => 4, b'w' => 5, b's' => 6, b'g' => 7, b't' => 8, b'f' => 9, b'r' => 10, b'!' => END, _ => 0 }
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Outcome {
     pub ok: bool,
     pub sum: u32, pub cost: u32, pub cycles: u32, pub area: u32, pub instr: u32,
