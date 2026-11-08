@@ -19,8 +19,8 @@ const SEARCH_NODES: usize = 5000;
 const REGRIP_NODES: usize = 40000;
 const MAX_DEPTH: usize = 9;
 
-type Hex = (i32, i32);
-type Pose = Vec<(u32, Hex)>;
+pub(crate) type Hex = (i32, i32);
+pub(crate) type Pose = Vec<(u32, Hex)>;
 
 /// How to make an element: one already there, or a reaction on inputs made the same way.
 #[derive(Clone, Debug)]
@@ -83,12 +83,13 @@ fn embed(reagent: &[Cell], target: &[Cell], used: &[bool]) -> Option<Vec<usize>>
     None
 }
 
-struct Plant {
-    rt: Runtime,
+#[derive(Clone, Debug)]
+pub(crate) struct Plant {
+    pub(crate) rt: Runtime,
     fragments: Vec<Vec<Fragment>>,
-    st: State,
+    pub(crate) st: State,
     /// one (arm, instruction) per cycle
-    tape: Vec<(u8, u8)>,
+    pub(crate) tape: Vec<(u8, u8)>,
     /// the arm on the move, and what each piston reaches
     arm: usize,
     reach: Vec<FxHashSet<u32>>,
@@ -119,10 +120,10 @@ impl Plant {
     }
     fn fail<T>(&mut self, why: &'static str) -> Option<T> { self.why = why; None }
     fn slot(&self, id: u32) -> Option<u32> { self.st.alive_atoms().find(|(_, a)| a.id == id).map(|(s, _)| s) }
-    fn pos(&self, id: u32) -> Option<Hex> { self.slot(id).map(|s| { let a = self.st.atoms[s as usize]; (a.u, a.v) }) }
+    pub(crate) fn pos(&self, id: u32) -> Option<Hex> { self.slot(id).map(|s| { let a = self.st.atoms[s as usize]; (a.u, a.v) }) }
     fn id_at(&self, h: Hex) -> Option<u32> { self.st.at(h.0, h.1).map(|s| self.st.atoms[s as usize].id) }
     /// The whole molecule of an atom, as atom ids.
-    fn molecule(&self, id: u32) -> Vec<u32> { self.slot(id).map_or(vec![], |s| self.st.component(s).into_iter().map(|x| self.st.atoms[x as usize].id).collect()) }
+    pub(crate) fn molecule(&self, id: u32) -> Vec<u32> { self.slot(id).map_or(vec![], |s| self.st.component(s).into_iter().map(|x| self.st.atoms[x as usize].id).collect()) }
     fn step(&self, st: &State, act: u8) -> State {
         let mut n = st.clone();
         let mut ov = [b'O'; 12];
@@ -200,7 +201,7 @@ impl Plant {
         b
     }
     /// Walk every arm back to where it started; true if the board then is as it was, so the tape can loop.
-    fn close(&mut self, start: &State) -> bool {
+    pub(crate) fn close(&mut self, start: &State) -> bool {
         if Self::board(&self.st) != Self::board(start) { return false; }
         for arm in 0..self.reach.len() {
             self.arm = arm;
@@ -906,7 +907,7 @@ pub struct Carry { pub x: u32, pub cell: Hex, pub turn: u8 }
 
 impl Plant {
     /// Molecules nothing holds, as atom ids; wheel atoms are not carried.
-    fn loose_molecules(&self) -> Vec<Vec<u32>> {
+    pub(crate) fn loose_molecules(&self) -> Vec<Vec<u32>> {
         let mut seen = FxHashSet::default();
         let mut out = vec![];
         for (s, a) in self.st.alive_atoms() {
@@ -919,7 +920,7 @@ impl Plant {
         out
     }
     /// Cells worth carrying an atom to: glyph cells, buffers and output cells.
-    fn target_cells(&self) -> Vec<Hex> {
+    pub(crate) fn target_cells(&self) -> Vec<Hex> {
         let mut c: Vec<Hex> = self.rt.glyphs.iter().flat_map(|g| g.cells.iter().copied()).collect();
         c.extend(self.buffers.iter().copied());
         for o in &self.rt.outputs { c.extend(o.cells.iter().map(|x| (x.u, x.v))); }
@@ -928,7 +929,7 @@ impl Plant {
         c
     }
     /// The pose of `mol` with atom `x` on `cell`, turned by `turn` about `x`.
-    fn carry_pose(&self, mol: &[u32], c: Carry) -> Option<Pose> {
+    pub(crate) fn carry_pose(&self, mol: &[u32], c: Carry) -> Option<Pose> {
         let px = self.pos(c.x)?;
         mol.iter().map(|&id| { let h = self.pos(id)?; let (u, v) = rot_hex(h.0 - px.0, h.1 - px.1, c.turn as i32); Some((id, (c.cell.0 + u, c.cell.1 + v))) }).collect()
     }
@@ -953,9 +954,10 @@ impl Plant {
         out
     }
     /// Carry out a move from the current board; the board and tape are left as they were when it fails.
-    fn try_carry(&mut self, pose: &Pose) -> bool {
+    pub(crate) fn try_carry(&mut self, pose: &Pose) -> bool {
         let save = (self.st.clone(), self.tape.len());
-        self.bonds = 6;
+        // one new bond on arrival, as Pipeline's own bonding moves: more would let a carry weld molecules on the way
+        self.bonds = 1;
         let ok = self.place_now(pose);
         self.bonds = 0;
         if !ok { self.st = save.0; self.tape.truncate(save.1); }
@@ -1003,4 +1005,47 @@ pub fn survey_moves(p: &Puzzle, seed: u32, tries: u32, check: usize) -> serde_js
             "checked": checked, "passed": passed, "ms_per_check": t0.elapsed().as_secs_f64() * 1e3 / checked.max(1) as f64, "nodes_per_check": nodes / checked.max(1), "misses": misses });
     }
     serde_json::json!({ "puzzle": p.id, "built": false })
+}
+
+/// One of Pipeline's layouts for `p`, from `seed`, with the plant that builds on it: the start of a macro episode.
+pub(crate) fn macro_plant(p: &Puzzle, seed: u32) -> Option<(Solution, Plant)> {
+    let an = analysis(p);
+    if !an.supported { return None; }
+    let mut rng = Rng::new(seed.max(1));
+    for _ in 0..20 {
+        let Some((sol, buffers, fragments, hand)) = lay_out(p, &an, &mut rng, 0, 0) else { continue };
+        if let Some(plant) = Plant::new(p, &an, &sol, buffers, fragments, hand) { return Some((sol, plant)); }
+    }
+    None
+}
+
+/// Pipeline's whole build on a plant, as the moves it made: every product in turn until the target is met, or one
+/// round when that leaves the board clean, as `Pipeline::attempt` does. None when the build fails.
+pub(crate) fn pipeline_moves(p: &Puzzle, plant: &Plant, seed: u32) -> Option<(Vec<Move>, bool)> {
+    let an = analysis(p);
+    let mut plant = plant.clone();
+    plant.log = Some(vec![]);
+    let mut rng = Rng::new(seed.max(1));
+    let target = plant.rt.target;
+    let wanted = an.recipe.as_ref().map_or(vec![1; p.products.len()], |r| r.product_counts.clone());
+    let order: Vec<usize> = (0..plant.rt.outputs.len()).flat_map(|o| vec![o; wanted.get(plant.rt.outputs[o].idx).copied().unwrap_or(1).max(1) as usize]).collect();
+    let finished = |pl: &Plant| pl.st.done || pl.st.out_count.iter().all(|&c| c >= target);
+    let start = plant.st.clone();
+    let mut first = true;
+    while !finished(&plant) {
+        for &o in &order {
+            if finished(&plant) { break; }
+            if plant.st.out_count[o] >= target { continue; }
+            if plant.tape.len() as u32 > EvalOpts::stored().max_cycles { return None; }
+            plant.build(o, &mut rng)?;
+        }
+        if first && !finished(&plant) {
+            // Pipeline closes the loop after a clean round: the moves of that round are the whole program
+            let save = (plant.st.clone(), plant.tape.len(), plant.log.as_ref().map_or(0, |l| l.len()));
+            if plant.dispose() && plant.close(&start) { return Some((plant.log?.into_iter().map(|m| m.1).collect(), true)); }
+            plant.st = save.0; plant.tape.truncate(save.1); if let Some(l) = plant.log.as_mut() { l.truncate(save.2); }
+        }
+        first = false;
+    }
+    Some((plant.log?.into_iter().map(|m| m.1).collect(), false))
 }

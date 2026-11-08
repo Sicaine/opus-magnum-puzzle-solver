@@ -50,22 +50,36 @@ pub struct Task {
     pub limit: u32,
     /// nonzero: the episode designs its own layout first, from this seed
     pub design: u32,
+    /// a macro task: Pipeline's plant on this layout, which runs the construction moves (docs/P3.md)
+    pub(crate) plant: Option<Arc<crate::solvers::pipeline::Plant>>,
+    /// the seed of a macro task's layout, so that it can be built again
+    pub macro_seed: u32,
 }
 impl Task {
     pub fn new(key: &str, puzzle: Puzzle, mut layout: Solution) -> Result<Arc<Task>, String> {
         for a in &mut layout.arms { a.tape.clear(); a.start = 0; }
         if layout.arms.is_empty() { return Err("layout has no arms".into()); }
         let rt = compile(&puzzle, &layout, CompileOpts { allow_empty: true, partial: false })?;
-        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout, rt, limit: 0, design: 0 }))
+        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout, rt, limit: 0, design: 0, plant: None, macro_seed: 0 }))
     }
     /// A task whose episodes place the parts themselves.
     pub fn designed(key: &str, puzzle: Puzzle, seed: u32) -> Result<Arc<Task>, String> {
         let rt = compile(&puzzle, &Solution::default(), CompileOpts { allow_empty: true, partial: true })?;
-        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout: Solution::default(), rt, limit: 0, design: seed.max(1) }))
+        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout: Solution::default(), rt, limit: 0, design: seed.max(1), plant: None, macro_seed: 0 }))
+    }
+    /// A macro task: one of Pipeline's layouts for the puzzle, from `seed`; episodes pick construction moves.
+    pub fn macro_task(key: &str, puzzle: Puzzle, seed: u32, limit: u32) -> Result<Arc<Task>, String> {
+        let (sol, plant) = crate::solvers::pipeline::macro_plant(&puzzle, seed).ok_or("no layout for a macro task")?;
+        let mut t = Task::new(key, puzzle, sol)?;
+        let x = Arc::get_mut(&mut t).unwrap();
+        x.plant = Some(Arc::new(plant));
+        x.macro_seed = seed;
+        x.limit = limit;
+        Ok(t)
     }
     fn partial(key: &str, puzzle: &Puzzle, layout: Solution) -> Result<Arc<Task>, String> {
         let rt = compile(puzzle, &layout, CompileOpts { allow_empty: true, partial: true })?;
-        Ok(Arc::new(Task { key: key.to_string(), puzzle: puzzle.clone(), layout, rt, limit: 0, design: 0 }))
+        Ok(Arc::new(Task { key: key.to_string(), puzzle: puzzle.clone(), layout, rt, limit: 0, design: 0, plant: None, macro_seed: 0 }))
     }
 }
 
@@ -89,16 +103,22 @@ pub struct Env {
     pub last_closed: u32,
     /// parts still to place, in an episode that designs its layout
     pub design: Option<Box<super::design::Design>>,
+    /// the construction moves of a macro episode
+    pub macros: Option<Box<super::macros::Macro>>,
 }
 
 impl Env {
     pub fn new(task: Arc<Task>, max_len: u32) -> Env {
         let max_len = max_len.max(task.limit);
         let design = (task.design != 0).then(|| super::design::Design::new(&task.puzzle, task.design)).flatten().map(|mut d| { d.offer(&task.puzzle); Box::new(d) });
-        let st = State::new(&task.rt, false, false);
+        // Pipeline's search reads reaction counts
+        let st = State::new(&task.rt, false, task.plant.is_some());
         let arm0 = st.arms.clone();
         let n = task.rt.arms.len();
-        Env { st, grid: vec![vec![]; n], pending: vec![], k: 0, t: 0, max_len: max_len.max(1), done: false, outcome: None, arm0, last_closed: 0, design, task }
+        let macros = task.plant.is_some().then(|| Box::new(super::macros::Macro::new(&st)));
+        let mut env = Env { st, grid: vec![vec![]; n], pending: vec![], k: 0, t: 0, max_len: max_len.max(1), done: false, outcome: None, arm0, last_closed: 0, design, macros, task };
+        if env.macros.is_some() { env.macro_offer(); }
+        env
     }
     pub fn n_arms(&self) -> usize { self.task.rt.arms.len() }
 
@@ -111,6 +131,7 @@ impl Env {
     pub fn useful(&self, a: usize) -> bool {
         if self.done { return false; }
         if let Some(d) = &self.design { return a < d.offers.len(); }
+        if self.macros.is_some() { return self.macro_mask()[a]; }
         if a == END { return self.k == 0 && self.t >= 1 && self.grid.iter().any(|r| r.iter().any(|&c| c != b'O')); }
         let (arm, s) = (&self.task.rt.arms[self.k], &self.st.arms[self.k]);
         let wheel = arm.kind.wheel();
@@ -134,6 +155,7 @@ impl Env {
     /// arms already decided and no-ops for the arms still to decide.
     pub fn legal_mask(&self) -> [bool; N_ACT] {
         if let Some(d) = &self.design { let mut m = [false; N_ACT]; for x in &mut m[..d.offers.len().min(END)] { *x = true; } return m; }
+        if self.macros.is_some() { return self.macro_mask(); }
         let mut m = [false; N_ACT];
         if self.done { return m; }
         let n = self.n_arms();
@@ -153,6 +175,7 @@ impl Env {
     pub fn step(&mut self, a: usize) -> bool {
         if self.done { return true; }
         if self.design.is_some() { self.design_step(a); return self.done; }
+        if self.macros.is_some() { self.macro_step(a); return self.done; }
         if a == END { self.finish(); return true; }
         self.exec(ACTIONS[a]);
         self.done
@@ -185,8 +208,13 @@ impl Env {
     }
 
     /// Execute a raw instruction for the current arm (used to replay demonstrations: no checks).
+    /// In a macro episode `c` is the action itself.
     pub fn exec(&mut self, c: u8) {
         if self.design.is_some() { self.design_step(action_index(c)); return; }
+        if self.macros.is_some() { self.macro_step(c as usize); return; }
+        self.exec_raw(c);
+    }
+    pub(crate) fn exec_raw(&mut self, c: u8) {
         let c = if c == b' ' { b'O' } else { c };
         self.pending.push(c);
         self.k += 1;
@@ -221,6 +249,7 @@ impl Env {
         sol
     }
 
+    pub(crate) fn finish_now(&mut self) { self.finish(); }
     fn finish(&mut self) {
         self.done = true;
         let sol = self.solution();

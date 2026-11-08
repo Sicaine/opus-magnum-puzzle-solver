@@ -123,6 +123,37 @@ impl Env {
             s[13] = c(1 + if t < 96 { t } else { 96 + (t - 96) / 128 }, 128);
             s[14] = c(1 + made as usize, 128);
             s[15] = c(1 + self.k, 16);
+            if let Some(m) = &self.macros { s[11] = c(1 + m.level as usize, 16); }
+        }
+        // a macro episode: its picks first, so that a full board never cuts them off
+        let mut labelled: Vec<(u32, usize)> = vec![];
+        let mut chosen: Vec<u32> = vec![];
+        if let Some(m) = &self.macros {
+            use super::macros::Pick;
+            if m.level > 0 { if let Some(s) = self.st.alive_atoms().find(|(_, a)| a.id == m.atom).map(|(s, _)| s) { chosen = self.st.component(s).into_iter().map(|x| self.st.atoms[x as usize].id).collect(); } }
+            for (i, p) in m.picks.iter().enumerate() {
+                let lab = c(1 + i, 64);
+                match p {
+                    Pick::Atom(x) => labelled.push((*x, i)),
+                    Pick::Wheel(w) => { let s = &self.st.arms[*w as usize]; if let Some(t) = o.push(T_OFFER, s.u, s.v) { t[5] = 1 + rt.arms[*w as usize].kind as u8; t[16] = lab; } }
+                    Pick::Cell(h) => { if let Some(t) = o.push(T_OFFER, h.0, h.1) { t[16] = lab; } }
+                    Pick::Turn(_, pose) => {
+                        for &(id, h) in pose {
+                            let Some((_, a)) = self.st.alive_atoms().find(|(_, a)| a.id == id) else { continue };
+                            if let Some(t) = o.push(T_OFFER, h.0, h.1) { t[1] = c(a.el as usize, 32); t[16] = lab; }
+                        }
+                    }
+                }
+            }
+            let mut atoms: Vec<&Atom> = self.st.alive_atoms().map(|(_, a)| a).collect();
+            atoms.sort_by_key(|a| (labelled.iter().position(|l| l.0 == a.id).unwrap_or(usize::MAX), a.id));
+            for a in atoms {
+                if let Some(t) = o.push(T_ATOM, a.u, a.v) {
+                    t[1] = c(a.el as usize, 32); t[2] = rot_mask(a.b, rot); t[3] = tri_dirs(rot_tri(a.t, rot));
+                    t[7] = if a.g > 0 { F_HELD } else { 0 } | if chosen.contains(&a.id) { F_QUERY } else { 0 };
+                    if let Some(l) = labelled.iter().find(|l| l.0 == a.id) { t[16] = c(1 + l.1, 64); }
+                }
+            }
         }
         // arms, their grippers and tracks
         for (i, (arm, s)) in rt.arms.iter().zip(&self.st.arms).enumerate() {
@@ -152,7 +183,7 @@ impl Env {
                     t[15] = c(1 + i, 16);
                 }
             }
-            if let Some(tr) = &arm.track {
+            if let (Some(tr), None) = (&arm.track, &self.macros) {
                 for (j, &(u, v)) in tr.hexes.iter().enumerate() {
                     if let Some(t) = o.push(T_TRACK, u, v) { t[6] = c(1 + j, 24); t[7] = query; t[15] = c(1 + i, 16); }
                 }
@@ -193,6 +224,7 @@ impl Env {
                 }
             }
         }
+        if self.macros.is_some() { return o.n; }
         // atoms, nearest to the arm being decided first (they are dropped last when space runs out)
         let mut atoms: Vec<&Atom> = self.st.alive_atoms().map(|(_, a)| a).collect();
         atoms.sort_by_key(|a| (hex_dist(a.u - qu, a.v - qv), a.id));

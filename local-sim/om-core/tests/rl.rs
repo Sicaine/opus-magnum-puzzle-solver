@@ -211,7 +211,7 @@ fn designed_layouts_replay() {
             finished += 1;
             assert!(env.task.layout.arms.len() >= 1 && env.task.layout.outputs.len() == p.products.len());
             assert_eq!(env.task.design, 0);
-            let ep = Episode { task: task.clone(), policy: { let mut t = Targets::default(); for _ in 0..exec.len() { t.push(&[0.0; N_ACT]); } t }, exec: exec.clone(), value: 0.0, max_len: 48, source: 3, outcome: None, marks: Default::default() };
+            let ep = Episode { task: task.clone(), policy: { let mut t = Targets::default(); for _ in 0..exec.len() { t.push(&[0.0; N_ACT]); } t }, exec: exec.clone(), value: 0.0, max_len: 48, source: 3, outcome: None, marks: Default::default(), mrec: None };
             let again = replay_to(&ep, exec.len());
             assert_eq!(again.task.layout, env.task.layout, "design does not replay");
             assert!(again.design.is_none());

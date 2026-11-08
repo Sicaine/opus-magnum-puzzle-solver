@@ -335,7 +335,8 @@ impl SelfPlay {
                             if !tr.finished { break; }
                             let d = tr.decision(cfg);
                             s.tree = None;
-                            s.exec.push(if d.action == END { b'!' } else { ACTIONS[d.action] });
+                            // a macro episode keeps the action itself
+                            s.exec.push(if s.env.macros.is_some() { d.action as u8 } else if d.action == END { b'!' } else { ACTIONS[d.action] });
                             s.policy.push(&d.policy);
                             s.vals.push(d.root_value);
                             s.env.step(d.action);
@@ -346,8 +347,8 @@ impl SelfPlay {
                                 let o = Outcome { resign_at: s.resign_at, ..s.env.outcome.clone().unwrap_or_default() };
                                 let z = reward(&o, thr[s.task], cfg.obj);
                                 let vals = std::mem::take(&mut s.vals);
-                                let demo = if !o.ok && o.last_closed > 0 && !one_pass { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
-                                done.push((ci * chunk + k, vals, Some(Episode { task: s.env.task.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default() }), demo));
+                                let demo = if !o.ok && o.last_closed > 0 && !one_pass && s.env.macros.is_none() { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
+                                done.push((ci * chunk + k, vals, Some(Episode { task: s.env.task.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default(), mrec: s.env.macros.as_ref().map(|m| Arc::new(m.record(&s.env.grid))) }), demo));
                                 break;
                             }
                         }

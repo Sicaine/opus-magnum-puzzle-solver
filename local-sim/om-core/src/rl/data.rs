@@ -43,6 +43,8 @@ pub struct Episode {
     pub outcome: Option<Outcome>,
     /// snapshots along a long episode, so that sampling need not replay it from the start
     pub marks: std::sync::OnceLock<Vec<Env>>,
+    /// a macro episode's program and search results, so that replaying it needs no search
+    pub mrec: Option<Arc<super::macros::MacroRec>>,
 }
 
 pub const SRC_LEADERBOARD: u8 = 0;
@@ -89,17 +91,17 @@ pub fn demo_from_solution(key: &str, p: &Puzzle, sol: &Solution, max_len: u32, v
         policy.push_one(END);
         exec.push(b'!');
     }
-    Ok(Episode { task, exec, policy, value, max_len: max_len.max(cycles + 1), source, outcome: None, marks: Default::default() })
+    Ok(Episode { task, exec, policy, value, max_len: max_len.max(cycles + 1), source, outcome: None, marks: Default::default(), mrec: None })
 }
 
 /// Replays an episode up to decision `j` (exclusive) and returns the env there.
 pub fn replay_to(ep: &Episode, j: usize) -> Env {
     let j = j.min(ep.exec.len());
     let run = |mut env: Env, from: usize, to: usize| {
-        for &c in &ep.exec[from..to] { if c == b'!' || env.done { break; } env.exec(c); }
+        for &c in &ep.exec[from..to] { if (c == b'!' && env.macros.is_none()) || env.done { break; } env.exec(c); }
         env
     };
-    let start = || Env::new(ep.task.clone(), ep.max_len);
+    let start = || { let mut e = Env::new(ep.task.clone(), ep.max_len); if let Some(r) = &ep.mrec { e.attach(r.clone()); } e };
     if ep.exec.len() < MARK_EVERY { return run(start(), 0, j); }
     let marks = ep.marks.get_or_init(|| {
         let mut env = start();
@@ -465,7 +467,7 @@ const MAGIC: &[u8; 8] = b"OMSP0002";
 const MAGIC_V1: &[u8; 8] = b"OMSP0001";
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct SavedTask { key: String, puzzle: Puzzle, layout: Solution, limit: u32, design: u32 }
+struct SavedTask { key: String, puzzle: Puzzle, layout: Solution, limit: u32, design: u32, #[serde(default)] macro_seed: u32 }
 
 impl Replay {
     /// The self-play episodes, oldest first: cheap to take under a lock, written out without it.
@@ -491,7 +493,7 @@ pub fn save_episodes(eps: &[Arc<Episode>], path: &std::path::Path) -> std::io::R
     w.write_all(MAGIC)?;
     u32le(&mut w, tasks.len() as u32)?;
     for t in &tasks {
-        let j = serde_json::to_vec(&SavedTask { key: t.key.clone(), puzzle: t.puzzle.clone(), layout: t.layout.clone(), limit: t.limit, design: t.design }).map_err(std::io::Error::other)?;
+        let j = serde_json::to_vec(&SavedTask { key: t.key.clone(), puzzle: t.puzzle.clone(), layout: t.layout.clone(), limit: t.limit, design: t.design, macro_seed: t.macro_seed }).map_err(std::io::Error::other)?;
         u32le(&mut w, j.len() as u32)?; w.write_all(&j)?;
     }
     u32le(&mut w, eps.len() as u32)?;
@@ -507,6 +509,17 @@ pub fn save_episodes(eps: &[Arc<Episode>], path: &std::path::Path) -> std::io::R
         u32le(&mut w, e.policy.ent.len() as u32)?;
         for &s in &e.policy.start { u32le(&mut w, s)?; }
         for &(a, p) in &e.policy.ent { w.write_all(&[a])?; w.write_all(&p.to_le_bytes())?; }
+        // a macro episode's record: rows of its program, cycles of each step, turn masks
+        match &e.mrec {
+            None => u32le(&mut w, u32::MAX)?,
+            Some(r) => {
+                u32le(&mut w, r.grid.len() as u32)?;
+                for row in &r.grid { u32le(&mut w, row.len() as u32)?; w.write_all(row)?; }
+                u32le(&mut w, r.lens.len() as u32)?;
+                for &l in &r.lens { u32le(&mut w, l)?; }
+                u32le(&mut w, r.masks.len() as u32)?; w.write_all(&r.masks)?;
+            }
+        }
         n += e.exec.len();
     }
     w.flush()?;
@@ -527,7 +540,7 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
     for _ in 0..nt {
         let n = rd(take(4)?) as usize;
         let t: SavedTask = serde_json::from_slice(take(n)?).map_err(|e| e.to_string())?;
-        let mut task = if t.design != 0 { Task::designed(&t.key, t.puzzle, t.design)? } else { Task::new(&t.key, t.puzzle, t.layout)? };
+        let mut task = if t.macro_seed != 0 { Task::macro_task(&t.key, t.puzzle, t.macro_seed, t.limit)? } else if t.design != 0 { Task::designed(&t.key, t.puzzle, t.design)? } else { Task::new(&t.key, t.puzzle, t.layout)? };
         if let Some(x) = Arc::get_mut(&mut task) { x.limit = t.limit; }
         tasks.push(task);
     }
@@ -552,7 +565,20 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
             policy.start = take((exec.len() + 1) * 4)?.chunks_exact(4).map(rd).collect();
             policy.ent = take(n * 5)?.chunks_exact(5).map(|c| (c[0], f32::from_le_bytes(c[1..5].try_into().unwrap()))).collect();
         }
-        eps.push(Episode { task, exec, policy, value, max_len, source, outcome, marks: Default::default() });
+        let mut mrec = None;
+        if !v1 {
+            let rows = rd(take(4)?);
+            if rows != u32::MAX {
+                let mut r = super::macros::MacroRec::default();
+                for _ in 0..rows { let n = rd(take(4)?) as usize; r.grid.push(take(n)?.to_vec()); }
+                let n = rd(take(4)?) as usize;
+                r.lens = take(n * 4)?.chunks_exact(4).map(rd).collect();
+                let n = rd(take(4)?) as usize;
+                r.masks = take(n)?.to_vec();
+                mrec = Some(Arc::new(r));
+            }
+        }
+        eps.push(Episode { task, exec, policy, value, max_len, source, outcome, marks: Default::default(), mrec });
     }
     Ok(eps)
 }
