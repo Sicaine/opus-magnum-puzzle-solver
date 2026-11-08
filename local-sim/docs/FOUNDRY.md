@@ -8,32 +8,37 @@ Numbers marked *estimate* are not measured.
 The build follows `FOUNDRY_CHECKLIST.md`. It lists every item from the simulator, omsim, both file formats, the code
 foundry plugs into, the lessons and `OPTIMIZATIONS.md`, each with the part of this plan that covers it.
 
-## Built so far (9 Nov), measured
+## Built (9 Nov), measured
 
-`foundry@1` is registered and runs in the race, budget runs and `om-py` (`Library.retime`). It contains:
+`foundry@1` is registered, in the race's default lineup and the web UI, and runs in budget runs and `om-py`
+(`Library.retime`). The parts in the code:
 
 | Part | What is in the code | Where |
 |---|---|---|
-| X for a fixed topology and instruction order | **The exact retimer.** The machine runs once from the empty board to its last product with `State::trace`. Every hex, glyph, input and output is a resource whose uses keep their order (same-cycle uses stay together, one tick apart otherwise), each arm keeps its order and closes its loop. The shortest period is found by binary search over positive-cycle checks (SPFA longest paths), and the earliest starts give the tapes. One instruction that changes nothing holds the period open | `solvers/foundry/retime.rs` |
-| Motion recording | `State::trace`: hexes within one hex spacing of every moving atom and base at 33 samples per motion, plus rest cells and grip cells. `None` elsewhere, so no other runner's result changes | `sim.rs` |
-| S, L | `pipeline@2` (construction, polymers) and one `Evo3` v6 with Foundry's analysis. Construction machines are held back for 4 s so Evolution's own Planner and Width seeds get their time | `foundry/mod.rs` |
-| X inside L | Evolution's `retime` hook: every split, regrip, keep-hold, copy and seed candidate is also offered retimed (`Evo3::retime`, `None` for `evolution@*`) | `evo3.rs` |
-| A (fixpoint), P | Every new best of either part and every foreign or restored machine is retimed once more; improvements go back to Evolution. Construction 15 % of the time (40 % while it gains clearly faster) | `foundry/mod.rs` |
+| R | **Finite-horizon recipe** (`chem::analyze_puzzle_with(p, true)`, `analyze_finite`, `pipeline::analysis_finite`): waste may pile on the board, conversions per run up to 48, the metal search 40 deep and 300,000 states, a product bond whose glyph is forbidden is not fatal. Used only where the usual analysis fails. Supports all 224 leaderboard puzzles (the usual analysis: 216) | `chem.rs`, `lib.rs`, `pipeline.rs` |
+| S | `pipeline@2` with Foundry's analysis (`Pipeline::with_analysis`); Pipeline already builds runs that never loop and keeps waste in buffers | `foundry/mod.rs` |
+| X | **Exact retimer.** The machine runs once from the empty board to its last product with `State::trace`. Every hex, glyph, input and output is a resource whose uses keep their order (same-cycle uses stay together, so meets and direct hand-offs stay exact; one tick apart otherwise). Each arm keeps its order and closes its loop. The shortest period comes from a binary search over positive-cycle checks (SPFA longest paths), the earliest starts give the tapes, and one instruction that changes nothing holds the period open. Recording the whole run makes start-up, growing polymer chains and waste piles part of the graph (F) | `foundry/retime.rs` |
+| Motion recording | `State::trace`: hexes within one hex spacing of every moving atom and base at 33 samples per motion, so a collision in any later combination shares a hex; rest cells and grip cells for glyphs, inputs and outputs. `None` elsewhere, so no other runner's results change | `sim.rs` |
+| G | **Offload:** a carry of the busiest one-gripper arm goes to a new arm1 on a seat that the run never uses and that reaches both ends. Grab, turn (both ways round are tried), pivot so the molecule lands turned as before, drop, turn back; the old arm walks empty between the same poses. Every candidate the simulator accepts is retimed; the best goes to Evolution as a stepping stone | `foundry/topology.rs` |
+| L | One `Evo3` v6 with Foundry's analysis and the `retime` hook: every split, regrip, keep-hold, copy and seed candidate is also offered retimed (`None` for `evolution@*`) | `evo3.rs` |
+| A, P | Every new best and every foreign or restored machine is retimed (queue, larger caps); improvements go back to Evolution. Evolution's own seeds get 4 s alone. Construction 15 % (40 % while it gains clearly faster), topology 10 % to 30 % when the best machine is new to it | `foundry/mod.rs` |
 | V | Permission gate (omsim's part and instruction bits) before anything is recorded; stored evaluation | `retime::permitted` |
-| Export | Shared tracks written once | `files.rs` |
+| Export, race, UI | Shared tracks written once; Foundry in the default lineup, the support check, name, description and colour | `files.rs`, `pool.rs`, `web/` |
 
-**Measured** (`examples/retimecheck.rs`, and `opus-lab bench`):
-- On the 192 stored best machines, the retimer shortens 86 periods and the simulator accepts them, lowering their Sum by 14.4 % in total. 2 are rejected, 3 are too large and 101 are already as short as their instruction order allows. Up to 4.6 s for the largest machine, mostly well under 100 ms.
-- 30 s on the first 20 leaderboard puzzles: foundry solves 20 (`evolution@6` 16, `pipeline@3` 20). Geometric-mean Sum on the 16 all three solve is 323.6, against 314.8 for `evolution@6` and 354.5 for `pipeline@3`. Big puzzles gain most, for example Resonant Crystal 1,125 against 2,607 for `pipeline@3`.
+**Measured:**
+- Retimer, on the 192 stored best machines (`examples/retimecheck.rs`): 86 periods shortened and accepted, their Sum 14.4 % lower in total; 2 rejected, 3 too large, 101 already as short as their order allows. Up to 4.6 s for the largest machine, mostly well under 100 ms.
+- Coverage (`examples/coverage.rs`): the finite analysis supports 224 of 224. In 20 s Foundry built machines for 6 of the 8 puzzles no runner could take before (Bulk Transmutation, Pattern Metal, Via Media, Quiet Hours, Inductive Foil, Guipure Lace).
+- 30 s, first 20 leaderboard puzzles (before G): solves 20 (`evolution@6` 16, `pipeline@3` 20); geometric-mean Sum on the 16 all solve 323.6 (`evolution@6` 314.8, `pipeline@3` 354.5). G then improved Seal Solvent three times in 15 s (480 → 451).
 
-**Not built yet**, from the plan below:
-- R, the exact and finite recipe (waste piling for the 5 balance puzzles, bonds from reagents for the 2 forbidden-bonder puzzles).
-- T-plan and Grow (machines from scratch without a seed; the 32 puzzles without a machine depend on them).
-- G's own topology search: seats, exact assignment, Benders feedback, station mining. Structure changes come only from Evolution's operators so far.
-- X's free mode with motion words, meets and finite horizon. The retimer keeps each arm's instruction order and every resource's order.
-- F, the steady-state cut-off in V, the ranker.
-
-The retimer stops at an arm's own instruction count: a machine whose busiest arm does all the work cannot get faster without a new structure. That is the job of G, the next part to build.
+**Known limits:**
+- **Snow Amputation and Bicrystal Transceiver** have a forbidden bonder or triplex bonder. Their products must be cut out of a reagent, and Pipeline always takes reagents apart and bonds them again, so its layout fails. Cut-only construction is not built.
+- **One construction attempt cannot be paused** and takes up to about 110 s on the largest finite recipes (Guipure Lace). The race books that time to Foundry's own thread.
+- **Not built, by decision:**
+  - The ranker: G tries at most 48 candidates per machine, all of them.
+  - The steady-state cut-off: speed only, and a risk to exact cycles.
+  - Station mining and Grow from scratch: construction covers every puzzle the recipe allows.
+  - Offloading to an existing arm.
+- **The retimer keeps every arm's instruction order.** New structure comes from G's offloads and Evolution's operators.
 
 ## Scope
 
