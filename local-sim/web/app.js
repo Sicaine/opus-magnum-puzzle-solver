@@ -6,7 +6,7 @@ const OM = window.OM;
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const store = { get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* ignore */ } } };
-const FAM_NAMES = { planner: 'Planner', evolution: 'Evolution', hybrid: 'Hybrid', nrpa: 'Monte Carlo', width: 'Width', pipeline: 'Pipeline' };
+const FAM_NAMES = { planner: 'Planner', evolution: 'Evolution', hybrid: 'Hybrid', nrpa: 'Monte Carlo', width: 'Width', pipeline: 'Pipeline', foundry: 'Foundry' };
 let RUNNERS = {}, FAMILIES = [];
 const S = {
   tab: 'race', info: null, sets: {}, set: 'lb', sel: store.get('opuslab.local.sel', null), full: {}, results: {}, stats: {}, listSums: {},
@@ -85,6 +85,7 @@ const STRATEGY = {
   nrpa: ['Try, remember, try again', 'Plays thousands of random attempts and nudges its dice towards the choices of the best attempt so far.'],
   width: ['Reach milestones in order', 'Splits the puzzle into milestones, such as "this bond exists", and searches from one to the next. Spreads the work over several arms.'],
   pipeline: ['Build it like a factory', 'Does not search for a program. It works out the steps and builds the product atom by atom, like an assembly line. Solves almost everything, but slowly: long machines with a high Sum.'],
+  foundry: ['Build, then time it exactly', 'Builds machines like Pipeline and breeds them like Evolution, then solves the timing of every machine exactly: each arm starts as early as the others let it, so arms work in parallel. Hands carries of the busiest arm to new arms. Solves every leaderboard puzzle it can balance, also those the others call impossible.'],
 };
 const VERSION_NOTE = {
   'planner@1': 'Random layouts.', 'planner@2': 'Adds layouts learned from good results.', 'planner@3': 'Adds tracks and a deeper search.', 'planner@4': 'Adds search in stages, for long programs.',
@@ -92,6 +93,7 @@ const VERSION_NOTE = {
   'nrpa@1': 'Starts from a Planner result.', 'nrpa@2': 'Longer attempts, with tracks.',
   'width@1': 'Several arms working one after another.', 'width@2': 'Mixed arm kinds and up to 5 arms.',
   'pipeline@1': 'One piston on a long track.', 'pipeline@2': 'Several pistons hand atoms along like a relay.', 'pipeline@3': 'Adds Evolution on every new best machine, and builds polymers.',
+  'foundry@1': 'Construction, Evolution with exact retiming, new arms for long carries.',
 };
 function explainSolver(a) {
   const st = STRATEGY[a.fam] || [a.name, a.desc];
