@@ -13,6 +13,11 @@ named in each section:
 the code for it exists and the runner's built-in checks (the simulator on every machine, the disagreement counters,
 the debug invariants) can see it working. When a new source of truth appears, its items are added here first.
 
+**Status 9 Nov:** built and in use are the retimer (X for a fixed topology and order), the trace hook, the
+embedded construction and Evolution with the retime hook, the fixpoint queue, the permission gate, `adopt`, `seed`,
+the registry, `om-py` `retime`, and shared-track export. The "Built" boxes below are ticked for those. Everything
+unticked is still open, see "Not built yet" in `FOUNDRY.md`.
+
 ## 1. Puzzle format (`Puzzle`, `Molecule` in `chem.rs`; omsim `parse.c`)
 
 | Item | Plan | Built |
@@ -23,7 +28,7 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | Several products, unequal counts per product | R, B (m per product), X | [ ] |
 | `output_scale` > 1 (target 6 × scale) | B pricing T/m − 1 | [ ] |
 | `parts_available`: every part bit (0–3, 8–21, 28, 29) | Permissions row; seats, glyph choice | [ ] |
-| `parts_available`: every instruction bit (22–26, 2, 3) | Permissions row; motion words; V check | [ ] |
+| `parts_available`: every instruction bit (22–26, 2, 3) | Permissions row; motion words; V check | [x] |
 | `production` puzzles | Out of scope (no Sum, not in the leaderboard set) | n/a |
 
 ## 2. Solution format (`Solution`, `ArmPart`, `GlyphPart`, `IoPart`, `Track` in `sim.rs`)
@@ -40,7 +45,7 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | `outputs[]`: exactly one per product, any position and rotation | G (move or turn an output) | [ ] |
 | `spare_track` (costs and takes room; records only) | Cost in B; foundry never adds it | [ ] |
 | Export: `files.rs` writes concrete instructions and `B`; no reset or repeat needed | V, store | [ ] |
-| Export: a shared track written once, not once per arm (`write_solution` today writes one per arm) | Small changes | [ ] |
+| Export: a shared track written once, not once per arm (`write_solution` today writes one per arm) | Small changes | [x] |
 | Export: polymer outputs as `out-rep`, others as `out-std` (already in `write_solution`) | V | [ ] |
 
 ## 3. Legality checks (`compile` in `sim.rs`; omsim `decode.c`)
@@ -50,9 +55,9 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | Parts may not overlap; an arm base sits only on its own track | G occupancy map of part cells | [ ] |
 | Every product placed; each product placed once | G | [ ] |
 | Track contiguous; arm on its track | G track moves | [ ] |
-| Part or instruction disabled in the puzzle (omsim, not our simulator) | V permission check | [ ] |
+| Part or instruction disabled in the puzzle (omsim, not our simulator) | V permission check | [x] |
 | Tape length (omsim: max − min index ≤ 99,999) | V; far above any machine | [ ] |
-| Two instructions at the same tape index | Cannot happen: X writes one row per arm | [ ] |
+| Two instructions at the same tape index | Cannot happen: X writes one row per arm | [x] |
 
 ## 4. Simulator rules (`step`, `grab_phase`, `post_half`, `apply_glyphs`, `consume_outputs`, `motion_phase`, `spawn_inputs`, `mount_wheels`, `mark_arm_area`, `swing_area`)
 
@@ -82,19 +87,19 @@ the debug invariants) can see it working. When a new source of truth appears, it
 
 | Item | Plan | Built |
 |---|---|---|
-| `RUNNERS` entry and `make_solver` arm | Build list | [ ] |
-| `Solver` trait: `iterate`, `base`, `base_mut`, `progress`, `adopt`, `seed` | mod.rs | [ ] |
-| `Base.an` replaced by foundry's analysis (supported for every puzzle in scope) | S analysis note | [ ] |
-| Embedded `pipeline@2`; embedded `Evo3` v6 with foundry's analysis, fed through `seed()` | S, L | [ ] |
+| `RUNNERS` entry and `make_solver` arm | Build list | [x] |
+| `Solver` trait: `iterate`, `base`, `base_mut`, `progress`, `adopt`, `seed` | mod.rs | [x] |
+| `Base.an` replaced by foundry's analysis (supported for every puzzle in scope) | S analysis note | [x] |
+| Embedded `pipeline@2`; embedded `Evo3` v6 with foundry's analysis, fed through `seed()` | S, L | [x] |
 | `reactions`, `embed` made `pub(crate)` | Build list | [ ] |
 | `Polisher`, `neighbourhood`, `minimise`, `analysis` reused as they are | L | [ ] |
-| Sampling hook in `motion_phase` as an `Option`, `None` for every other caller | Motion library | [ ] |
+| Sampling hook in `motion_phase` as an `Option`, `None` for every other caller | Motion library | [x] |
 | Steady-state cut-off only inside foundry; off for polymers; `Base::record` uses plain `evaluate` | V | [ ] |
-| Race: `pool.rs` lists, creates and seeds it; Race tab shows `progress` | Verified table | [ ] |
-| `adopt()` feeds restored machines into the archive and T | A | [ ] |
+| Race: `pool.rs` lists, creates and seeds it; Race tab shows `progress` | Verified table | [x] |
+| `adopt()` feeds restored machines into the archive and T | A | [x] |
 | R's recipe also as the existing `Recipe` struct for `Evo3`'s `rate_floor` | R | [ ] |
 | Browser engine untouched (no rule change) | Small changes | n/a |
-| `oml.budget` and `om-py` `solve` run it | Verified table | [ ] |
+| `oml.budget` and `om-py` `solve` run it | Verified table | [x] |
 | Store: results file → `tools/save_progress.py` → `results/` | P | [ ] |
 | omsim gate through `oml.budget publish` | Correctness | [ ] |
 | `om-py` exposure: bounds, transfers, topology moves, scheduler | Learning section | [ ] |
@@ -104,13 +109,13 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | Lesson | Plan | Built |
 |---|---|---|
 | omsim must confirm new machine kinds (25 of 25 first polymers rejected) | Correctness | [ ] |
-| Speed-ups must keep outputs unchanged | V (cut-off inside foundry only), hook off elsewhere | [ ] |
+| Speed-ups must keep outputs unchanged | V (cut-off inside foundry only), hook off elsewhere | [x] |
 | Stop flat runs | P flat stop | [ ] |
 | A stuck process must be visible (watchers fail on stale logs) | P heartbeat in `progress` | [ ] |
-| Machines cross runners and survive runs | S seeds, P store, race `seed()` | [ ] |
+| Machines cross runners and survive runs | S seeds, P store, race `seed()` | [x] |
 | More time is the cheapest gain | P budgets, successive halving | [ ] |
-| Coverage comes from construction | S `pipeline@2` first | [ ] |
-| Structure before polish (Evolution on Pipeline machines: 6 %) | G and X before L | [ ] |
+| Coverage comes from construction | S `pipeline@2` first | [x] |
+| Structure before polish (Evolution on Pipeline machines: 6 %) | G and X before L | [x] |
 | Element-aware partial credit for projection puzzles | Covered by exact R; the embedded search runners keep it | [ ] |
 | Long instruction horizons with end-only reward do not learn | Learning only on exact labels with few decisions | [ ] |
 | Wall-clock deadlines make reruns differ 10–20 % | P determinism in foundry's own stages | [ ] |
@@ -172,7 +177,7 @@ the debug invariants) can see it working. When a new source of truth appears, it
 | Only arms a change touches are re-checked | Compute section | [ ] |
 | Evaluation cache with a structural hash, not JSON | Compute section | [ ] |
 | Steady-state cut-off in V | V | [ ] |
-| Parallel across puzzles and topologies, never inside one DFS | Compute section | [ ] |
+| Parallel across puzzles and topologies, never inside one DFS | Compute section | [x] |
 | Explicit-stack search that pauses at slice ends | X | [ ] |
 | Node and evaluation budgets per call | P, X | [ ] |
 | GPUs unused (no gain at this size) | Compute section | n/a |

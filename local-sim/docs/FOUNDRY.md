@@ -8,6 +8,33 @@ Numbers marked *estimate* are not measured.
 The build follows `FOUNDRY_CHECKLIST.md`. It lists every item from the simulator, omsim, both file formats, the code
 foundry plugs into, the lessons and `OPTIMIZATIONS.md`, each with the part of this plan that covers it.
 
+## Built so far (9 Nov), measured
+
+`foundry@1` is registered and runs in the race, budget runs and `om-py` (`Library.retime`). It contains:
+
+| Part | What is in the code | Where |
+|---|---|---|
+| X for a fixed topology and instruction order | **The exact retimer.** The machine runs once from the empty board to its last product with `State::trace`. Every hex, glyph, input and output is a resource whose uses keep their order (same-cycle uses stay together, one tick apart otherwise), each arm keeps its order and closes its loop. The shortest period is found by binary search over positive-cycle checks (SPFA longest paths), and the earliest starts give the tapes. One instruction that changes nothing holds the period open | `solvers/foundry/retime.rs` |
+| Motion recording | `State::trace`: hexes within one hex spacing of every moving atom and base at 33 samples per motion, plus rest cells and grip cells. `None` elsewhere, so no other runner's result changes | `sim.rs` |
+| S, L | `pipeline@2` (construction, polymers) and one `Evo3` v6 with Foundry's analysis. Construction machines are held back for 4 s so Evolution's own Planner and Width seeds get their time | `foundry/mod.rs` |
+| X inside L | Evolution's `retime` hook: every split, regrip, keep-hold, copy and seed candidate is also offered retimed (`Evo3::retime`, `None` for `evolution@*`) | `evo3.rs` |
+| A (fixpoint), P | Every new best of either part and every foreign or restored machine is retimed once more; improvements go back to Evolution. Construction 15 % of the time (40 % while it gains clearly faster) | `foundry/mod.rs` |
+| V | Permission gate (omsim's part and instruction bits) before anything is recorded; stored evaluation | `retime::permitted` |
+| Export | Shared tracks written once | `files.rs` |
+
+**Measured** (`examples/retimecheck.rs`, and `opus-lab bench`):
+- On the 192 stored best machines, the retimer shortens 86 periods and the simulator accepts them, lowering their Sum by 14.4 % in total. 2 are rejected, 3 are too large and 101 are already as short as their instruction order allows. Up to 4.6 s for the largest machine, mostly well under 100 ms.
+- 30 s on the first 20 leaderboard puzzles: foundry solves 20 (`evolution@6` 16, `pipeline@3` 20). Geometric-mean Sum on the 16 all three solve is 323.6, against 314.8 for `evolution@6` and 354.5 for `pipeline@3`. Big puzzles gain most, for example Resonant Crystal 1,125 against 2,607 for `pipeline@3`.
+
+**Not built yet**, from the plan below:
+- R, the exact and finite recipe (waste piling for the 5 balance puzzles, bonds from reagents for the 2 forbidden-bonder puzzles).
+- T-plan and Grow (machines from scratch without a seed; the 32 puzzles without a machine depend on them).
+- G's own topology search: seats, exact assignment, Benders feedback, station mining. Structure changes come only from Evolution's operators so far.
+- X's free mode with motion words, meets and finite horizon. The retimer keeps each arm's instruction order and every resource's order.
+- F, the steady-state cut-off in V, the ranker.
+
+The retimer stops at an arm's own instruction count: a machine whose busiest arm does all the work cannot get faster without a new structure. That is the job of G, the next part to build.
+
 ## Scope
 
 Every puzzle the project scores by Sum (cost + cycles + area):
