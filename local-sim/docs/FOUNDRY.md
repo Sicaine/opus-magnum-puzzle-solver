@@ -125,6 +125,13 @@ cell is the one grabbed there next.
   between station cells instead of track rides.
 - **Persistent molecules:** a polymer chain, a molecule held across iterations, or a buffer stock become recurrence
   edges with iteration distance 1.
+- **Polymer chains grow.** A growing chain's sweep differs every iteration, so its masks are not periodic. The chain is
+  modelled as a reserved *lane*: the cells the finished chain and its pushes will ever cover, kept free for the whole
+  run. Each push is one translation word, as omsim's steady-state check also requires.
+
+**Transfers are stored abstractly**, as station port to station port ("input 0, slot 2" → "bonder 1, cell 0, turned
+by 2"), not as absolute hexes. Concrete hexes come from the topology's current station positions. That is what lets
+G slide stations, duplicate glyphs and relay carries without tracing the machine again.
 
 ### G: topology search
 
@@ -151,6 +158,16 @@ through a new hand-off cell), and station positions.
   meets the input limit.
 - **LNS:** destroy one region (an arm and its transfers, or a station and its neighbours) of an elite, then let G and
   X rebuild it.
+- **Exact sub-step:** with seats fixed, assigning transfers to arms is a small min-max-load problem (a few dozen
+  transfers, 2–6 arms). It is solved exactly by branch and bound on the B bound, so the beam searches seats and
+  stations, not assignments.
+- **X explains its failures to G** (logic-based Benders decomposition, with G as master and X as subproblem). An
+  infeasible or slow schedule returns its binding constraint: the busiest arm, a colliding pair of words, a glyph
+  cell used too often, an input rate. That becomes
+  - a *cut*: every topology sharing that conflict skips X;
+  - a *targeted move*: split that arm, move that station, duplicate that glyph, add an input copy.
+
+  The search follows the solver's evidence instead of guessing.
 
 ### X: exact schedule
 
@@ -236,6 +253,9 @@ Every improvement goes back to the archive.
   their best Sum, and a puzzle stops when best Sum equals its bound.
 - **Persistent store:** every best machine goes to `opus-lab-results.json` and `results/` (`tools/save_progress.py`),
   and every run starts from the best known machine of any runner (#21, #22).
+- **No stage starves:** each keeps at least 5 % of a puzzle's time, so a stage that pays late (Grow, LNS) still runs.
+- **Deterministic:** stages count work in evaluations and DFS nodes, not wall time. Same seed, same machines.
+  Width's wall-clock deadlines made reruns differ by 10–20 %.
 
 ## Compute and performance
 
@@ -281,6 +301,11 @@ Every improvement goes back to the archive.
 ## Correctness, built in
 
 - Every machine `foundry@1` reports has passed the simulator from an empty board, like every other runner's.
+- **The simulator as oracle for the model.** Every schedule X calls feasible is simulated by V. Each disagreement is
+  counted by reason (collision, glyph misfire, grab, start-up, hand-off) and shown in the runner's progress in the
+  Race tab. A model bug therefore shows as a rising counter and wasted time, never as a wrong machine. That replaces
+  a test campaign.
+- Debug builds check the invariants: masks against a direct recomputation, loop closure, transfer precedence.
 - New machine kinds (wheels in combination, halting machines, polymers from new topologies) still need omsim before
   they count as records, through the existing publish path (`oml.budget publish`). That is the project rule from the
   omsim rejections.
@@ -302,7 +327,15 @@ Every improvement goes back to the archive.
 | Topology ranker | `solvers/foundry/rank.rs` | 200 |
 | `om-py` exposure | `om-py/src/lib.rs` | 150 |
 
-About 5,200 lines of Rust. The runner appears in the Race tab next to Planner, Evolution, Width and Pipeline.
+About 5,200 lines of Rust, about 5,500 with the refinements. The runner appears in the Race tab next to Planner,
+Evolution, Width and Pipeline.
+
+**Build order**, so every layer already pays when the one after it is weak:
+1. B, T, motion library, X, F, V: *reschedule* every seed machine exactly on its own layout. That alone is a
+   multi-arm tightening pass.
+2. G with R, the Benders feedback and LNS: new topologies.
+3. Grow and station mining: compact layouts from scratch.
+4. L, A, P and the ranker: the loop around it all.
 
 ## Can it solve every puzzle?
 
