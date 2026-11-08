@@ -1,7 +1,16 @@
-//! Foundry (docs/FOUNDRY.md): the final runner. Construction (`pipeline@2`) and Evolution v6 (with its own Planner
-//! and Width seeds) supply working machines; every new machine from them, from other runners and from restored
-//! results is retimed exactly (`retime`), and every retimed improvement goes back to Evolution, whose splits and
-//! regrips change the structure, to be retimed again. The best of all of it is this runner's result.
+//! Foundry (docs/FOUNDRY.md): the final runner.
+//!
+//! - Construction (`pipeline@2`) builds machines for every chemistry, polymers included.
+//! - Evolution v6 runs its own Planner and Width seeds alone for its first 4 s (or until it has a machine), since a
+//!   construction machine in its archive cuts that search to a quarter of its time; then it gets every machine:
+//!   construction, other runners', restored results and every retimed improvement. (Feeding construction only when it
+//!   beat Evolution's own best, and two Evolutions with one unfed, both measured worse at 30 s on 20 puzzles.)
+//! - Evolution retimes every structural candidate (split, regrip, keep hold, copy, seed) through a hook, so a machine
+//!   whose new arms still take turns competes in its overlapped form. (Two Evolutions, one unfed, were tried: the
+//!   split time made both worse at 30 s.)
+//! - Every new best of any part is retimed once more, exactly, with a larger size cap (`retime`).
+//!
+//! Time goes to the parts by their recent gain per millisecond, with floors so that none starves.
 
 pub mod retime;
 
@@ -17,30 +26,30 @@ const QUEUE: usize = 24;
 const QUEUE_OPS: usize = 20_000;
 const HOOK_OPS: usize = 3_000;
 
+/// The parts that share the time.
+const PARTS: [&str; 2] = ["construction", "evolution"];
+
 pub struct Foundry {
     base: Base,
     build: Pipeline,
     evo: Evo3,
     /// (Sum, machine, where it came from), best first when taken
-    queue: Vec<(u32, Solution, &'static str)>,
+    queue: Vec<(u32, Solution, String)>,
     seen: FxHashSet<u64>,
-    given_build: u32,
-    given_evo: u32,
-    /// discounted gain per millisecond of each stage: build, evolution, retime
-    gain: [f64; 3],
-    spent: [f64; 3],
+    given: [u32; 2],
+    /// discounted Sum gained and milliseconds spent, per part
+    gain: [f64; 2],
+    spent: [f64; 2],
     retimed: u32,
     improved: u32,
     rejected: u32,
     forbidden: u32,
     skips: BTreeMap<&'static str, u32>,
     last: Option<(usize, usize, usize, usize)>, // (ops, edges, period before, after)
-    /// Machines for Evolution, held back while its own Planner and Width seeds still get all of its time
     held: Vec<Solution>,
 }
 
-/// Evolution searches its own seeds alone this long, unless it finds a machine sooner: a construction machine in its
-/// archive would cut that search to a quarter of its time, and on small puzzles those seeds are the better start.
+/// Evolution's own seed search runs alone this long, unless it finds a machine sooner.
 const OWN_SEEDS_MS: f64 = 4000.0;
 
 impl Foundry {
@@ -52,7 +61,7 @@ impl Foundry {
         let mut evo = Evo3::new(p, seed ^ 0x9e37_79b9, 6);
         evo.base_mut().an = base.an.clone();
         evo.retime = Some(retimed_best);
-        Foundry { base, build, evo, queue: vec![], seen: FxHashSet::default(), given_build: u32::MAX, given_evo: u32::MAX, gain: [1.0; 3], spent: [1.0; 3], retimed: 0, improved: 0, rejected: 0, forbidden: 0, skips: BTreeMap::new(), last: None, held: vec![] }
+        Foundry { base, build, evo, queue: vec![], seen: FxHashSet::default(), given: [u32::MAX; 2], gain: [1.0; 2], spent: [1.0; 2], retimed: 0, improved: 0, rejected: 0, forbidden: 0, skips: BTreeMap::new(), last: None, held: vec![] }
     }
 
     /// Keep a machine if the puzzle allows its parts and instructions and it beats the best.
@@ -61,41 +70,41 @@ impl Foundry {
         self.base.record(sol, score, how)
     }
 
-    /// Hand a machine to Evolution, or hold it until Evolution's own seed search has had its time.
-    fn give(&mut self, sol: Solution) {
-        if self.evo.base().best.is_some() || self.base.elapsed >= OWN_SEEDS_MS { self.evo.seed(&sol); } else { self.held.push(sol); }
+    /// Hand a machine to Evolution, or hold it while Evolution's own seed search still has its time.
+    fn feed(&mut self, sol: &Solution) {
+        if self.evo.base().best.is_some() || self.base.elapsed >= OWN_SEEDS_MS { self.evo.seed(sol); } else { self.held.push(sol.clone()); }
     }
     fn release(&mut self) {
         if self.held.is_empty() || !(self.evo.base().best.is_some() || self.base.elapsed >= OWN_SEEDS_MS) { return; }
         for s in std::mem::take(&mut self.held) { self.evo.seed(&s); }
     }
 
-    fn enqueue(&mut self, sol: Solution, sum: u32, from: &'static str) {
+    fn enqueue(&mut self, sol: Solution, sum: u32, from: &str) {
         if !self.seen.insert(retime::machine_hash(&sol)) { return; }
-        self.queue.push((sum, sol, from));
+        self.queue.push((sum, sol, from.to_string()));
         self.queue.sort_by_key(|q| q.0);
         self.queue.truncate(QUEUE);
     }
 
-    /// New bests of the embedded engines: recorded, handed across, queued for retiming.
-    fn collect(&mut self) -> f64 {
-        let before = self.base.best.as_ref().map_or(f64::INFINITY, |b| b.score.sum as f64);
-        if let Some(b) = self.build.base().best.clone().filter(|b| b.score.sum < self.given_build) {
-            self.given_build = b.score.sum;
-            self.offer(&b.sol, b.score, &format!("construction: {}", b.how));
-            self.give(b.sol.clone());
-            self.enqueue(b.sol, b.score.sum, "construction");
-        }
-        if let Some(b) = self.evo.base().best.clone().filter(|b| b.score.sum < self.given_evo) {
-            self.given_evo = b.score.sum;
-            self.offer(&b.sol, b.score, &format!("evolution: {}", b.how));
-            self.enqueue(b.sol, b.score.sum, "evolution");
-        }
-        let after = self.base.best.as_ref().map_or(f64::INFINITY, |b| b.score.sum as f64);
-        if before.is_finite() && after < before { before - after } else if !before.is_finite() && after.is_finite() { 1.0 } else { 0.0 }
+    fn part(&mut self, i: usize) -> &mut dyn Solver {
+        if i == 0 { &mut self.build } else { &mut self.evo }
     }
 
-    /// Retime the best queued machine; true if there was one.
+    /// New bests of the parts: recorded, queued for retiming, construction's handed to Evolution. Returns the Sum gained.
+    fn collect(&mut self) -> f64 {
+        let before = self.base.best.as_ref().map(|b| b.score.sum);
+        for i in 0..2 {
+            let Some(b) = self.part(i).base().best.clone().filter(|b| b.score.sum < self.given[i]) else { continue };
+            self.given[i] = b.score.sum;
+            self.offer(&b.sol, b.score, &format!("{}: {}", PARTS[i], b.how));
+            if i == 0 { self.feed(&b.sol); }
+            self.enqueue(b.sol, b.score.sum, PARTS[i]);
+        }
+        let after = self.base.best.as_ref().map(|b| b.score.sum);
+        match (before, after) { (Some(x), Some(y)) if y < x => (x - y) as f64, (None, Some(_)) => 1.0, _ => 0.0 }
+    }
+
+    /// Retime the best queued machine. Returns the Sum gained.
     fn retime_one(&mut self) -> f64 {
         if self.queue.is_empty() { return 0.0; }
         let (sum0, sol, from) = self.queue.remove(0);
@@ -120,11 +129,21 @@ impl Foundry {
             self.improved += 1;
             self.offer(&s, sc, &format!("retimed {from} machine: period {} -> {pp}", r.period0));
             // structure changes on the tighter machine, then retimed again
-            self.give(s.clone());
+            self.feed(&s);
             self.seen.insert(retime::machine_hash(&s));
         }
         let after = self.base.best.as_ref().map_or(u32::MAX, |b| b.score.sum);
         if after < before { (before - after) as f64 } else { 0.0 }
+    }
+
+    /// Run part `i` for `ms`, then book its time and gain (discounted, so the shares follow recent progress).
+    fn run(&mut self, i: usize, ms: f64) {
+        if ms < 0.5 { return; }
+        let t = std::time::Instant::now();
+        self.part(i).iterate(ms);
+        let g = self.collect();
+        self.spent[i] = self.spent[i] * 0.97 + t.elapsed().as_secs_f64() * 1e3;
+        self.gain[i] = self.gain[i] * 0.97 + g;
     }
 }
 
@@ -154,39 +173,21 @@ impl Solver for Foundry {
     fn iterate(&mut self, ms: f64) {
         let t0 = std::time::Instant::now();
         if !self.base.an.supported { account(&mut self.base, t0, ms); return; }
+        let end = deadline(ms);
+        // retiming is exact and cheap next to search: queued machines first
+        // retiming is exact and cheap next to search: queued machines first
+        while !self.queue.is_empty() && std::time::Instant::now() < end { self.retime_one(); }
+        let left = (end.saturating_duration_since(std::time::Instant::now())).as_secs_f64() * 1e3;
         if self.base.best.is_none() {
-            // coverage first: construction and Evolution's own seed engines until any machine exists
-            let t = std::time::Instant::now();
-            self.build.iterate(ms * 0.6);
-            self.evo.iterate(ms * 0.4);
-            let g = self.collect();
-            self.spent[0] += t.elapsed().as_secs_f64() * 1e3;
-            self.gain[0] += g;
+            // coverage first: construction and Evolution's seed engines until any machine exists
+            self.run(0, left * 0.6);
+            self.run(1, left * 0.4);
         } else {
-            // retiming is cheap and exact: every queued machine first, then the stages by recent gain per ms
-            let end = deadline(ms);
-            while !self.queue.is_empty() && std::time::Instant::now() < end {
-                let t = std::time::Instant::now();
-                let g = self.retime_one();
-                self.spent[2] += t.elapsed().as_secs_f64() * 1e3;
-                self.gain[2] = self.gain[2] * 0.9 + g;
-            }
-            let left = (end - std::time::Instant::now().min(end)).as_secs_f64() * 1e3;
-            if left > 1.0 {
-                // construction keeps 15 % (as in `pipeline@3`), more while it is still the one that gains
-                let rate = |i: usize, s: &Self| (s.gain[i] + 0.1) / s.spent[i];
-                let fb = if rate(0, self) > 2.0 * rate(1, self) { 0.4 } else { 0.15 };
-                let t = std::time::Instant::now();
-                self.build.iterate(left * fb);
-                let g = self.collect();
-                self.spent[0] = self.spent[0] * 0.95 + t.elapsed().as_secs_f64() * 1e3;
-                self.gain[0] = self.gain[0] * 0.95 + g;
-                let t = std::time::Instant::now();
-                self.evo.iterate(left * (1.0 - fb));
-                let g = self.collect();
-                self.spent[1] = self.spent[1] * 0.95 + t.elapsed().as_secs_f64() * 1e3;
-                self.gain[1] = self.gain[1] * 0.95 + g;
-            }
+            // construction keeps 15 % (as in `pipeline@3`), 40 % while it gains clearly faster per ms
+            let rate = |i: usize, s: &Self| (s.gain[i] + 0.1) / s.spent[i];
+            let fb = if rate(0, self) > 2.0 * rate(1, self) { 0.4 } else { 0.15 };
+            self.run(0, left * fb);
+            self.run(1, left * (1.0 - fb));
         }
         self.release();
         self.base.evals = self.base.evals.max(self.build.base().evals + self.evo.base().evals);
@@ -195,25 +196,28 @@ impl Solver for Foundry {
     fn base(&self) -> &Base { &self.base }
     fn base_mut(&mut self) -> &mut Base { &mut self.base }
     fn seed(&mut self, sol: &Solution) {
-        self.give(sol.clone());
         if let Some(sc) = evaluate(&self.base.p, sol, EvalOpts::stored()).score {
             self.offer(sol, sc, "seed from another runner");
+            self.feed(sol);
             self.enqueue(sol.clone(), sc.sum, "another runner's");
         }
     }
     fn adopt(&mut self, saved: &Saved) -> Option<(Solution, Score)> {
         let r = self.base.adopt(saved)?;
-        self.give(r.0.clone());
+        self.feed(&r.0);
         self.enqueue(r.0.clone(), r.1.sum, "restored");
         Some(r)
     }
     fn progress(&self) -> serde_json::Value {
+        let calls = HOOK_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let us = HOOK_US.load(std::sync::atomic::Ordering::Relaxed);
         serde_json::json!({
             "evals": self.base.evals,
             "retime": { "tried": self.retimed, "improved": self.improved, "rejectedBySimulator": self.rejected, "skipped": self.skips, "queued": self.queue.len(), "last": self.last.map(|l| serde_json::json!({"ops": l.0, "edges": l.1, "periodBefore": l.2, "periodAfter": l.3})) },
+            "hook": { "calls": calls, "msPerCall": us as f64 / 1e3 / calls.max(1) as f64 },
             "forbiddenParts": self.forbidden,
-            "hook": { "calls": HOOK_CALLS.load(std::sync::atomic::Ordering::Relaxed), "msPerCall": HOOK_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e3 / HOOK_CALLS.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64 },
-            "stageGainPerMs": { "construction": self.gain[0] / self.spent[0], "evolution": self.gain[1] / self.spent[1], "retime": self.gain[2] / self.spent[2] },
+            "gainPerMs": PARTS.iter().enumerate().map(|(i, n)| (n.to_string(), serde_json::json!(self.gain[i] / self.spent[i]))).collect::<serde_json::Map<_, _>>(),
+            "best": self.base.best.as_ref().map(|b| b.how.clone()),
             "construction": self.build.progress(),
             "evolution": self.evo.progress(),
         })

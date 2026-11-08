@@ -497,6 +497,9 @@ pub struct Evo3 {
     /// Set by `foundry`: retimes every structural candidate (split, regrip, keep hold, copy, seeds), whose arms still
     /// take turns, so that the overlapped machine competes too. `None` for `evolution@*`, which then behaves as before.
     pub retime: Option<fn(&Puzzle, &Solution) -> Option<(Solution, Score)>>,
+    /// Run the embedded Planner and Width (true for `evolution@*`). `foundry` turns it off on the Evolution it feeds,
+    /// since another Evolution of its own already runs them.
+    pub own_seeds: bool,
     /// operators in use: v3 has the first four, then v4 five, v5 six, v6 all
     ops: usize,
     copied: FxHashSet<String>,
@@ -519,7 +522,7 @@ pub struct Evo3 {
 
 impl Evo3 {
     pub fn new(p: &Puzzle, seed: u32, version: u8) -> Evo3 {
-        Evo3 { base: Base::new(p, seed), retime: None, ops: match version { 3 => 4, 4 => 5, 5 => 6, _ => OPS.len() }, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
+        Evo3 { base: Base::new(p, seed), retime: None, own_seeds: true, ops: match version { 3 => 4, 4 => 5, 5 => 6, _ => OPS.len() }, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
                plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0, copies_tried: 0, copies_valid: 0, total_plays: Default::default(), total_wins: Default::default() }
     }
     /// Simulate for at most `limit` cycles.
@@ -798,10 +801,10 @@ impl Evo3 {
             self.offer(&s, sc, line, "seed from another runner");
         }
         if self.archive.is_empty() {
-            self.width.iterate(ms * 0.6); self.planner.iterate(ms * 0.4); self.sync();
+            if self.own_seeds { self.width.iterate(ms * 0.6); self.planner.iterate(ms * 0.4); self.sync(); }
             return;
         }
-        self.width.iterate(ms * 0.15); self.planner.iterate(ms * 0.1); self.sync();
+        if self.own_seeds { self.width.iterate(ms * 0.15); self.planner.iterate(ms * 0.1); self.sync(); }
         while std::time::Instant::now() < end { self.step(); }
     }
 }

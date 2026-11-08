@@ -113,7 +113,8 @@ pub fn write_solution(p: &Puzzle, sol: &Solution, name: &str, score: Option<&Sco
         let (tape, lead) = expand_tape(a);
         let instr = tape.iter().enumerate().filter(|(_, &c)| c != b'O').map(|(j, &c)| (a.start + lead + j as i32, file_instr(c))).collect();
         parts.push(P { name: a.kind.name().into(), u: a.u, v: a.v, size: a.len as u32, rot: a.rot, io: 0, instr, track: None, arm: i as u32 });
-        if let Some(t) = &a.track {
+        // two arms on one track share one track part
+        if let Some(t) = a.track.as_ref().filter(|t| !sol.arms[..i].iter().any(|b| b.track.as_ref().map_or(false, |bt| bt.hexes == t.hexes))) {
             let (u0, v0) = t.hexes[0];
             parts.push(P { name: "track".into(), u: u0, v: v0, size: 1, rot: 0, io: 0, instr: vec![], track: Some(t.hexes.iter().map(|&(u, v)| (u - u0, v - v0)).collect()), arm: 0 });
         }

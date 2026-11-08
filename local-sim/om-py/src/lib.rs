@@ -248,6 +248,20 @@ impl Library {
             Some(json!({ "sum": sc.sum, "evals": po.evals, "improvements": po.improvements, "solution": s }).to_string())
         }))
     }
+    /// Foundry's exact retimer on a working solution: the shortest period that keeps every hex, glyph, input and output
+    /// seeing its uses in the same order. Returns JSON {"skip"} or {"period_before", "ops", "edges", "candidates":
+    /// [{"period", "sum" (null when the simulator rejects it), "solution"}]}.
+    fn retime(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str) -> PyResult<String> {
+        let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
+        Ok(py.allow_threads(|| match om_core::solvers::foundry::retime::retime(&p, &sol, 20_000) {
+            Err(e) => json!({ "skip": e.name() }).to_string(),
+            Ok(r) => {
+                let c: Vec<_> = r.sols.iter().map(|(pp, s)| json!({ "period": pp, "sum": evaluate(&p, s, EvalOpts::stored()).score.map(|x| x.sum), "solution": s })).collect();
+                json!({ "period_before": r.period0, "ops": r.ops, "edges": r.edges, "candidates": c }).to_string()
+            }
+        }))
+    }
     /// Reachability of a task's layout: [inputs, outputs, bonder, unbonder, projection].
     fn task_reach(&self, name: &str) -> PyResult<Vec<bool>> {
         let g = self.inner.read().unwrap();
