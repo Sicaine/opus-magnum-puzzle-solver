@@ -59,8 +59,8 @@ header.top { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0,
 label.file { position: relative; overflow: hidden; }
 label.file input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 
-.bench { display: grid; grid-template-columns: minmax(230px, 280px) minmax(0, 1fr) minmax(260px, 330px); gap: 14px; align-items: start; }
-@media (max-width: 1100px) { .bench { grid-template-columns: minmax(220px, 260px) minmax(0, 1fr); } .race { grid-column: 1 / -1; } }
+.bench { display: grid; grid-template-columns: minmax(340px, 420px) minmax(0, 1fr) minmax(260px, 330px); gap: 14px; align-items: start; }
+@media (max-width: 1100px) { .bench { grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); } .race { grid-column: 1 / -1; } }
 @media (max-width: 720px) { .bench { grid-template-columns: minmax(0, 1fr); } }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
 .panel h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.12em; color: var(--muted); margin: 0; font-weight: 600; }
@@ -80,7 +80,7 @@ label.file input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .setbar input { accent-color: var(--accent); vertical-align: -2px; }
 .good { color: var(--good); }
 .recipe a { color: var(--accent); }
-.pz-sums { grid-column: 1 / -1; display: flex; gap: 6px; font-size: 12px; }
+.pz-sums { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 6px; font-size: 12px; }
 .pz-sums span { font-family: var(--font-mono); font-variant-numeric: tabular-nums; min-width: 38px; color: var(--muted); }
 .pz-sums span b { font-weight: 600; }
 .pz-sums .win { color: var(--ink); }
