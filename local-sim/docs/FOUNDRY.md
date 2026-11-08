@@ -1,0 +1,316 @@
+# `foundry@1`: the final runner
+
+One solver that does everything this project has learned, with no feature handed off to another runner. It is
+designed against the simulator (`om-core/src/sim.rs`) and omsim's source (`data/omsim`), with the research from
+`reports/New Opus Magnum solver approach.md` and `reports/Opus Magnum optimization strategy.md`. Nothing is built.
+Numbers marked *estimate* are not measured.
+
+## Scope
+
+Every puzzle the project scores by Sum (cost + cycles + area):
+
+- **All 224 leaderboard puzzles:** 183 normal and 41 polymer (35 height, 5 width, 1 skew). That includes the 7 that
+  `analysis` marks unsupported today: 5 "no way to balance the elements", 1 with the bonder forbidden, and 1 with the
+  triplex bonder forbidden.
+- **The generated and rich puzzle sets**, held-out ones included.
+
+Production puzzles are not in the Sum set: they have no area and are scored differently, and the leaderboard file
+holds none. They are the only thing outside scope. Adding them would mean simulating conduits and chambers first.
+
+## What everything we tried taught, and where it goes
+
+| Tried | What it taught | In `foundry@1` |
+|---|---|---|
+| Planner (A\* over one-arm cyclic programs) | Exact search wins on tiny puzzles, dies on long programs | Seed engine for small puzzles; its cyclic-program idea is the scheduler's loop closure |
+| Width (BFWS over landmarks) | Coverage on odd chemistry where no plan is known; plans are long and one arm at a time | Seed engine where construction fails; its landmarks feed the bounds |
+| NRPA | Learns a decision policy per puzzle; needs a warm start | The topology search's move policy adapts per puzzle the NRPA way |
+| Evolution v3–v6 (MAP-Elites, split, regrip, tighten, reroute, keep-hold, copy, neutral) | Stepping stones matter; structural moves beat point mutations; gains flatten | The local improvement layer and the archive, all eight operators |
+| Pipeline v1–v3 (construction, relay, polymers) | Coverage comes from construction: 192 of 224 with a machine; machines 11–15 × record, 77 % of cycles spent moving single atoms | The main seed engine (all chemistry, polymers), and the source of transfer plans |
+| Hybrid, Polisher, `rl::minimise` | Polishing gives little alone (0.3 %) but is cheap | Last step on every new best |
+| Budget runs (`oml.budget`) | More time is the cheapest gain (60 s closed 29 % of the gap); machines must cross runners and survive runs | Internal portfolio with successive halving; a persistent store of best machines |
+| AlphaZero network | Thousands of instruction decisions with an end-only reward do not learn on two GPUs | No instruction-level learning. Learning only where labels are exact and decisions few (topology ranking) |
+| Research 2026-11 | Records are period-first; exact cyclic scheduling is mature; no GPU win for branchy simulation | The new core: topology + exact scheduler |
+| `OPTIMIZATIONS.md` items 1–37 | The list of known moves, most still open | Every open item is a topology move, a scheduler feature or a finish step (table at the end) |
+
+## Every puzzle feature, and the part that handles it
+
+| Feature | Handled by | What is new |
+|---|---|---|
+| Arms: arm1, arm2, arm3, arm6, piston; tracks, looped tracks | Motion library, topology seats | Multi-gripper grab rule and loop closure modulo 6/g in the scheduler |
+| Van Berlo's and Ravari's wheels | Wheels are arms holding six fixed atoms; their atoms are catalysts at duplication (cell 0) and proliferation (cell 0), as `apply_glyphs` reads them | The scheduler presents the needed element by rotation (`spin` in Pipeline's `reactions`) |
+| Every glyph: bonder, multi-bonder, triplex, unbonder, calcification, duplication, projection, purification, animismus, disposal, unification, dispersion, rejection, division, proliferation, equilibrium (no-op) | Recipe solver (which reactions), transfers (glyph events at rests), scheduler (glyph cells as resources, produced atoms as timed obstacles) | Conversion outputs (purification, animismus, dispersion, unification, division, proliferation, rejection) occupy their output cells from the tick they appear |
+| Quicksilver chemistry, metals | Recipe solver (exact, item R below) | Replaces the bounded `metal_search` with an exact search |
+| Bonds no glyph may make (bonder or triplex forbidden) | Recipe solver: product bonds must come from reagents, extra bonds are cut at an unbonder; Pipeline's `embed` finds where reagents fit | Exact embedding search as part of the recipe |
+| Element balance impossible per loop (5 puzzles) | Finite-horizon recipe: only 6 × output_scale products are needed, so waste may pile on the board instead of looping out | New: the steady-state recipe is no longer required |
+| Disjoint reagents (parts held by invisible links) | Held molecule = bond-and-link component, as `component` and omsim's disjoint-bond table do | Transfers never unbond inside a linked molecule before it is used, since an unbond breaks its links |
+| Disjoint products | omsim consumes an output only as one molecule (`consume_single_output`), so its parts must stay linked: they come from one disjoint reagent kept whole | Recipe forces that reagent to be embedded whole |
+| Polymer outputs (height, width, skew) | A persistent chain: each iteration bonds one repeat unit to the previous iteration's chain end, then pushes the chain one unit; `Polymer::matches` counts | The scheduler supports molecules carried across iterations (recurrence of distance 1) |
+| Several products, output_scale | Recipe counts per product; m products per period; target 6 × scale per product | Mixed-product periods |
+| Forbidden parts (no track, no piston, arm subsets) | `Analysis.allowed_*` filter the motion library and seats | Hub-only topologies cover no-track puzzles, which Pipeline cannot |
+| Halt instruction, non-looping machines | Finite-horizon refinement (stage F below) | Machines that stop after the last product are allowed and often cheaper |
+| Overlap category | Excluded: not legal for Sum | None |
+
+## Architecture
+
+```
+            ┌──────────────── R: exact recipe (steady and finite) ────────────────┐
+puzzle ───► │ B: bounds (period, latency, Sum)                                    │
+            └─────────────┬───────────────────────────────────────────────────────┘
+                          ▼
+   S: seed engines ──► T: transfers ──► G: topology search ──► X: exact schedule ──► F: finite horizon
+   (Pipeline, Width,     (traced from     (redistribute, grow,   (ring masks, DFS,      (unroll 6 iterations,
+    Planner, Grow,        seeds, or from   all moves; ranked by   P from the bound up)   cut returns, pile waste,
+    records)              the recipe)      estimated Sum)                                halt, pre-grab)
+                          ▲                                                                   │
+                          │                                                                   ▼
+                          └─────────── A: archive (MAP-Elites) ◄── L: local improvement ◄── V: simulator check
+                                       every new elite is traced    (Evolution's 8 ops,     from the empty board
+                                       again (fixpoint)             Polisher, peephole)
+```
+
+A **portfolio controller** (part P) shares the CPU between the stages by measured Sum gained per CPU second, per
+puzzle.
+
+### R: exact recipe
+
+- **Problem:** an integer program over the reaction network the puzzle allows. Variables: reagents of each kind
+  taken, reactions of each kind fired (with wheel spins), products made, waste atoms left.
+- **Two modes:**
+  - *steady*: balanced per period, waste to disposal or none;
+  - *finite*: exactly 6 × output_scale products in total, waste stays on the board.
+- **Bonds:** a product bond either comes from a reagent (an `embed` placement) or is made at a glyph the puzzle
+  allows. A reagent bond either goes into a product or is cut at an unbonder.
+- **Method:** branch and bound in Rust over small integers, ordered by the cost of the glyphs needed, with the
+  current `balance` result as the first incumbent. It is exact: no `searches` budget.
+- **Output:** a ranked list of recipes, not one, because the cheapest recipe is not always the fastest machine.
+
+### B: bounds (microseconds, used everywhere)
+
+- **Period:**
+  - 2 ticks per grab per input copy;
+  - the busiest arm's shortest transfer words plus its shortest cyclic return (exact DP over at most 6 transfers);
+  - glyph-cell occupancy per period;
+  - hand-off recurrences.
+- **Latency:** the longest dataflow chain of shortest words, from the first grab to the first output.
+- **Sum lower bound for a topology:** cost (exact) + area (union of part cells and motion sweeps, exact) + L_lb +
+  (6/m − 1)·P_lb.
+  - Branch and bound against the best Sum is sound with it.
+  - Price of an arm against period: one tick ≈ 5 Sum, so arm1 pays at 4 ticks saved, arm2/3/6 at 6, piston at 8.
+
+### S: seed engines (coverage)
+
+The existing engines, embedded the way `evolution@3` already embeds Planner and Width:
+- `pipeline@3`: all chemistry, polymers, relays.
+- `width@2`: odd chemistry.
+- `planner@4`: tiny puzzles.
+- **Grow (new):** compact hub clusters around the recipe's glyphs, built from a station library of hub arm1, arm2
+  shuttle, arm6 spinner, piston push and two arms per input. Placements are mined from non-held-out records:
+  relative positions of arm, glyph and input per recipe step, as counts by canonical shape.
+- **Records (optional, flag):** the leaderboard's own record machine as a seed, for runs that aim at the leaderboard
+  itself. Off for honest held-out tests.
+
+Until a puzzle has its first machine, seeds get all of its time. After that, the controller decides.
+
+### T: transfers
+
+A transfer is: held molecule (its bond-and-link component, shape relative to the gripper), pose before, pose after,
+and the glyph events while it rests (bond here, calcify there). Precedence follows dataflow: the atom dropped at a
+cell is the one grabbed there next.
+
+- **From a machine (any seed or elite):** run it with events on, and cut every grab…drop of every gripper of every
+  arm into transfers. This generalises Evolution's `trace` to multi-gripper arms, wheels and pistons on tracks. A
+  carry whose molecule changes on the way is split at the event.
+- **From a recipe:** Pipeline's plan (which atom goes to which glyph, where it sits in the product) becomes transfers
+  between station cells instead of track rides.
+- **Persistent molecules:** a polymer chain, a molecule held across iterations, or a buffer stock become recurrence
+  edges with iteration distance 1.
+
+### G: topology search
+
+A topology: arm seats (type, base, length, track or none), each transfer's arm and gripper (or a relay of two arms
+through a new hand-off cell), and station positions.
+
+**Moves** cover every open item of `OPTIMIZATIONS.md`:
+- add an arm on the busiest arm's longest transfer (split; Evolution's `split` generalised);
+- relay a long carry through a hand-off cell;
+- two arms per input (#4); duplicate a bottleneck glyph and alternate its users (#3);
+- merge two lightly used arms (#16); swap a one-gripper arm for a multi-gripper arm and drop its walk back (#1, #6,
+  #7);
+- piston → plain arm, trim track, drop an idle arm (#15, #17);
+- slide a station one hex towards its arms (compaction, #18); move a glyph to where a molecule already rests (#13);
+- copy a whole chain beside itself to halve the period (#8); an output spinner that only clears the assembly point
+  (#9);
+- remove a hand-off by merging adjacent transfers (#11);
+- swap the recipe for the next one in R's list.
+
+**Search:**
+- Beam search with NRPA-style adaptive move weights per puzzle, ranked by B's Sum bound, deduplicated by a canonical
+  hash under rotation and translation (mirrors change chirality and are not used).
+- A move is applied only if its bound beats the current best Sum. The rate floor (#5, #27) stops arm additions once P
+  meets the input limit.
+- **LNS:** destroy one region (an arm and its transfers, or a station and its neighbours) of an elite, then let G and
+  X rebuild it.
+
+### X: exact schedule
+
+**Motion library**, per (arm type, length, gripper, held shape, start pose, end pose):
+- Up to a handful of instruction words, found by BFS over the arm's own kinematics in its local frame. Alternatives
+  include the other turn direction, pivot before or after, and track first.
+- Each word carries, per half-tick, masks of the cells its atoms and moving base touch, and its rest cells at the
+  end of each half-tick.
+- The masks are recorded by a hook in `motion_phase` that reuses the simulator's own sampling (increments, radii), so
+  they agree with the simulator by construction. The hook costs nothing when off.
+- Words are computed once per arm frame, rotated or translated by table, and cached across puzzles in a sharded
+  global map.
+
+**Variables:** per arm, the cyclic order of its transfers, one word per transfer and per return, the blanks between
+them, and a phase. Wheels: one rotation word per needed spin.
+
+**Constraints**, as AND tests on ring masks `[u64; N]` (const-generic; N = 2 covers P ≤ 64 at half-tick resolution):
+
+| Constraint | Rule |
+|---|---|
+| Cells | At most one atom or base per cell per half-tick. Static parts, resting atoms, inputs (occupied except while their atom is carried off, refilled at the end of that half-cycle) and conversion outputs (from the tick they appear) count |
+| Moving against moving | Two moving atoms at the same half-tick conflict if their touched cells intersect. Conservative: never accepts a collision, may cost a tick |
+| Glyph cells | Only the intended rest at the intended tick; bonder and triplex cells checked as pairs, since a bonder bonds any two atoms |
+| Grabs | Every gripper of the arm grabs whatever is under it (`grab_phase`), so the other grippers' cells must be empty |
+| Holds | Two arms holding one molecule move identically or not at all |
+| Hand-offs | Drop before grab on the shared cell; the resting interval occupies it; it fits before the next delivery |
+| Loop closure | Rotation modulo 6/g, piston length and track position return to start |
+
+**Search:**
+- DFS with arms ordered upstream first along dataflow, so each downstream window is narrow. Within an arm: phase,
+  transfer order, words, then blanks.
+- An occupancy conflict cuts a branch immediately, and failed partial assignments are hashed as nogoods.
+- P walks up from the bound (feasibility is not monotone, so no binary search). The scheduler minimises cycles
+  L + (6/m − 1)·P and stops walking when 5·(P − P_best) exceeds the latency still to gain.
+- An explicit stack, so a solve pauses at the end of a slice and resumes.
+
+### F: finite horizon
+
+Sum counts cycles to the last product, so the machine need not keep looping. This stage unrolls the modulo schedule
+into the six iterations and makes these cuts:
+
+- **Prologue:** an arm's `start` is the first tick of its stage-0 work. Motions of earlier stages find no atoms and do
+  nothing, as in the simulator.
+- **Epilogue:** drop returns, waste trips and buffer refills after their last use. Arms with nothing left halt
+  (`B`).
+- **Waste:** in finite-recipe mode, waste stays where it is released, if the cell stays clear of later motion.
+- **Pre-grab and "last reagent never rests"** (#10, #14): shift the first iteration's grabs earlier wherever the masks
+  allow.
+
+The result is checked against the plain modulo machine, and the lower true Sum wins.
+
+### V: check from the empty board
+
+- `evaluate` with stored options, as every runner does. A start-up failure adds one lead tick on the failing arm and
+  retries a few times, then becomes a nogood for X.
+- Faster than today: steady-state detection like omsim's `steady-state.c`. Snapshot at period boundaries; once the
+  board repeats, the remaining cycles to the target are computed, not simulated. The final record is always simulated
+  in full.
+
+### L: local improvement
+
+On each new elite:
+- Evolution's eight operators: split, tighten, reroute, polish, regrip, copy, keep-hold, neutral.
+- The `Polisher`.
+- A cost peephole: drop idle arms, trim track, remove unused glyphs (`rl::minimise`).
+
+Every improvement goes back to the archive.
+
+### A: archive and fixpoint
+
+- **MAP-Elites cells:** (arms, period / 4, cost bucket, recipe, lineage). Stepping stones survive while a machine with
+  more arms is still worse on Sum.
+- **Fixpoint:** every new elite is traced again by T, so a machine improved by L gets a new exact schedule and a new
+  topology search around it.
+
+### P: portfolio controller
+
+- **Within a puzzle:** a bandit over stages (S, G+X, F, L, LNS), rewarded by Sum gained per CPU second, with
+  discounted counts as in Evolution v3.
+- **Across puzzles:** in budget runs, successive halving (#20). More time goes to puzzles whose bound is far below
+  their best Sum, and a puzzle stops when best Sum equals its bound.
+- **Persistent store:** every best machine goes to `opus-lab-results.json` and `results/` (`tools/save_progress.py`),
+  and every run starts from the best known machine of any runner (#21, #22).
+
+## Compute and performance
+
+| Step | Cost per call *estimate* | Volume per puzzle |
+|---|---|---|
+| B bound | ~1 µs | 10^5–10^6 |
+| Motion word with masks | 10–100 µs, cached for good | hundreds at first, then near zero |
+| X schedule of one topology | 0.1–10 ms | 10^2–10^4 |
+| V check (with steady-state cut-off) | 0.3–3 ms | one per schedule and per L move |
+| R recipe | 1–100 ms once | 1 |
+
+**Threads:**
+- Parallel across puzzles and across topologies, never inside one DFS.
+- One puzzle per worker in budget runs, `iterate(ms)` slices in the race.
+- The only shared structure is the motion cache (sharded, read-mostly).
+
+**Hot path:**
+- No allocation in DFS or bounds: preallocated stacks, masks on the stack, `FxHash`.
+- Masks rotate with a two-word funnel shift; when a transfer changes, only the arms it touches are re-checked.
+
+**Avoid repeated work:**
+- An evaluation cache keyed by a hash of the compiled machine.
+- Bounds before every simulation (#23).
+- Steady-state cut-off in V.
+
+**GPUs:** none in the core.
+- The topology ranker (next section) is a few thousand parameters and runs faster on the CPU than a GPU round trip
+  would take.
+- The research found no case where moving this kind of branchy simulation or search to a GPU beats 24 optimised
+  cores.
+- The GPUs stay off, at €0.
+
+## Learning, on the same machinery (parity rule)
+
+- **The topology ranker:** a small model, trained online per run from every X call. Inputs are topology features
+  (per-arm loads, bound, hand-offs, cost, area, recipe); the target is the exact cycles X reaches, or infeasible. It
+  reorders G's beam once it ranks better than B's bound on recent calls. Labels are exact and decisions few: the
+  opposite of what sank AlphaZero here.
+- **The same parts exposed in `om-py`:** bounds, transfers, topology moves, scheduler. Any learner, the old trainer
+  included, can use the scheduler as its action (P3's idea at the right level). That gives the ML side every feature
+  the classical side has.
+
+## Correctness, built in
+
+- Every machine `foundry@1` reports has passed the simulator from an empty board, like every other runner's.
+- New machine kinds (wheels in combination, halting machines, polymers from new topologies) still need omsim before
+  they count as records, through the existing publish path (`oml.budget publish`). That is the project rule from the
+  omsim rejections.
+
+## What gets built, in one go
+
+| Part | File | Lines *estimate* |
+|---|---|---|
+| Runner, registry entry, slice loop, controller P, store | `solvers/foundry/mod.rs` | 450 |
+| R exact recipe (steady and finite, bonds from reagents) | `solvers/foundry/recipe.rs` | 500 |
+| B bounds and Sum estimate | `solvers/foundry/bound.rs` | 300 |
+| T transfers (multi-gripper, wheels, tracks, persistent molecules) | `solvers/foundry/transfer.rs` | 500 |
+| Motion library and the `motion_phase` hook | `solvers/foundry/motion.rs`, `sim.rs` | 500 |
+| G topology search, all moves, LNS, Grow and station mining | `solvers/foundry/topology.rs`, `stations.rs` | 1,100 |
+| X ring-mask scheduler | `solvers/foundry/schedule.rs` | 700 |
+| F finite horizon | `solvers/foundry/finite.rs` | 350 |
+| V steady-state cut-off | `sim.rs` | 150 |
+| L and A (reusing `evo3.rs` operators, `Polisher`, `minimise`) | `solvers/foundry/improve.rs` | 300 |
+| Topology ranker | `solvers/foundry/rank.rs` | 200 |
+| `om-py` exposure | `om-py/src/lib.rs` | 150 |
+
+About 5,200 lines of Rust. The runner appears in the Race tab next to Planner, Evolution, Width and Pipeline.
+
+## Risks that remain
+
+These are risks to how good it gets, not features it lacks.
+
+1. **The topology search is a search, not a proof.** It may not find a record's shape. That is why seeds, Grow, LNS
+   and the fixpoint all feed it.
+2. **Record tricks finer than the model:** atoms passing within a hair of each other (the conservative rule costs a
+   tick there), and wands. The tick is recovered by L's `tighten` on the final machine, because the simulator decides
+   there, not the model.
+3. **Simulator fidelity:** 6 of 20,923 replayed records still differ from omsim on cycles or cost. The omsim gate
+   catches it.
+4. **Honest expectation:** 2–4 × the record Sum where the core applies, against 11–15 × now (*estimate*). Records at
+   proven bounds are not a promise.
