@@ -494,6 +494,9 @@ const OPS: [Op; 8] = [Op::Split, Op::Tighten, Op::Reroute, Op::Polish, Op::Regri
 
 pub struct Evo3 {
     pub base: Base,
+    /// Set by `foundry`: retimes every structural candidate (split, regrip, keep hold, copy, seeds), whose arms still
+    /// take turns, so that the overlapped machine competes too. `None` for `evolution@*`, which then behaves as before.
+    pub retime: Option<fn(&Puzzle, &Solution) -> Option<(Solution, Score)>>,
     /// operators in use: v3 has the first four, then v4 five, v5 six, v6 all
     ops: usize,
     copied: FxHashSet<String>,
@@ -516,7 +519,7 @@ pub struct Evo3 {
 
 impl Evo3 {
     pub fn new(p: &Puzzle, seed: u32, version: u8) -> Evo3 {
-        Evo3 { base: Base::new(p, seed), ops: match version { 3 => 4, 4 => 5, 5 => 6, _ => OPS.len() }, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
+        Evo3 { base: Base::new(p, seed), retime: None, ops: match version { 3 => 4, 4 => 5, 5 => 6, _ => OPS.len() }, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
                plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0, copies_tried: 0, copies_valid: 0, total_plays: Default::default(), total_wins: Default::default() }
     }
     /// Simulate for at most `limit` cycles.
@@ -526,6 +529,14 @@ impl Evo3 {
     }
     /// Keep a machine if it beats its cell; true when the archive changed.
     fn offer(&mut self, sol: &Solution, sc: Score, line: u32, how: &str) -> bool {
+        let mut changed = self.offer_plain(sol, sc, line, how);
+        if let Some(f) = self.retime.filter(|_| matches!(how, "split" | "regrip" | "keep hold" | "copy" | "seed" | "seed from another runner")) {
+            self.base.evals += 1;
+            if let Some((s, r)) = f(&self.base.p, sol) { changed |= self.offer_plain(&s, r, line, &format!("{how}, retimed")); }
+        }
+        changed
+    }
+    fn offer_plain(&mut self, sol: &Solution, sc: Score, line: u32, how: &str) -> bool {
         if self.base.record(sol, sc, how) { self.best_arms = sol.arms.len(); }
         let cell = cell_of(sol, line);
         if self.archive.get(&cell).map_or(false, |e| e.score.sum <= sc.sum) { return false; }

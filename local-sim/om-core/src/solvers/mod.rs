@@ -11,6 +11,7 @@ pub mod nrpa;
 pub mod hybrid;
 pub mod width;
 pub mod pipeline;
+pub mod foundry;
 
 use crate::chem::*;
 use crate::sim::*;
@@ -111,6 +112,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("pipeline@1", "Pipeline: builds a machine by construction, one atom at a time, on one piston arm and a long track"),
     ("pipeline@2", "Pipeline v2: v1 + a piston per stretch of track, handing atoms along like a relay"),
     ("pipeline@3", "Pipeline v3: v2 + Evolution on every new best machine, which overlaps the arms; also polymers"),
+    ("foundry@1", "Foundry: construction and Evolution v6 for machines, every machine retimed exactly to its shortest period"),
 ];
 pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> {
     Some(match key {
@@ -132,6 +134,7 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "pipeline@1" | "pipeline" => Box::new(pipeline::Pipeline::new(p, seed, 0)),
         "pipeline@2" => Box::new(pipeline::Pipeline::new(p, seed, 12)),
         "pipeline@3" => Box::new(pipeline::Squeezed::new(p, seed, 12)),
+        "foundry@1" | "foundry" => Box::new(foundry::Foundry::new(p, seed)),
         _ => return None,
     })
 }

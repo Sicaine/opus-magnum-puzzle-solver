@@ -302,6 +302,25 @@ pub struct State {
     pub area: Option<FxHashSet<u32>>,
     pub ev: Option<Events>,
     pub producing: Vec<(i32, i32, u8)>,
+    /// Hexes each arm's instructions touch, for `foundry`'s retimer. `None` everywhere else, and then free.
+    pub trace: Option<Box<Vec<Touch>>>,
+}
+
+/// One hex an arm's instruction touched in a cycle. `rest`: an atom ends a half there, or a gripper grabs or drops
+/// there (what glyphs, inputs and outputs see). Otherwise the hex lies within one hex spacing of a moving atom or base,
+/// which any collision with that motion needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Touch { pub cycle: u32, pub arm: u16, pub hex: u32, pub rest: bool }
+
+/// Every hex whose centre lies within one hex spacing of the point: two atoms closer than a collision always share
+/// one, and so do an atom and a base.
+fn touch_near(tr: &mut Vec<Touch>, cycle: u32, arm: usize, x: f64, y: f64) {
+    let (hu, hv) = from_xy(x, y);
+    for d in -1i32..6 {
+        let (u, v) = if d < 0 { (hu, hv) } else { (hu + DIRS[d as usize].0, hv + DIRS[d as usize].1) };
+        let (cx, cy) = (u as f64 + v as f64 / 2.0, v as f64 * SQ3_2);
+        if (x - cx) * (x - cx) + (y - cy) * (y - cy) < 1.0 { tr.push(Touch { cycle, arm: arm as u16, hex: hex_key(u, v), rest: false }); }
+    }
 }
 
 impl State {
@@ -313,6 +332,7 @@ impl State {
             area: if area { Some(rt.footprint.iter().copied().collect()) } else { None },
             ev: if events { Some([0; crate::chem::N_GLYPHS]) } else { None },
             producing: vec![],
+            trace: None,
         };
         st.mount_wheels(rt);
         st.spawn_inputs(rt);
@@ -321,7 +341,7 @@ impl State {
     }
     /// A copy for search (no area tracking, no event counters).
     pub fn search_clone(&self) -> State {
-        State { area: None, ev: None, err: None, err_at: None, ..self.clone() }
+        State { area: None, ev: None, err: None, err_at: None, trace: None, ..self.clone() }
     }
     #[inline] pub fn at(&self, u: i32, v: i32) -> Option<u32> { self.grid.get(&hex_key(u, v)).copied() }
     #[inline] fn mark(&mut self, u: i32, v: i32) { if let Some(a) = self.area.as_mut() { a.insert(hex_key(u, v)); } }
@@ -596,6 +616,11 @@ impl State {
             let c = self.inst_for(rt, i, ov);
             let arm = &rt.arms[i];
             if arm.kind.wheel() { continue; }
+            if (c == b'f' || c == b'r') && self.trace.is_some() {
+                let cycle = self.cycle;
+                let hexes: Vec<u32> = (0..arm.grips.len()).map(|gi| { let (u, v) = Self::grip_pos(arm, &self.arms[i], gi); hex_key(u, v) }).collect();
+                if let Some(tr) = self.trace.as_mut() { for hex in hexes { tr.push(Touch { cycle, arm: i as u16, hex, rest: true }); } }
+            }
             if c == b'f' && !self.arms[i].grabbing {
                 self.arms[i].grabbing = true;
                 for gi in 0..arm.grips.len() {
@@ -633,6 +658,8 @@ impl State {
         let mut atom_move: Vec<i32> = vec![-1; self.atoms.len()];
         let mut upds: Vec<Upd> = vec![];
         let mut moved = vec![false; rt.arms.len()];
+        let tracing = self.trace.is_some();
+        let mut mv_arms: Vec<Vec<usize>> = vec![];
         for i in 0..rt.arms.len() {
             let c = self.inst_for(rt, i, ov);
             if !MOTION.contains(&c) { continue; }
@@ -672,9 +699,11 @@ impl State {
                 let prev = atom_move[h as usize];
                 if prev >= 0 {
                     if !equal(&moves[prev as usize], &mv) { let a = self.atoms[h as usize]; self.fail("atom moved in two directions simultaneously", a.u, a.v); return; }
+                    if tracing && !mv_arms[prev as usize].contains(&i) { mv_arms[prev as usize].push(i); }
                     continue;
                 }
                 let idx = moves.len() as i32;
+                if tracing { mv_arms.push(vec![i]); }
                 for a in self.component(h) { if atom_move[a as usize] < 0 { atom_move[a as usize] = idx; mv.atoms.push(a); } }
                 moves.push(mv);
             }
@@ -719,6 +748,37 @@ impl State {
             let (dx, dy) = tr.map_or((0.0, 0.0), |t| to_xy(t.0, t.1));
             Base { x, y, dx, dy, moving: tr.is_some() }
         }).collect();
+        if tracing {
+            // fine samples, independent of the step this cycle uses, so the record covers any cycle it joins later
+            let cycle = self.cycle;
+            let mut tr = std::mem::take(self.trace.as_mut().unwrap().as_mut());
+            for mo in &movers {
+                let mv = &moves[mo.mv];
+                let at = self.atoms[mo.slot as usize];
+                let mut end = (0.0, 0.0);
+                for k in 0..=32 {
+                    let t = k as f64 / 32.0;
+                    let (x, y) = if mv.rot {
+                        let ang = t * std::f64::consts::PI / 3.0;
+                        let sn = if mv.k > 0 { ang.sin() } else { -ang.sin() };
+                        let (rx, ry) = (mo.x0 - mv.px, mo.y0 - mv.py);
+                        (mv.px + rx * ang.cos() - ry * sn, mv.py + rx * sn + ry * ang.cos())
+                    } else { (mo.x0 + mv.dx * t, mo.y0 + mv.dy * t) };
+                    for &a in &mv_arms[mo.mv] { touch_near(&mut tr, cycle, a, x, y); }
+                    end = (x, y);
+                }
+                let (eu, ev) = from_xy(end.0, end.1);
+                for &a in &mv_arms[mo.mv] {
+                    tr.push(Touch { cycle, arm: a as u16, hex: hex_key(at.u, at.v), rest: true });
+                    tr.push(Touch { cycle, arm: a as u16, hex: hex_key(eu, ev), rest: true });
+                }
+            }
+            for (i, b) in bases.iter().enumerate() {
+                if !b.moving { continue; }
+                for k in 0..=32 { let t = k as f64 / 32.0; touch_near(&mut tr, cycle, i, b.x + b.dx * t, b.y + b.dy * t); }
+            }
+            *self.trace.as_mut().unwrap().as_mut() = tr;
+        }
         let r2 = |a: f64| a * a;
         let aa2 = r2(2.0 * ATOM_R); let ab2 = r2(ATOM_R + BASE_R); let ap2 = r2(ATOM_R + PRODUCED_R); let bb2 = r2(2.0 * BASE_R); let bp2 = r2(BASE_R + PRODUCED_R);
         let mut stat: Vec<(f64, f64, i32, i32)> = vec![];
