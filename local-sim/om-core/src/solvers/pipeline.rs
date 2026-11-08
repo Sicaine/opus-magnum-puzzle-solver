@@ -558,7 +558,9 @@ impl Plant {
 /// One piston on a straight track, stations on both sides, buffers after them, then the bonders and the outputs,
 /// all above the track, with room for a growing product. Each reagent has its own unbonders.
 #[allow(clippy::type_complexity)]
-fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32, zone: i32) -> Option<(Solution, Vec<Hex>, Vec<Vec<Fragment>>, Vec<Vec<Hex>>)> {
+/// `gap`: free hexes after each part along a side of the track (1 as built; `foundry` also tries 0, so that arms ride
+/// less between stations).
+fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32, zone: i32, gap: i32) -> Option<(Solution, Vec<Hex>, Vec<Vec<Fragment>>, Vec<Vec<Hex>>)> {
     if !an.allowed_track || !an.arm_types.contains(&ArmType::Piston) { return None; }
     let mut sol = Solution::default();
     let mut occ: FxHashSet<u32> = (-8..600).map(|u| hex_key(u, 0)).collect();
@@ -582,7 +584,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32, zone: i32) -> O
             let umin = c.iter().map(|h| h.0).min()?;
             let du = cursor[side] - umin;
             let c = cells_at(cells, du, dv, rot);
-            cursor[side] = c.iter().map(|h| h.0).max()? + 2;
+            cursor[side] = c.iter().map(|h| h.0).max()? + 1 + gap;
             take(occ, &c);
             return Some((du, dv, rot));
         }
@@ -677,7 +679,7 @@ fn lay_out(p: &Puzzle, an: &Analysis, rng: &mut Rng, store: i32, zone: i32) -> O
                 take(&mut occ, &c);
                 clearings.push((at, w + 1));
                 sol.glyphs.push(GlyphPart { kind: GlyphType::Unbonder, u: at.0, v: at.1, rot: r });
-                cursor[side] = x + 3;
+                cursor[side] = x + 2 + gap;
             }
             cursor[side] += w;
         }
@@ -808,7 +810,8 @@ fn analysis_of(p: &Puzzle, analyze: fn(&Puzzle) -> Analysis) -> Analysis {
     analyze(&q)
 }
 
-pub struct Pipeline { base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32, loops: u32, zone: i32 }
+pub struct Pipeline { base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32, loops: u32, zone: i32, /// try tight layouts (no free hex between parts) on every other attempt
+    pub tight: bool }
 impl Pipeline {
     /// `zone`: hexes of track per piston, 0 for one piston on the whole track.
     pub fn new(p: &Puzzle, seed: u32, zone: i32) -> Pipeline { Pipeline::with_analysis(p, seed, zone, analysis(p)) }
@@ -816,12 +819,12 @@ impl Pipeline {
     pub fn with_analysis(p: &Puzzle, seed: u32, zone: i32, an: Analysis) -> Pipeline {
         let mut base = Base::new(p, seed);
         base.an = an;
-        Pipeline { base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0, zone }
+        Pipeline { base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0, zone, tight: false }
     }
     fn attempt(&mut self) {
         self.tries += 1;
         let (p, an) = (self.base.p.clone(), self.base.an.clone());
-        let Some((mut sol, buffers, fragments, hand)) = lay_out(&p, &an, &mut self.base.rng, self.store, self.zone) else { *self.fails.entry("layout").or_default() += 1; return };
+        let Some((mut sol, buffers, fragments, hand)) = lay_out(&p, &an, &mut self.base.rng, self.store, self.zone, if self.tight && self.tries % 2 == 0 { 0 } else { 1 }) else { *self.fails.entry("layout").or_default() += 1; return };
         let Some(mut plant) = Plant::new(&p, &an, &sol, buffers, fragments, hand) else { *self.fails.entry("compile").or_default() += 1; return };
         let (mut rng, target) = (crate::geom::Rng::new(self.base.rng.int(1 << 30) as u32 + 1), self.base.target);
         let wanted = an.recipe.as_ref().map_or(vec![1; p.products.len()], |r| r.product_counts.clone());
@@ -976,7 +979,7 @@ pub fn survey_moves(p: &Puzzle, seed: u32, tries: u32, check: usize) -> serde_js
     let an = analysis(p);
     let mut rng = Rng::new(seed.max(1));
     for t in 0..tries {
-        let Some((sol, buffers, fragments, hand)) = lay_out(p, &an, &mut rng, 0, 0) else { continue };
+        let Some((sol, buffers, fragments, hand)) = lay_out(p, &an, &mut rng, 0, 0, 1) else { continue };
         let Some(mut plant) = Plant::new(p, &an, &sol, buffers, fragments, hand) else { continue };
         plant.log = Some(vec![]);
         let mut brng = Rng::new(rng.int(1 << 30) as u32 + 1);
@@ -1018,7 +1021,7 @@ pub(crate) fn macro_plant(p: &Puzzle, seed: u32) -> Option<(Solution, Plant)> {
     if !an.supported { return None; }
     let mut rng = Rng::new(seed.max(1));
     for _ in 0..20 {
-        let Some((sol, buffers, fragments, hand)) = lay_out(p, &an, &mut rng, 0, 0) else { continue };
+        let Some((sol, buffers, fragments, hand)) = lay_out(p, &an, &mut rng, 0, 0, 1) else { continue };
         if let Some(plant) = Plant::new(p, &an, &sol, buffers, fragments, hand) { return Some((sol, plant)); }
     }
     None

@@ -14,6 +14,7 @@
 
 pub mod retime;
 pub mod topology;
+pub mod compact;
 
 use super::evo3::Evo3;
 use super::pipeline::{self, Pipeline};
@@ -25,7 +26,7 @@ use std::collections::BTreeMap;
 const QUEUE: usize = 24;
 /// Size caps: a queued machine is retimed once and may take a second or two; Evolution's hook runs often.
 const QUEUE_OPS: usize = 20_000;
-const QUEUE_CYCLES: u32 = 6_000;
+const QUEUE_CYCLES: u32 = 30_000;
 const HOOK_OPS: usize = 3_000;
 const HOOK_CYCLES: u32 = 2_000;
 
@@ -46,6 +47,10 @@ pub struct Foundry {
     /// machines whose offloads were tried, and the counts (candidates, accepted, improved)
     topo_seen: FxHashSet<u64>,
     topo: (u32, u32, u32),
+    /// compactions: (candidates, accepted, improved)
+    compact: (u32, u32, u32),
+    /// wall milliseconds per activity: construction, evolution, topology, retime queue (not discounted)
+    total_ms: [f64; 4],
     retimed: u32,
     improved: u32,
     rejected: u32,
@@ -66,11 +71,13 @@ impl Foundry {
         // from reagents kept whole. Elsewhere the usual one, whose recipes close their loops
         let usual = pipeline::analysis(p);
         base.an = if usual.supported { usual } else { pipeline::analysis_finite(p) };
-        let build = Pipeline::with_analysis(p, seed ^ 0x51ed_270b, 12, base.an.clone());
+        let mut build = Pipeline::with_analysis(p, seed ^ 0x51ed_270b, 12, base.an.clone());
+        // every other layout without free hexes between stations: shorter rides
+        build.tight = true;
         let mut evo = Evo3::new(p, seed ^ 0x9e37_79b9, 6);
         evo.base_mut().an = base.an.clone();
         evo.retime = Some(retimed_best);
-        Foundry { base, build, evo, queue: vec![], seen: FxHashSet::default(), given: [u32::MAX; 2], gain: [1.0; 3], spent: [1.0; 3], topo_seen: FxHashSet::default(), topo: (0, 0, 0), retimed: 0, improved: 0, rejected: 0, forbidden: 0, skips: BTreeMap::new(), last: None, held: vec![] }
+        Foundry { base, build, evo, queue: vec![], seen: FxHashSet::default(), given: [u32::MAX; 2], gain: [1.0; 3], spent: [1.0; 3], topo_seen: FxHashSet::default(), topo: (0, 0, 0), compact: (0, 0, 0), total_ms: [0.0; 4], retimed: 0, improved: 0, rejected: 0, forbidden: 0, skips: BTreeMap::new(), last: None, held: vec![] }
     }
 
     /// Keep a machine if the puzzle allows its parts and instructions and it beats the best.
@@ -156,6 +163,17 @@ impl Foundry {
         for sol in src {
             if std::time::Instant::now() >= end { break; }
             if !self.topo_seen.insert(retime::machine_hash(&sol)) { continue; }
+            // compaction first: empty stretches of track cut out, the timing kept, then retimed
+            for c in compact::compactions(&self.base.p, &sol) {
+                if std::time::Instant::now() >= end { break; }
+                self.compact.0 += 1;
+                self.base.evals += 1;
+                let Some(sc) = evaluate(&self.base.p, &c, EvalOpts::stored()).score else { continue };
+                self.compact.1 += 1;
+                if self.offer(&c, sc, "compacted: an empty stretch of track cut out") { self.compact.2 += 1; }
+                self.feed(&c);
+                self.enqueue(c, sc.sum, "compacted");
+            }
             let cands = topology::offloads(&self.base.p, &self.base.an, &sol);
             let mut stone: Option<(Solution, Score)> = None;
             for c in cands {
@@ -180,6 +198,7 @@ impl Foundry {
         let t = std::time::Instant::now();
         let g0 = if i == 2 { self.topology(ms) } else { self.part(i).iterate(ms); 0.0 };
         let g = self.collect() + g0;
+        self.total_ms[i] += t.elapsed().as_secs_f64() * 1e3;
         self.spent[i] = self.spent[i] * 0.97 + t.elapsed().as_secs_f64() * 1e3;
         self.gain[i] = self.gain[i] * 0.97 + g;
     }
@@ -214,7 +233,9 @@ impl Solver for Foundry {
         let end = deadline(ms);
         // retiming is exact and cheap next to search: queued machines first
         // retiming is exact and cheap next to search: queued machines first
+        let tq = std::time::Instant::now();
         while !self.queue.is_empty() && std::time::Instant::now() < end { self.retime_one(); }
+        self.total_ms[3] += tq.elapsed().as_secs_f64() * 1e3;
         let left = (end.saturating_duration_since(std::time::Instant::now())).as_secs_f64() * 1e3;
         if self.base.best.is_none() {
             // coverage first: construction and Evolution's seed engines until any machine exists
@@ -259,6 +280,8 @@ impl Solver for Foundry {
             "retime": { "tried": self.retimed, "improved": self.improved, "rejectedBySimulator": self.rejected, "skipped": self.skips, "queued": self.queue.len(), "last": self.last.map(|l| serde_json::json!({"ops": l.0, "edges": l.1, "periodBefore": l.2, "periodAfter": l.3})) },
             "hook": { "calls": calls, "msPerCall": us as f64 / 1e3 / calls.max(1) as f64 },
             "forbiddenParts": self.forbidden,
+            "msSpent": { "construction": self.total_ms[0] as u64, "evolution": self.total_ms[1] as u64, "topology": self.total_ms[2] as u64, "retimeQueue": self.total_ms[3] as u64 },
+            "compaction": { "candidates": self.compact.0, "accepted": self.compact.1, "improved": self.compact.2 },
             "topology": { "candidates": self.topo.0, "accepted": self.topo.1, "improved": self.topo.2, "machinesTried": self.topo_seen.len() },
             "gainPerMs": PARTS.iter().enumerate().map(|(i, n)| (n.to_string(), serde_json::json!(self.gain[i] / self.spent[i]))).collect::<serde_json::Map<_, _>>(),
             "best": self.base.best.as_ref().map(|b| b.how.clone()),
