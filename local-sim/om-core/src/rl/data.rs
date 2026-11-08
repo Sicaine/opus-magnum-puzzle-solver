@@ -467,9 +467,9 @@ pub fn leaderboard_demos(repo: &std::path::Path, puzzles: &HashMap<String, Puzzl
 // A restart used to lose all self-play: for thousands of steps batches were nearly all demonstrations, and the
 // network lost about a third of what it solved. The episodes are saved with each checkpoint and loaded at start.
 
-const MAGIC: &[u8; 8] = b"OMSP0002";
-/// The first format: dense rows of 12 actions.
-const MAGIC_V1: &[u8; 8] = b"OMSP0001";
+/// Files before version 3 are not read: self-play kept a designed layout's task in place of the task that designs
+/// it, so their design episodes replay wrongly, and nothing in the file tells them apart.
+const MAGIC: &[u8; 8] = b"OMSP0003";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedTask { key: String, puzzle: Puzzle, layout: Solution, limit: u32, design: u32, #[serde(default)] macro_seed: u32 }
@@ -539,16 +539,16 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
     let b = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> { let s = b.get(at..at + n).ok_or("file ends early")?; at += n; Ok(s) };
-    let v1 = match take(8)? { m if m == MAGIC => false, m if m == MAGIC_V1 => true, _ => return Err("not a self-play file".into()) };
+    if take(8)? != MAGIC { return Err("not a self-play file of this version".into()); }
     let rd = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
     let nt = rd(take(4)?) as usize;
-    let mut tasks = Vec::with_capacity(nt);
+    // a task that cannot be built again (an older file kept a half-designed layout) drops its episodes, not the file
+    let mut tasks: Vec<Option<Arc<Task>>> = Vec::with_capacity(nt);
     for _ in 0..nt {
         let n = rd(take(4)?) as usize;
         let t: SavedTask = serde_json::from_slice(take(n)?).map_err(|e| e.to_string())?;
-        let mut task = if t.macro_seed != 0 { Task::macro_task(&t.key, t.puzzle, t.macro_seed, t.limit)? } else if t.design != 0 { Task::designed(&t.key, t.puzzle, t.design)? } else { Task::new(&t.key, t.puzzle, t.layout)? };
-        if let Some(x) = Arc::get_mut(&mut task) { x.limit = t.limit; }
-        tasks.push(task);
+        let task = if t.macro_seed != 0 { Task::macro_task(&t.key, t.puzzle, t.macro_seed, t.limit) } else if t.design != 0 { Task::designed(&t.key, t.puzzle, t.design) } else { Task::new(&t.key, t.puzzle, t.layout) };
+        tasks.push(task.ok().map(|mut task| { if let Some(x) = Arc::get_mut(&mut task) { x.limit = t.limit; } task }));
     }
     let ne = rd(take(4)?) as usize;
     let mut eps = Vec::with_capacity(ne);
@@ -563,16 +563,12 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
         let n = rd(take(4)?) as usize;
         let exec = take(n)?.to_vec();
         let n = rd(take(4)?) as usize;
-        let mut policy = Targets::default();
-        if v1 {
-            let dense: Vec<f32> = take(n * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-            for row in dense.chunks(N_INS) { policy.push(row); }
-        } else {
-            policy.start = take((exec.len() + 1) * 4)?.chunks_exact(4).map(rd).collect();
-            policy.ent = take(n * 5)?.chunks_exact(5).map(|c| (c[0], f32::from_le_bytes(c[1..5].try_into().unwrap()))).collect();
-        }
+        let policy = Targets {
+            start: take((exec.len() + 1) * 4)?.chunks_exact(4).map(rd).collect(),
+            ent: take(n * 5)?.chunks_exact(5).map(|c| (c[0], f32::from_le_bytes(c[1..5].try_into().unwrap()))).collect(),
+        };
         let mut mrec = None;
-        if !v1 {
+        {
             let rows = rd(take(4)?);
             if rows != u32::MAX {
                 let mut r = super::macros::MacroRec::default();
@@ -584,7 +580,7 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
                 mrec = Some(Arc::new(r));
             }
         }
-        eps.push(Episode { task, exec, policy, value, max_len, source, outcome, marks: Default::default(), mrec });
+        if let Some(task) = task { eps.push(Episode { task, exec, policy, value, max_len, source, outcome, marks: Default::default(), mrec }); }
     }
     Ok(eps)
 }

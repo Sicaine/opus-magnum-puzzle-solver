@@ -321,6 +321,7 @@ impl SelfPlay {
         let chunk = self.slots.len().div_ceil(threads.max(1)).max(1);
         // advance searches in parallel; finished decisions are applied here too
         let one_pass = self.one_pass;
+        let tasks = &self.tasks;
         let results: Vec<Vec<(usize, Vec<f32>, Option<Episode>, Option<Episode>)>> = std::thread::scope(|sc| {
             let hs: Vec<_> = self.slots.chunks_mut(chunk).enumerate().map(|(ci, ch)| {
                 let cfg = &cfg; let thr = &thr;
@@ -348,7 +349,7 @@ impl SelfPlay {
                                 let z = reward(&o, thr[s.task], cfg.obj);
                                 let vals = std::mem::take(&mut s.vals);
                                 let demo = if !o.ok && o.last_closed > 0 && !one_pass && s.env.macros.is_none() { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
-                                done.push((ci * chunk + k, vals, Some(Episode { task: s.env.task.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default(), mrec: s.env.macros.as_ref().map(|m| Arc::new(m.record(&s.env.grid))) }), demo));
+                                done.push((ci * chunk + k, vals, Some(Episode { task: tasks[s.task].clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default(), mrec: s.env.macros.as_ref().map(|m| Arc::new(m.record(&s.env.grid))) }), demo));
                                 break;
                             }
                         }

@@ -6,6 +6,7 @@ use om_core::chem::*;
 use om_core::rl::*;
 use om_core::sim::*;
 use serde::Deserialize;
+use std::sync::Arc;
 
 #[derive(Deserialize)]
 struct Case { puzzle: Puzzle, sol: Solution }
@@ -231,4 +232,41 @@ fn rich_puzzles_survive_the_file_format() {
         assert_eq!(p.products, q.products, "{}", p.id);
         assert!(om_core::solvers::pipeline::analysis(p).supported, "{}", p.id);
     }
+}
+
+/// Self-play episodes replay to the outcome they had, designed layouts included (they once kept the designed task
+/// instead of the one that designs it, and replay ran the design choices as instructions).
+#[test]
+fn selfplay_episodes_replay_to_their_outcome() {
+    let ps = om_core::gen::generate_puzzles(7, 12);
+    let mut tasks: Vec<Arc<Task>> = vec![];
+    for (i, p) in ps.iter().enumerate() {
+        if let Ok(t) = Task::designed(&p.id, p.clone(), 5 + i as u32) { tasks.push(t); }
+    }
+    let n = tasks.len();
+    assert!(n > 4);
+    let mut sp = SelfPlay::one_pass(tasks, n, SearchCfg { sims: 4, ..Default::default() }, 40, 2);
+    let mut batch = Batch::new(0, 160);
+    loop {
+        let k = sp.advance();
+        if k > 0 {
+            batch = Batch::new(k, 160);
+            sp.fill_pending(&mut batch);
+            sp.feed(&vec![0.0; k * N_ACT], &vec![0.0; k]);
+        }
+        if k == 0 && sp.active() == 0 { break; }
+    }
+    let _ = batch;
+    let eps = std::mem::take(&mut sp.episodes);
+    assert!(!eps.is_empty());
+    let mut designed = 0;
+    for ep in &eps {
+        let o = ep.outcome.as_ref().unwrap();
+        let env = replay_to(ep, ep.exec.len());
+        designed += (ep.task.design != 0) as usize;
+        assert!(env.done || o.err.as_deref() == Some("resigned"), "{} does not finish on replay", ep.task.key);
+        let r = env.outcome.clone().unwrap_or_default();
+        assert_eq!((r.ok, r.sum, r.period), (o.ok, o.sum, o.period), "{} replays to another outcome", ep.task.key);
+    }
+    assert!(designed > 0);
 }

@@ -17,7 +17,7 @@ other side gets, and speed is critical. This file tracks that. A row is done whe
 | Relay of arms | `pipeline@2` | Fixed layouts from data | P3, P4 |
 | Splits, tightening, keep-hold, copies | Evolution | None | P5: edit actions |
 | Polishing | Yes | Built, never run in self-play | P1 |
-| Layout design | Pipeline, Evolution, Width | Built: episodes place their own parts, a quarter of self-play | Measure, then offers from Pipeline's layouts, relays included |
+| Layout design | Pipeline, Evolution, Width | Built: episodes place their own parts, a quarter of self-play. Until 8 Nov these episodes were stored with the designed layout's task, so training replayed their design choices as instructions: everything measured on design before then trained on broken samples | Measure again, then offers from Pipeline's layouts, relays included |
 | Disposal for clean loops | Pipeline | Only by instruction | P3 |
 
 | Feature | ML | Classical today | Needed on the classical side |
