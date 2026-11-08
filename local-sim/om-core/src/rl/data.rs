@@ -12,13 +12,30 @@ use crate::solvers::evo::{Evo, EvoOpts};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Policy targets of an episode, one row per decision, kept sparse: most rows are one-hot, and a row has N_ACT
+/// entries. Row `j` is `ent[start[j]..start[j + 1]]`.
+#[derive(Clone, Debug, Default)]
+pub struct Targets { pub start: Vec<u32>, pub ent: Vec<(u8, f32)> }
+impl Targets {
+    pub fn push(&mut self, row: &[f32]) {
+        if self.start.is_empty() { self.start.push(0); }
+        self.ent.extend(row.iter().enumerate().filter(|(_, &p)| p > 0.0).map(|(a, &p)| (a as u8, p)));
+        self.start.push(self.ent.len() as u32);
+    }
+    pub fn push_one(&mut self, a: usize) { let mut row = [0f32; N_ACT]; row[a] = 1.0; self.push(&row); }
+    pub fn len(&self) -> usize { self.start.len().saturating_sub(1) }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn entries(&self, j: usize) -> &[(u8, f32)] { &self.ent[self.start[j] as usize..self.start[j + 1] as usize] }
+    pub fn row(&self, j: usize) -> [f32; N_ACT] { let mut r = [0f32; N_ACT]; for &(a, p) in self.entries(j) { r[a as usize] = p; } r }
+}
+
 /// One episode: the instruction executed at every decision (`!` = END), the policy target of every
-/// decision (N_ACT floats) and the value target.
+/// decision and the value target.
 #[derive(Clone, Debug)]
 pub struct Episode {
     pub task: Arc<Task>,
     pub exec: Vec<u8>,
-    pub policy: Vec<f32>,
+    pub policy: Targets,
     pub value: f32,
     pub max_len: u32,
     /// 0 leaderboard, 1 solver, 2 hindsight, 3 self-play
@@ -53,7 +70,7 @@ pub fn demo_from_solution(key: &str, p: &Puzzle, sol: &Solution, max_len: u32, v
     let mut env = Env::new(task.clone(), max_len.max(cycles + 1));
     let n = env.n_arms();
     let mut exec = Vec::with_capacity(cycles as usize * n + 1);
-    let mut policy = Vec::with_capacity(exec.capacity() * N_ACT);
+    let mut policy = Targets::default();
     for c in 0..cycles {
         for i in 0..n {
             let a = &rt.arms[i];
@@ -62,16 +79,14 @@ pub fn demo_from_solution(key: &str, p: &Puzzle, sol: &Solution, max_len: u32, v
             let ins = if ins == b' ' { b'O' } else { ins };
             let ai = action_index(ins);
             let tgt = if env.useful(ai) { ai } else { 0 };
-            let mut row = [0f32; N_ACT]; row[tgt] = 1.0;
-            policy.extend_from_slice(&row);
+            policy.push_one(tgt);
             exec.push(ins);
             env.exec(ins);
             if let Some(e) = env.st.err.clone() { return Err(format!("replay failed at cycle {c}: {e}")); }
         }
     }
     if exact {
-        let mut row = [0f32; N_ACT]; row[END] = 1.0;
-        policy.extend_from_slice(&row);
+        policy.push_one(END);
         exec.push(b'!');
     }
     Ok(Episode { task, exec, policy, value, max_len: max_len.max(cycles + 1), source, outcome: None, marks: Default::default() })
@@ -352,11 +367,12 @@ pub fn build_batch(picks: &[(Arc<Episode>, usize, i32)], max_tok: usize, threads
                 let (j, rot) = (*j, *rot);
                 let env = replay_to(ep, j);
                 let m = out.fill(i, &env, rot);
-                let tgt = &ep.policy[j * N_ACT..(j + 1) * N_ACT];
                 // a demonstrated action is always allowed (a later arm in the same cycle may have
                 // made it legal)
-                for a in 0..N_ACT { if tgt[a] > 0.0 && !m[a] { out.mask[i * N_ACT + a] = true; } }
-                out.policy[i * N_ACT..(i + 1) * N_ACT].copy_from_slice(tgt);
+                for &(a, p) in ep.policy.entries(j) {
+                    if !m[a as usize] { out.mask[i * N_ACT + a as usize] = true; }
+                    out.policy[i * N_ACT + a as usize] = p;
+                }
                 out.value[i] = ep.value;
                 out.source[i] = ep.source;
             }
@@ -444,7 +460,9 @@ pub fn leaderboard_demos(repo: &std::path::Path, puzzles: &HashMap<String, Puzzl
 // A restart used to lose all self-play: for thousands of steps batches were nearly all demonstrations, and the
 // network lost about a third of what it solved. The episodes are saved with each checkpoint and loaded at start.
 
-const MAGIC: &[u8; 8] = b"OMSP0001";
+const MAGIC: &[u8; 8] = b"OMSP0002";
+/// The first format: dense rows of 12 actions.
+const MAGIC_V1: &[u8; 8] = b"OMSP0001";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedTask { key: String, puzzle: Puzzle, layout: Solution, limit: u32, design: u32 }
@@ -486,8 +504,9 @@ pub fn save_episodes(eps: &[Arc<Episode>], path: &std::path::Path) -> std::io::R
         let o = e.outcome.as_ref().map(|o| serde_json::to_vec(o).unwrap_or_default()).unwrap_or_default();
         u32le(&mut w, o.len() as u32)?; w.write_all(&o)?;
         u32le(&mut w, e.exec.len() as u32)?; w.write_all(&e.exec)?;
-        u32le(&mut w, e.policy.len() as u32)?;
-        for x in &e.policy { w.write_all(&x.to_le_bytes())?; }
+        u32le(&mut w, e.policy.ent.len() as u32)?;
+        for &s in &e.policy.start { u32le(&mut w, s)?; }
+        for &(a, p) in &e.policy.ent { w.write_all(&[a])?; w.write_all(&p.to_le_bytes())?; }
         n += e.exec.len();
     }
     w.flush()?;
@@ -501,7 +520,7 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
     let b = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> { let s = b.get(at..at + n).ok_or("file ends early")?; at += n; Ok(s) };
-    if take(8)? != MAGIC { return Err("not a self-play file".into()); }
+    let v1 = match take(8)? { m if m == MAGIC => false, m if m == MAGIC_V1 => true, _ => return Err("not a self-play file".into()) };
     let rd = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
     let nt = rd(take(4)?) as usize;
     let mut tasks = Vec::with_capacity(nt);
@@ -525,7 +544,14 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
         let n = rd(take(4)?) as usize;
         let exec = take(n)?.to_vec();
         let n = rd(take(4)?) as usize;
-        let policy = take(n * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut policy = Targets::default();
+        if v1 {
+            let dense: Vec<f32> = take(n * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            for row in dense.chunks(N_INS) { policy.push(row); }
+        } else {
+            policy.start = take((exec.len() + 1) * 4)?.chunks_exact(4).map(rd).collect();
+            policy.ent = take(n * 5)?.chunks_exact(5).map(|c| (c[0], f32::from_le_bytes(c[1..5].try_into().unwrap()))).collect();
+        }
         eps.push(Episode { task, exec, policy, value, max_len, source, outcome, marks: Default::default() });
     }
     Ok(eps)

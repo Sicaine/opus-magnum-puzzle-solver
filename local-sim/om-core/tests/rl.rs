@@ -30,7 +30,7 @@ fn demos_replay_to_the_same_score() {
         exact += 1;
         let mut env = Env::new(ep.task.clone(), ep.max_len);
         for (j, &c) in ep.exec.iter().enumerate() {
-            let tgt = (0..N_ACT).find(|&a| ep.policy[j * N_ACT + a] > 0.0).unwrap();
+            let tgt = ep.policy.entries(j)[0].0 as usize;
             if c != b'!' && action_index(c) != tgt {
                 // relabelled no-op: execute the original instruction (it does nothing)
                 env.exec(c);
@@ -104,8 +104,8 @@ fn search_with_uniform_net_finishes() {
     }
     assert!(sp.episodes.len() >= 6, "episodes {}", sp.episodes.len());
     for ep in &sp.episodes {
-        assert_eq!(ep.policy.len(), ep.exec.len() * N_ACT);
-        let s: f32 = ep.policy[..N_ACT].iter().sum();
+        assert_eq!(ep.policy.len(), ep.exec.len());
+        let s: f32 = ep.policy.row(0).iter().sum();
         assert!((s - 1.0).abs() < 1e-3);
     }
     // replaying self-play episodes reproduces their outcome
@@ -211,7 +211,7 @@ fn designed_layouts_replay() {
             finished += 1;
             assert!(env.task.layout.arms.len() >= 1 && env.task.layout.outputs.len() == p.products.len());
             assert_eq!(env.task.design, 0);
-            let ep = Episode { task: task.clone(), policy: vec![0.0; exec.len() * N_ACT], exec: exec.clone(), value: 0.0, max_len: 48, source: 3, outcome: None, marks: Default::default() };
+            let ep = Episode { task: task.clone(), policy: { let mut t = Targets::default(); for _ in 0..exec.len() { t.push(&[0.0; N_ACT]); } t }, exec: exec.clone(), value: 0.0, max_len: 48, source: 3, outcome: None, marks: Default::default() };
             let again = replay_to(&ep, exec.len());
             assert_eq!(again.task.layout, env.task.layout, "design does not replay");
             assert!(again.design.is_none());

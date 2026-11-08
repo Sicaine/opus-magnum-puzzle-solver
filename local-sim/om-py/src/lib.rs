@@ -554,7 +554,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "n_act": N_ACT, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 

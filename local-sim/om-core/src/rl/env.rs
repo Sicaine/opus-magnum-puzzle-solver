@@ -16,7 +16,10 @@ use std::sync::Arc;
 
 /// Action alphabet: `O` (no-op), rotate ↺/↻, pivot ↺/↻, extend/retract, track +/−, grab, drop, END.
 pub const ACTIONS: [u8; 12] = *b"Oadqewsgtfr!";
-pub const N_ACT: usize = 12;
+/// Instructions and END: the actions of an ordinary episode.
+pub const N_INS: usize = 12;
+/// Every action: the instructions, then one per token a pointer can pick (docs/P3.md).
+pub const N_ACT: usize = 64;
 pub const END: usize = 11;
 pub fn action_index(c: u8) -> usize {
     match c { b'a' => 1, b'd' => 2, b'q' => 3, b'e' => 4, b'w' => 5, b's' => 6, b'g' => 7, b't' => 8, b'f' => 9, b'r' => 10, b'!' => END, _ => 0 }
@@ -135,7 +138,7 @@ impl Env {
         if self.done { return m; }
         let n = self.n_arms();
         let mut ov = Vec::with_capacity(n);
-        for a in 0..N_ACT {
+        for a in 0..N_INS {
             if !self.useful(a) { continue; }
             if a == END || a == 0 { m[a] = true; continue; }
             ov.clear(); ov.extend_from_slice(&self.pending); ov.push(ACTIONS[a]); ov.resize(n, b'O');

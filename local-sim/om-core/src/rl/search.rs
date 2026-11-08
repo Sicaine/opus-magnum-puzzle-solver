@@ -216,7 +216,7 @@ pub struct Slot {
     task: usize,
     tree: Option<Tree>,
     exec: Vec<u8>,
-    policy: Vec<f32>,
+    policy: Targets,
     vals: Vec<f32>,
     rng: Rng,
     /// decisions in a row that the search thought lost, and whether this attempt may give up (a share never does,
@@ -297,7 +297,7 @@ impl SelfPlay {
             self.rng.weighted(&w)
         };
         let may_resign = !self.one_pass && !self.rng.chance(NEVER_RESIGN);
-        Some(Slot { env: Env::new(self.tasks[task].clone(), self.max_len), task, tree: None, exec: vec![], policy: vec![], vals: vec![], rng: Rng::new(seed.max(1)), low: 0, may_resign, resign_at: 0 })
+        Some(Slot { env: Env::new(self.tasks[task].clone(), self.max_len), task, tree: None, exec: vec![], policy: Targets::default(), vals: vec![], rng: Rng::new(seed.max(1)), low: 0, may_resign, resign_at: 0 })
     }
     pub fn threshold(&self, key: &str) -> f32 {
         match self.history.get(key) {
@@ -336,7 +336,7 @@ impl SelfPlay {
                             let d = tr.decision(cfg);
                             s.tree = None;
                             s.exec.push(if d.action == END { b'!' } else { ACTIONS[d.action] });
-                            s.policy.extend_from_slice(&d.policy);
+                            s.policy.push(&d.policy);
                             s.vals.push(d.root_value);
                             s.env.step(d.action);
                             s.low = if d.root_value < RESIGN_VALUE { s.low + 1 } else { 0 };
@@ -362,10 +362,10 @@ impl SelfPlay {
         for (si, vals, ep, demo) in results.into_iter().flatten() {
             let Some(ep) = ep else { continue };
             if let Some(d) = demo { self.relabelled += 1; self.episodes.push(d); }
-            let top: Vec<Vec<(String, f32)>> = ep.policy.chunks(N_ACT).map(|p| {
+            let top: Vec<Vec<(String, f32)>> = (0..ep.policy.len()).map(|j| ep.policy.row(j)).map(|p| {
                 let mut ix: Vec<usize> = (0..N_ACT).collect();
                 ix.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
-                ix.into_iter().take(3).filter(|&a| p[a] > 0.0).map(|a| (if a == END { "END".to_string() } else { (ACTIONS[a] as char).to_string() }, p[a])).collect()
+                ix.into_iter().take(3).filter(|&a| p[a] > 0.0).map(|a| (if a == END { "END".to_string() } else if a < N_INS { (ACTIONS[a] as char).to_string() } else { format!("#{}", a - N_INS) }, p[a])).collect()
             }).collect();
             let n_arms = ep.task.rt.arms.len();
             self.decisions += ep.exec.len() as u64;

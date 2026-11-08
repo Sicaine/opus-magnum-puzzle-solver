@@ -28,6 +28,8 @@ SIZES = {
     "medium (40M)": dict(d=512, layers=12, heads=8, ff=4),
 }
 T_ARM = 6
+N_INS = 12  # instructions and END; the actions after them point at tokens (docs/P3.md)
+S_POINTER = 16  # the slot that labels a token as action N_INS + label - 1
 F_QUERY = 2
 
 
@@ -82,17 +84,22 @@ class Net(nn.Module):
         self.rope = HexRope(d // cfg["heads"])
         self.blocks = nn.ModuleList(Block(d, cfg["heads"], cfg["ff"]) for _ in range(cfg["layers"]))
         self.ln_f = nn.LayerNorm(d)
-        self.pol = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, n_act))
+        self.pol = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, N_INS))
+        # pointer: the query's features against each labelled token's
+        self.ptr_q, self.ptr_k = nn.Linear(2 * d, d), nn.Linear(d, d)
         self.val = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
         lay_head = lambda: nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(0.1), nn.Linear(d, 1))
         self.lay_solved, self.lay_sum = lay_head(), lay_head()
         self.register_buffer("lay_steps", torch.zeros(1, dtype=torch.long))
         for e in self.emb:
             nn.init.normal_(e.weight, std=0.02 / math.sqrt(len(slot_vocab)))
+        # unlabelled tokens get nothing from the pointer slot: a checkpoint from before it answers as it did
+        if len(self.emb) > S_POINTER:
+            nn.init.zeros_(self.emb[S_POINTER].weight)
 
     def load_state_dict(self, state_dict, *a, **k):
-        # checkpoints from before the layout scorer keep its fresh weights
-        own = {n: v for n, v in self.state_dict().items() if n.startswith("lay_")}
+        # parts newer than the checkpoint (layout scorer, pointer) keep their fresh weights
+        own = {n: v for n, v in self.state_dict().items() if n not in state_dict}
         return super().load_state_dict({**own, **state_dict}, *a, **k)
 
     def for_inference(self):
@@ -131,7 +138,17 @@ class Net(nn.Module):
         q_idx = is_q.to(torch.int32).argmax(dim=1)
         hq = x[torch.arange(B, device=x.device), q_idx]
         hc = x[:, 0]
-        logits = self.pol(torch.cat([hq, hc], dim=-1)).float().masked_fill(~mask, -1e9)
+        h = torch.cat([hq, hc], dim=-1)
+        logits = self.pol(h).float()
+        if self.n_act > N_INS:
+            # each labelled token scores its own action; unlabelled ones land in a spare column that is dropped
+            score = torch.einsum("bd,btd->bt", self.ptr_q(h), self.ptr_k(x)).float() / math.sqrt(x.shape[-1])
+            lab = toks[..., S_POINTER].clamp(0, self.n_act - N_INS) if toks.shape[-1] > S_POINTER else torch.zeros_like(toks[..., 0])
+            col = torch.where((lab > 0) & valid, lab - 1, self.n_act - N_INS)
+            # an offer may show as several tokens: it scores as the best of them
+            ptr = torch.full((B, self.n_act - N_INS + 1), -1e9, device=x.device, dtype=score.dtype).scatter_reduce(1, col, score, "amax")
+            logits = torch.cat([logits, ptr[:, :-1]], dim=-1)
+        logits = logits.masked_fill(~mask, -1e9)
         value = torch.tanh(self.val(hc).squeeze(-1).float())
         return logits, value
 

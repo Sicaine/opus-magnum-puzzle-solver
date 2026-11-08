@@ -11,7 +11,7 @@ use crate::solvers::layout::*;
 use rustc_hash::FxHashSet;
 
 /// Offers per step: the actions other than END.
-pub const MAX_OFFERS: usize = N_ACT - 1;
+pub const MAX_OFFERS: usize = N_INS - 1;
 const MAX_ARMS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq)]

@@ -9,7 +9,7 @@ use crate::chem::GlyphType;
 use crate::geom::*;
 use crate::sim::*;
 
-pub const N_SLOTS: usize = 16;
+pub const N_SLOTS: usize = 17;
 
 /// Tokens and positions of a task's starting state, cut to its length.
 pub fn root_obs(task: &std::sync::Arc<Task>, max_len: u32) -> (Vec<u8>, Vec<i16>) {
@@ -20,8 +20,8 @@ pub fn root_obs(task: &std::sync::Arc<Task>, max_len: u32) -> (Vec<u8>, Vec<i16>
     (toks, pos)
 }
 /// Vocabulary size of every slot (index 0 always means "absent").
-pub const SLOT_VOCAB: [usize; N_SLOTS] = [16, 32, 64, 64, 128, 8, 24, 16, 16, 16, 16, 16, 16, 128, 128, 16];
-pub const SLOT_NAMES: [&str; N_SLOTS] = ["kind", "element", "bonds", "triplex", "glyph", "arm_kind", "arm_pose", "flags", "io", "hist1", "hist2", "hist3", "pending", "time", "loop", "arm_id"];
+pub const SLOT_VOCAB: [usize; N_SLOTS] = [16, 32, 64, 64, 128, 8, 24, 16, 16, 16, 16, 16, 16, 128, 128, 16, 64];
+pub const SLOT_NAMES: [&str; N_SLOTS] = ["kind", "element", "bonds", "triplex", "glyph", "arm_kind", "arm_pose", "flags", "io", "hist1", "hist2", "hist3", "pending", "time", "loop", "arm_id", "pointer"];
 
 pub const T_CLS: u8 = 1;
 pub const T_ATOM: u8 = 2;
