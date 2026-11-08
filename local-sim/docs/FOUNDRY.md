@@ -114,7 +114,8 @@ Until a puzzle has its first machine, seeds get all of its time. After that, the
 ### T: transfers
 
 A transfer is: held molecule (its bond-and-link component, shape relative to the gripper), pose before, pose after,
-and the glyph events while it rests (bond here, calcify there). Precedence follows dataflow: the atom dropped at a
+and the glyph events at its rests (bond here, calcify there), at the far end or at any half-tick on the way, since
+glyphs fire on every rest. Precedence follows dataflow: the atom dropped at a
 cell is the one grabbed there next.
 
 - **From a machine (any seed or elite):** run it with events on, and cut every grab…drop of every gripper of every
@@ -154,7 +155,8 @@ through a new hand-off cell), and station positions.
 ### X: exact schedule
 
 **Motion library**, per (arm type, length, gripper, held shape, start pose, end pose):
-- Up to a handful of instruction words, found by BFS over the arm's own kinematics in its local frame. Alternatives
+- Instruction words found by iterative deepening over the arm's own kinematics in its local frame: the shortest first,
+  longer ones when the shorter cannot be scheduled, with no fixed limit. Alternatives
   include the other turn direction, pivot before or after, and track first.
 - Each word carries, per half-tick, masks of the cells its atoms and moving base touch, and its rest cells at the
   end of each half-tick.
@@ -166,12 +168,13 @@ through a new hand-off cell), and station positions.
 **Variables:** per arm, the cyclic order of its transfers, one word per transfer and per return, the blanks between
 them, and a phase. Wheels: one rotation word per needed spin.
 
-**Constraints**, as AND tests on ring masks `[u64; N]` (const-generic; N = 2 covers P ≤ 64 at half-tick resolution):
+**Constraints**, as AND tests on ring masks of 2P bits (one per half-tick). The width is a runtime length, so no
+period is too long; P ≤ 64 takes a fast two-word path:
 
 | Constraint | Rule |
 |---|---|
 | Cells | At most one atom or base per cell per half-tick. Static parts, resting atoms, inputs (occupied except while their atom is carried off, refilled at the end of that half-cycle) and conversion outputs (from the tick they appear) count |
-| Moving against moving | Two moving atoms at the same half-tick conflict if their touched cells intersect. Conservative: never accepts a collision, may cost a tick |
+| Moving against moving | Two moving atoms at the same half-tick conflict if their touched cells intersect. That is conservative: it never accepts a collision. When it rejects, the exact pairwise check (the simulator's own sample points, stored with the word) decides, so no valid near-miss is lost |
 | Glyph cells | Only the intended rest at the intended tick; bonder and triplex cells checked as pairs, since a bonder bonds any two atoms |
 | Grabs | Every gripper of the arm grabs whatever is under it (`grab_phase`), so the other grippers' cells must be empty |
 | Holds | Two arms holding one molecule move identically or not at all |
@@ -300,6 +303,25 @@ Every improvement goes back to the archive.
 | `om-py` exposure | `om-py/src/lib.rs` | 150 |
 
 About 5,200 lines of Rust. The runner appears in the Race tab next to Planner, Evolution, Width and Pipeline.
+
+## Can it solve every puzzle?
+
+**In principle, yes: it is complete in the limit.**
+- **Representation.** Any machine is a set of grab…drop intervals, which are transfers, plus their timing. With the
+  rules above, glyph events at every rest, exact near-miss checks, words of any length, masks of any width,
+  multi-gripper arms, wheels, persistent molecules and halting, every legal Sum machine can be expressed as a
+  topology and a schedule. Nothing in the model rules one out.
+- **Search.** X is exact for a given topology: it finds a schedule if one exists, or proves none exists at that
+  period. G only enumerates countable choices (seats, assignments, stations, recipes). With beam restarts whose width
+  grows, every bounded topology is reached eventually.
+- **Chemistry.** R is exact, including waste piling and bonds from reagents.
+
+**In practice: no promise.** Completeness in the limit says nothing about minutes. Every one of the 224 puzzles has a
+known solution (its record), so a solution always exists, but the time to find one can be large. That is why the seed
+engines come first. My expectation (*estimate*) for the 32 leaderboard puzzles with no machine today:
+- Most should fall: the 5 balance puzzles (finite recipe), the 2 forbidden-bonder puzzles (bonds from reagents),
+  no-track puzzles (hub layouts), and disjoint products.
+- The 14 unsolved polymers are the least certain.
 
 ## Risks that remain
 
