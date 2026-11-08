@@ -71,6 +71,25 @@ puzzle ───► │ B: bounds (period, latency, Sum)                        
 A **portfolio controller** (part P) shares the CPU between the stages by measured Sum gained per CPU second, per
 puzzle.
 
+### The simulator rules the model encodes
+
+Read from `sim.rs` (`step`, `grab_phase`, `post_half`, `apply_glyphs`, `consume_outputs`, `motion_phase`). The model
+must follow them exactly, and the simulator remains the judge.
+
+| Rule | Exact behaviour |
+|---|---|
+| One cycle | Half 1: every arm's grab or drop. Then mark area, spawn inputs, glyphs (half 1), outputs. Half 2: every motion, with continuous collision checks. Then mark area, spawn inputs, glyphs (half 2), outputs |
+| One instruction per arm per cycle | A grab, a drop or one motion. A carry of k motions takes k + 2 cycles from grab to drop |
+| Inputs | Respawn at the end of any half in which all their cells are empty, so an input cell is always occupied at half boundaries. Copies of one reagent are allowed and cost nothing |
+| Outputs | Consumed at the end of a half when the whole molecule (bonds and links) matches exactly and no atom of it is held. A drop at the output in half 1 is consumed in the same cycle |
+| Bonders, multi-bonder, triplex, unbonder | Fire after both halves on whatever sits on their cells, held or not; wheel atoms excluded |
+| Calcification, duplication, rejection, projection | After both halves. Duplication cell 0 and rejection's metal may be held; duplication cell 0 may be a wheel atom. Projection needs its quicksilver free (unheld, unbonded, unlinked). Rejection inserts its quicksilver at once, if the cell is free |
+| Purification, animismus, dispersion, unification, division, proliferation | Half 1 only, inputs free. Products are announced at once (an obstacle during that cycle's motion) and appear at the end of half 2. Proliferation cell 0 may be a wheel atom |
+| Disposal | Removes a free atom after either half |
+| Wheels | Grip permanently, never grab or drop, rotate like arms. Their atoms collide like any atom |
+| Two grippers on one molecule | It must move identically under both, or not at all. A still arm holding a moving atom fails |
+| Period | The longest non-halting tape. Shorter tapes idle to it; `start` delays only the first loop; halting tapes play once |
+
 ### R: exact recipe
 
 - **Problem:** an integer program over the reaction network the puzzle allows. Variables: reagents of each kind
@@ -93,16 +112,24 @@ puzzle.
   - hand-off recurrences.
 - **Latency:** the longest dataflow chain of shortest words, from the first grab to the first output.
 - **Sum lower bound for a topology:** cost (exact) + area (union of part cells and motion sweeps, exact) + L_lb +
-  (6/m − 1)·P_lb.
+  (T/m − 1)·P_lb, where T = 6 × output_scale is the target count and m the products per period.
   - Branch and bound against the best Sum is sound with it.
-  - Price of an arm against period: one tick ≈ 5 Sum, so arm1 pays at 4 ticks saved, arm2/3/6 at 6, piston at 8.
+  - Price of an arm against period: one tick is worth T/m − 1 Sum. At T = 6, m = 1 that is 5, so an arm1 (20) pays at
+    4 ticks saved, an arm2/3/6 or wheel (30) at 6, a piston (40) at 8. Puzzles with output_scale above 1 make ticks
+    dearer and extra arms cheaper.
 
 ### S: seed engines (coverage)
 
-The existing engines, embedded the way `evolution@3` already embeds Planner and Width:
-- `pipeline@3`: all chemistry, polymers, relays.
-- `width@2`: odd chemistry.
-- `planner@4`: tiny puzzles.
+Two embedded engines, chosen so that no work is done twice:
+- **`pipeline@2`** (construction: all chemistry, polymers, relays), not `@3`. `@3` is `@2` with its own Evolution
+  inside, and foundry has one Evolution already.
+- **One `Evo3` v6**, the same instance L uses. It already runs `planner@3` and `width@2` as its own seed engines: all
+  of its time until it has a machine, 25 % after. So Planner and Width are not embedded a second time. `planner@4` is
+  left out: it solved none of the 79 hard puzzles at 60 s.
+- **Analysis.** `Evo3` does nothing on a puzzle its analysis marks unsupported: `iterate` skips the slice, and the
+  generic analysis marks all 41 polymers unsupported. Foundry gives its `Base` and the embedded `Evo3` its own
+  analysis, the way `Squeezed` does (`evo.base_mut().an = …`). That analysis is supported for every puzzle in scope,
+  with R's recipe. The embedded Planner and Width keep the generic one and simply idle on polymers.
 - **Grow (new):** compact hub clusters around the recipe's glyphs, built from a station library of hub arm1, arm2
   shuttle, arm6 spinner, piston push and two arms per input. Seat priors favour plain arms over pistons (pistons are 37 % of sampled arms but 0.3 % of record arms).
   Placements are mined from non-held-out records:
@@ -172,7 +199,9 @@ by some sequence of moves, which the completeness argument below needs.
 - **X explains its failures to G** (logic-based Benders decomposition, with G as master and X as subproblem). An
   infeasible or slow schedule returns its binding constraint: the busiest arm, a colliding pair of words, a glyph
   cell used too often, an input rate. That becomes
-  - a *cut*: every topology sharing that conflict skips X;
+  - a *cut*, kept sound: the lowest period proven for a closed subsystem (the same arms, transfers and station cells).
+    Every topology containing that subsystem unchanged inherits it as a lower bound, because extra parts only add
+    constraints. A cut never claims more than that;
   - a *targeted move*: split that arm, move that station, duplicate that glyph, add an input copy.
 
   The search follows the solver's evidence instead of guessing.
@@ -185,8 +214,16 @@ by some sequence of moves, which the completeness argument below needs.
   include the other turn direction, pivot before or after, and track first.
 - Each word carries, per half-tick, masks of the cells its atoms and moving base touch, and its rest cells at the
   end of each half-tick.
-- The masks are recorded by a hook in `motion_phase` that reuses the simulator's own sampling (increments, radii), so
-  they agree with the simulator by construction. The hook costs nothing when off.
+- The masks are recorded by a hook in `motion_phase` that reuses the simulator's own sampling (radii, sample points).
+  The hook costs nothing when off.
+- **Sampling step.** The simulator's step for a cycle depends on the farthest moving atom from its rotation centre
+  over *all* motions in that cycle: 0.125, then halved at distance 3. A word recorded alone could therefore be
+  sampled coarser than in the full machine. Words are recorded at the finest step their topology allows (from the
+  largest radius any arm and molecule there can have), so their masks are a superset. The exact pairwise check uses
+  the cycle's actual step.
+- **Area** is recorded the same way, as every `mark` call the word makes: gripper and base cells every half-tick
+  (`mark_arm_area`), `swing_area` of long arms (empty swings too), and cells near moving atoms. Area is the union of
+  these marks, so it does not depend on order and comes out exact.
 - Words are computed once per arm frame, rotated or translated by table, and cached across puzzles in a sharded
   global map.
 
@@ -203,7 +240,7 @@ period is too long; P ≤ 64 takes a fast two-word path:
 | Glyph cells | Only the intended rest at the intended tick; bonder and triplex cells checked as pairs, since a bonder bonds any two atoms |
 | Grabs | Every gripper of the arm grabs whatever is under it (`grab_phase`), so the other grippers' cells must be empty |
 | Holds | Two arms holding one molecule move identically or not at all |
-| Hand-offs | Drop before grab on the shared cell; the resting interval occupies it; it fits before the next delivery |
+| Hand-offs | Two kinds. Put down: drop before grab on the shared cell, the resting interval occupies it, and it fits before the next delivery. Direct, in the air: the receiving gripper grabs in the same tick the giver releases. `grab_phase` applies both before anything moves, in either arm order, so it costs no tick. Records use it constantly |
 | Loop closure | Rotation modulo 6/g, piston length and track position return to start |
 
 **Search:**
@@ -274,8 +311,10 @@ Every improvement goes back to the archive.
   20 % of evaluations gives its time to the others, unless its bound says a large gain is still possible.
 - **Heartbeat:** progress reports evaluations, the stage running and the last gain, so a stuck stage is visible in
   the Race tab.
-- **Deterministic:** stages count work in evaluations and DFS nodes, not wall time. Same seed, same machines.
-  Width's wall-clock deadlines made reruns differ by 10–20 %.
+- **Deterministic where it is foundry's own:** its stages (R, B, T, G, X, F) count work in evaluations and DFS
+  nodes, not wall time. The embedded Pipeline and `Evo3` keep their time-based slices, because changing them would
+  change those runners' results too. Runs are therefore reproducible up to those two engines' timing (Width's deadlines
+  made reruns differ by 10–20 %).
 
 ## Compute and performance
 
@@ -297,7 +336,8 @@ Every improvement goes back to the archive.
 - Masks rotate with a two-word funnel shift; when a transfer changes, only the arms it touches are re-checked.
 
 **Avoid repeated work:**
-- An evaluation cache keyed by a hash of the compiled machine.
+- An evaluation cache keyed by a structural hash of the `Solution` (`FxHasher` over its fields, not its JSON:
+  `Evo3`'s `seen` set serialises every machine to a string).
 - Bounds before every simulation (#23).
 - Steady-state cut-off in V.
 
