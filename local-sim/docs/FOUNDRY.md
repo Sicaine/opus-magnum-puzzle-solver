@@ -104,7 +104,8 @@ The existing engines, embedded the way `evolution@3` already embeds Planner and 
 - `width@2`: odd chemistry.
 - `planner@4`: tiny puzzles.
 - **Grow (new):** compact hub clusters around the recipe's glyphs, built from a station library of hub arm1, arm2
-  shuttle, arm6 spinner, piston push and two arms per input. Placements are mined from non-held-out records:
+  shuttle, arm6 spinner, piston push and two arms per input. Seat priors favour plain arms over pistons (pistons are 37 % of sampled arms but 0.3 % of record arms).
+  Placements are mined from non-held-out records:
   relative positions of arm, glyph and input per recipe step, as counts by canonical shape.
 - **Records (optional, flag):** the leaderboard's own record machine as a seed, for runs that aim at the leaderboard
   itself. Off for honest held-out tests.
@@ -149,7 +150,14 @@ through a new hand-off cell), and station positions.
 - copy a whole chain beside itself to halve the period (#8); an output spinner that only clears the assembly point
   (#9);
 - remove a hand-off by merging adjacent transfers (#11);
-- swap the recipe for the next one in R's list.
+- swap the recipe for the next one in R's list, or the assembly plan for the next one: another order of adding
+  atoms, another embedding of a reagent, another glyph for the same bond;
+- reposition or turn an input or the output, change an arm's length or type, turn a glyph;
+- extend, shorten or bend a track, put a second arm on an existing track (shared tracks are legal in `compile`), loop
+  a track.
+
+With these, every part of a `Solution` (arms, tracks, glyphs, inputs, outputs, positions, rotations) can be reached
+by some sequence of moves, which the completeness argument below needs.
 
 **Search:**
 - Beam search with NRPA-style adaptive move weights per puzzle, ranked by B's Sum bound, deduplicated by a canonical
@@ -208,8 +216,10 @@ period is too long; P ≤ 64 takes a fast two-word path:
 
 ### F: finite horizon
 
-Sum counts cycles to the last product, so the machine need not keep looping. This stage unrolls the modulo schedule
-into the six iterations and makes these cuts:
+Sum counts cycles to the last product, so the machine need not keep looping. X has a second mode for this: **linear
+masks over a finite horizon H** (the whole run) instead of ring masks over P. Every iteration may then differ, which
+makes halting and non-periodic machines expressible too. The modulo schedule, unrolled into the six iterations, is
+its starting point and its first incumbent, and the finite mode then searches these cuts exactly:
 
 - **Prologue:** an arm's `start` is the first tick of its stage-0 work. Motions of earlier stages find no atoms and do
   nothing, as in the simulator.
@@ -226,14 +236,20 @@ The result is checked against the plain modulo machine, and the lower true Sum w
 - `evaluate` with stored options, as every runner does. A start-up failure adds one lead tick on the failing arm and
   retries a few times, then becomes a nogood for X.
 - Faster than today: steady-state detection like omsim's `steady-state.c`. Snapshot at period boundaries; once the
-  board repeats, the remaining cycles to the target are computed, not simulated. The final record is always simulated
-  in full.
+  board repeats, the remaining cycles to the target are computed, not simulated.
+  - The cut-off is off for polymer outputs, whose chains grow and never repeat.
+  - It is used only inside foundry, to rank candidates. Every machine handed to `Base::record` goes through the
+    unchanged `evaluate`, so no other runner's results change. That is the project's rule for speed-ups: outputs
+    stay the same.
 
 ### L: local improvement
 
 On each new elite:
-- Evolution's eight operators: split, tighten, reroute, polish, regrip, copy, keep-hold, neutral.
-- The `Polisher`.
+- Evolution's eight operators: split, tighten, reroute, polish, regrip, copy, keep-hold, neutral. They are private
+  methods of `Evo3` with their own state (archive, bandit, `seen`), so L embeds one `Evo3::new(p, seed, 6)` per puzzle
+  and feeds it elites through its existing `seed()`, which v5+ already accepts. That needs no refactor of `evo3.rs`,
+  the same way `pipeline@3` (`Squeezed`) already embeds Evolution.
+- The `Polisher` (`evo.rs`, public).
 - A cost peephole: drop idle arms, trim track, remove unused glyphs (`rl::minimise`).
 
 Every improvement goes back to the archive.
@@ -254,6 +270,10 @@ Every improvement goes back to the archive.
 - **Persistent store:** every best machine goes to `opus-lab-results.json` and `results/` (`tools/save_progress.py`),
   and every run starts from the best known machine of any runner (#21, #22).
 - **No stage starves:** each keeps at least 5 % of a puzzle's time, so a stage that pays late (Grow, LNS) still runs.
+- **Flat puzzles stop** (project rule: stop flat runs). In budget runs, a puzzle that gains nothing in its last
+  20 % of evaluations gives its time to the others, unless its bound says a large gain is still possible.
+- **Heartbeat:** progress reports evaluations, the stage running and the last gain, so a stuck stage is visible in
+  the Race tab.
 - **Deterministic:** stages count work in evaluations and DFS nodes, not wall time. Same seed, same machines.
   Width's wall-clock deadlines made reruns differ by 10–20 %.
 
@@ -330,6 +350,10 @@ Every improvement goes back to the archive.
 About 5,200 lines of Rust, about 5,500 with the refinements. The runner appears in the Race tab next to Planner,
 Evolution, Width and Pipeline.
 
+**Small changes to existing files:** `reactions` and `embed` in `pipeline.rs` become `pub(crate)`. `RUNNERS` and
+`make_solver` get the entry `("foundry@1", "Foundry: ...")`. The sampling hook in `motion_phase` is an `Option` that is
+`None` for every other caller.
+
 **Build order**, so every layer already pays when the one after it is weak:
 1. B, T, motion library, X, F, V: *reschedule* every seed machine exactly on its own layout. That alone is a
    multi-arm tightening pass.
@@ -344,8 +368,8 @@ Evolution, Width and Pipeline.
   rules above, glyph events at every rest, exact near-miss checks, words of any length, masks of any width,
   multi-gripper arms, wheels, persistent molecules and halting, every legal Sum machine can be expressed as a
   topology and a schedule. Nothing in the model rules one out.
-- **Search.** X is exact for a given topology: it finds a schedule if one exists, or proves none exists at that
-  period. G only enumerates countable choices (seats, assignments, stations, recipes). With beam restarts whose width
+- **Search.** X is exact for a given topology, in both modes: periodic (ring masks over P) and finite (linear masks
+  over the whole run, every iteration free). It finds a schedule if one exists, or proves none exists. G only enumerates countable choices (seats, assignments, stations, recipes). With beam restarts whose width
   grows, every bounded topology is reached eventually.
 - **Chemistry.** R is exact, including waste piling and bonds from reagents.
 
@@ -355,6 +379,23 @@ engines come first. My expectation (*estimate*) for the 32 leaderboard puzzles w
 - Most should fall: the 5 balance puzzles (finite recipe), the 2 forbidden-bonder puzzles (bonds from reagents),
   no-track puzzles (hub layouts), and disjoint products.
 - The 14 unsolved polymers are the least certain.
+
+## Verified end to end (against the code, 8 Nov)
+
+| Requirement | Evidence |
+|---|---|
+| Runs in the Race tab | The server lists `RUNNERS` (`om-server/src/main.rs:140`) and creates runners with `make_solver` (`pool.rs:169`); a new family shows up by itself (`family`, `default_lineup`) |
+| Gets other runners' machines | The race calls `seed()` with every other runner's best on the same puzzle (`pool.rs:175`) |
+| Runs in budget runs and from Python | `oml.budget` and `om-py`'s `solve(puzzle, runner, ms, seed, seeds)` go through `make_solver` |
+| Results reach the store and git | `Base::record` → the server's results file → `tools/save_progress.py` → `results/` |
+| omsim gate before anything counts | `oml.budget publish` checks every machine with omsim (`budget.py:70`) |
+| Halting machines export | `files.rs` writes and reads `B` |
+| Several copies of one input | `compile` places inputs without a uniqueness check; only outputs are unique |
+| Shared tracks | `compile` accepts two arms on identical track hexes |
+| Wheels as catalysts | `apply_glyphs` reads duplication cell 0 and proliferation cell 0 with `at`, which does not exclude wheel atoms |
+| Disjoint products | omsim consumes one molecule per output, bonds and disjoint bonds included (`consume_single_output`) |
+| Reuse without refactor | `Polisher`, `neighbourhood`, `minimise`, `analysis` are public; Evolution through an embedded `Evo3` and `seed()` |
+| Learnings applied | The lessons table above, plus: stop flat runs (P), speed-ups keep outputs (V), omsim for new kinds (correctness), deterministic budgets (P), machines cross runners (S, P), structure before polish (the Evolution-on-Pipeline result) |
 
 ## Expected results, reasoned from today's machines
 
