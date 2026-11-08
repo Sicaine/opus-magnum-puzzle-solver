@@ -1,8 +1,10 @@
 //! Macro episodes (docs/P3.md). On one of Pipeline's layouts every move is a construction step picked in three
 //! decisions: an atom of a loose molecule (or a wheel to turn), a cell for that atom, and a turn of its molecule.
-//! The step runs Pipeline's arm search; its cycles are written to the program while the other arms wait. Only the
-//! turns need the search, and the board each one leaves is kept, so taking it costs nothing. An episode keeps its
-//! program and what the search allowed, so replaying it for training needs no search.
+//! The step runs Pipeline's arm search; its cycles are written to the program while the other arms wait. Every turn
+//! whose cells are free is offered, and only the turn taken is searched: searching all six when they are offered
+//! made one tree-search expansion cost up to a second and a half. A turn the search cannot reach is taken off the
+//! offers and costs a decision. An episode keeps its program and what each search found, so replaying it for
+//! training needs no search.
 
 use super::env::*;
 use crate::sim::*;
@@ -19,10 +21,10 @@ pub const BACK: usize = 0;
 #[derive(Clone, Debug)]
 pub enum Pick { Atom(u32), Wheel(u8), Cell(Hex), Turn(u8, Pose) }
 
-/// What an episode's decisions did beyond their actions: its program, the cycles of each step and the turns the
-/// search allowed at each third decision.
+/// What an episode's decisions did beyond their actions: its program, the cycles of each step, and for each turn
+/// taken whether the search reached it.
 #[derive(Clone, Debug, Default)]
-pub struct MacroRec { pub grid: Vec<Vec<u8>>, pub lens: Vec<u32>, pub masks: Vec<u8> }
+pub struct MacroRec { pub grid: Vec<Vec<u8>>, pub lens: Vec<u32>, pub hits: Vec<u8> }
 
 #[derive(Clone, Debug)]
 pub struct Macro {
@@ -31,21 +33,19 @@ pub struct Macro {
     pub atom: u32,
     pub cell: Hex,
     pub picks: Vec<Pick>,
-    /// level 2: the cycles each turn's search found (the board after them is replayed by the simulator)
-    found: Vec<Vec<(u8, u8)>>,
     pub decisions: u32,
     pub lens: Vec<u32>,
-    pub masks: Vec<u8>,
-    /// replaying a recorded episode: its record, and how far into its steps and turn masks
+    pub hits: Vec<u8>,
+    /// replaying a recorded episode: its record, and how far into its steps and turns
     rec: Option<(Arc<MacroRec>, usize, usize)>,
     start: Arc<State>,
 }
 
 impl Macro {
     pub fn new(st: &State) -> Macro {
-        Macro { level: 0, atom: 0, cell: (0, 0), picks: vec![], found: vec![], decisions: 0, lens: vec![], masks: vec![], rec: None, start: Arc::new(st.clone()) }
+        Macro { level: 0, atom: 0, cell: (0, 0), picks: vec![], decisions: 0, lens: vec![], hits: vec![], rec: None, start: Arc::new(st.clone()) }
     }
-    pub fn record(&self, grid: &[Vec<u8>]) -> MacroRec { MacroRec { grid: grid.to_vec(), lens: self.lens.clone(), masks: self.masks.clone() } }
+    pub fn record(&self, grid: &[Vec<u8>]) -> MacroRec { MacroRec { grid: grid.to_vec(), lens: self.lens.clone(), hits: self.hits.clone() } }
 }
 
 impl Env {
@@ -63,7 +63,6 @@ impl Env {
         let plant = self.plant();
         let Some(mut m) = self.macros.take() else { return };
         m.picks.clear();
-        m.found.clear();
         match m.level {
             0 => {
                 let wheels: Vec<u8> = (0..self.task.rt.arms.len()).filter(|&i| self.task.rt.arms[i].kind.wheel()).map(|i| i as u8).collect();
@@ -92,22 +91,9 @@ impl Env {
             _ => {
                 let mol = plant.molecule(m.atom);
                 let turns = if mol.len() == 1 { 1 } else { 6 };
-                let recorded = m.rec.as_mut().map(|(r, _, k)| { *k += 1; r.masks.get(*k - 1).copied().unwrap_or(0) });
-                let mut mask = 0u8;
                 for turn in 0..turns {
-                    let Some(pose) = free_pose(&plant, &mol, m.atom, m.cell, turn) else { continue };
-                    let ok = match recorded {
-                        Some(bits) => bits & (1 << turn) != 0,
-                        None => {
-                            let mut p = plant.clone();
-                            let ok = p.try_carry(&pose);
-                            if ok { m.found.push(std::mem::take(&mut p.tape)); }
-                            ok
-                        }
-                    };
-                    if ok { mask |= 1 << turn; m.picks.push(Pick::Turn(turn as u8, pose)); }
+                    if let Some(pose) = free_pose(&plant, &mol, m.atom, m.cell, turn) { m.picks.push(Pick::Turn(turn as u8, pose)); }
                 }
-                if recorded.is_none() { m.masks.push(mask); }
             }
         }
         self.macros = Some(m);
@@ -143,10 +129,27 @@ impl Env {
             (_, Some(Pick::Atom(x))) => { m.level = 1; m.atom = x; }
             (_, Some(Pick::Wheel(w))) => { cycles = Some(vec![(w, b'a')]); m.level = 0; }
             (_, Some(Pick::Cell(c))) => { m.level = 2; m.cell = c; }
-            (_, Some(Pick::Turn(..))) => {
-                let i = a - N_INS;
-                cycles = Some(m.found.get(i).cloned().unwrap_or_default());
-                m.level = 0;
+            (_, Some(Pick::Turn(_, pose))) => {
+                let recorded = m.rec.as_mut().map(|(r, _, k)| { *k += 1; r.hits.get(*k - 1).copied().unwrap_or(0) });
+                let found = match recorded {
+                    Some(hit) => (hit != 0).then(Vec::new),
+                    None => {
+                        let mut p = self.plant();
+                        let found = p.try_carry(&pose).then(|| std::mem::take(&mut p.tape));
+                        m.hits.push(found.is_some() as u8);
+                        found
+                    }
+                };
+                match found {
+                    Some(c) => { cycles = Some(c); m.level = 0; }
+                    // not reachable: the other turns stay on offer (BACK when none is left)
+                    None => {
+                        m.picks.remove(a - N_INS);
+                        if m.decisions >= MAX_DECISIONS { self.macros = Some(m); self.finish_now(); return; }
+                        self.macros = Some(m);
+                        return;
+                    }
+                }
             }
             _ => { m.level = 0; }
         }
@@ -228,8 +231,9 @@ pub fn macro_demo(task: &Arc<Task>, seed: u32, value: f32, source: u8) -> Result
                     return Err(format!("cell not offered: target {} of {} cells, {n} offered, {free} free turns, molecule of {}", targets.iter().position(|&h| h == cell).map_or(-1, |i| i as i64), targets.len(), mol.len()));
                 };
                 take(&mut env, a);
-                let a = find(&env, &|p| matches!(p, Pick::Turn(_, q) if pose.iter().all(|e| q.contains(e)))).ok_or("turn not found by the search")?;
+                let a = find(&env, &|p| matches!(p, Pick::Turn(_, q) if pose.iter().all(|e| q.contains(e)))).ok_or("turn not offered")?;
                 take(&mut env, a);
+                if env.macros.as_ref().map_or(false, |m| m.level == 2) { return Err("turn not reached by the search".into()); }
             }
         }
     }

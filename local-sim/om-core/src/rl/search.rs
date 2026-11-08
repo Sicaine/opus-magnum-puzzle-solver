@@ -318,16 +318,18 @@ impl SelfPlay {
         let mut thr = vec![f32::INFINITY; self.tasks.len()];
         for s in &self.slots { thr[s.task] = self.threshold(&self.tasks[s.task].key); }
         let threads = self.threads.min(self.slots.len().max(1));
-        let chunk = self.slots.len().div_ceil(threads.max(1)).max(1);
-        // advance searches in parallel; finished decisions are applied here too
+        // advance searches in parallel, each thread taking the next slot: a slow slot (a macro move's arm search
+        // can take a second) holds up only its own thread. Finished decisions are applied here too
         let one_pass = self.one_pass;
         let tasks = &self.tasks;
-        let results: Vec<Vec<(usize, Vec<f32>, Option<Episode>, Option<Episode>)>> = std::thread::scope(|sc| {
-            let hs: Vec<_> = self.slots.chunks_mut(chunk).enumerate().map(|(ci, ch)| {
-                let cfg = &cfg; let thr = &thr;
+        let work = std::sync::Mutex::new(self.slots.iter_mut().enumerate());
+        let mut results: Vec<(usize, Vec<f32>, Option<Episode>, Option<Episode>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads).map(|_| {
+                let cfg = &cfg; let thr = &thr; let work = &work;
                 sc.spawn(move || {
                     let mut done = vec![];
-                    for (k, s) in ch.iter_mut().enumerate() {
+                    loop {
+                        let Some((si, s)) = work.lock().unwrap().next() else { break };
                         loop {
                             if s.env.done { break; }
                             if s.tree.is_none() { s.tree = Some(Tree::new(s.env.clone(), thr[s.task], cfg.obj)); }
@@ -349,7 +351,7 @@ impl SelfPlay {
                                 let z = reward(&o, thr[s.task], cfg.obj);
                                 let vals = std::mem::take(&mut s.vals);
                                 let demo = if !o.ok && o.last_closed > 0 && !one_pass && s.env.macros.is_none() { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
-                                done.push((ci * chunk + k, vals, Some(Episode { task: tasks[s.task].clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default(), mrec: s.env.macros.as_ref().map(|m| Arc::new(m.record(&s.env.grid))) }), demo));
+                                done.push((si, vals, Some(Episode { task: tasks[s.task].clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default(), mrec: s.env.macros.as_ref().map(|m| Arc::new(m.record(&s.env.grid))) }), demo));
                                 break;
                             }
                         }
@@ -358,10 +360,12 @@ impl SelfPlay {
                     done
                 })
             }).collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
         });
+        // in slot order, whichever thread ran them
+        results.sort_by_key(|r| r.0);
         let mut restart = vec![];
-        for (si, vals, ep, demo) in results.into_iter().flatten() {
+        for (si, vals, ep, demo) in results {
             let Some(ep) = ep else { continue };
             if let Some(d) = demo { self.relabelled += 1; self.episodes.push(d); }
             let top: Vec<Vec<(String, f32)>> = (0..ep.policy.len()).map(|j| ep.policy.row(j)).map(|p| {

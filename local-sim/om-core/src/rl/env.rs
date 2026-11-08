@@ -153,6 +153,9 @@ impl Env {
 
     /// Legal-action mask: useful, and the cycle simulates without error given the choices of the
     /// arms already decided and no-ops for the arms still to decide.
+    /// The decision level of a macro episode (0 atom, 1 cell, 2 turn), 0 otherwise.
+    pub fn macro_level(&self) -> usize { self.macros.as_ref().map_or(0, |m| m.level as usize) }
+
     pub fn legal_mask(&self) -> [bool; N_ACT] {
         if let Some(d) = &self.design { let mut m = [false; N_ACT]; for x in &mut m[..d.offers.len().min(END)] { *x = true; } return m; }
         if self.macros.is_some() { return self.macro_mask(); }

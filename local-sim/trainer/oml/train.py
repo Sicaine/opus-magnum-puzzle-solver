@@ -71,10 +71,10 @@ DESIGN_SEEDS = 8  # tasks per puzzle whose episodes place their own parts
 DESIGN_SHARE = 0.25  # of self-play attempts
 # construction moves on Pipeline's layouts (docs/P3.md): a self-play of their own, because one move's arm search
 # takes a quarter of a second and would hold up every other search in the same step
-MACRO_ENVS, MACRO_THREADS = 64, 6
+MACRO_ENVS, MACRO_THREADS = 64, 10
 MACRO_SEEDS, EVAL_MACRO_SEEDS = 2, 2  # Pipeline layouts per rich puzzle, for training and for the exam
 MACRO_BATCH_SHARE = 0.1  # of a training batch: macro episodes, demonstrations and self-play
-MACRO_DEMO_VERSION = 2  # bump when the moves or their encoding change: the kept demonstrations are made again
+MACRO_DEMO_VERSION = 3  # bump when the moves or their encoding change: the kept demonstrations are made again
 EVAL_DESIGN_SEEDS = 4
 EVAL_RICH_LAYOUTS = 4
 EVAL_MAX_LEN = 256  # exams always run to this limit, whatever self-play is at, so that two exams compare
@@ -314,7 +314,7 @@ class Trainer:
         names += lib.add_design_tasks(self.train_gen + self.train_lb + self.train_rich, DESIGN_SEEDS, 1)
         t_m = now()
         self.macro_tasks = lib.add_macro_tasks(self.train_rich, MACRO_SEEDS, 1, self.threads)
-        # Pipeline's builds as demonstrations: slow to make (every turn is searched), so made once and kept
+        # Pipeline's builds as demonstrations: slow to make (every move is searched), so made once and kept
         demos = self.out / f"macro-demos-{MACRO_DEMO_VERSION}.bin"
         if not demos.exists():
             tmp = om.Replay(50_000_000)

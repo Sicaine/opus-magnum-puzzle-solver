@@ -469,7 +469,10 @@ pub fn leaderboard_demos(repo: &std::path::Path, puzzles: &HashMap<String, Puzzl
 
 /// Files before version 3 are not read: self-play kept a designed layout's task in place of the task that designs
 /// it, so their design episodes replay wrongly, and nothing in the file tells them apart.
-const MAGIC: &[u8; 8] = b"OMSP0003";
+/// Version 3 files are read without their macro episodes: those searched every turn when offering it, and their
+/// records do not replay under version 4, which searches only the turn taken.
+const MAGIC: &[u8; 8] = b"OMSP0004";
+const MAGIC_V3: &[u8; 8] = b"OMSP0003";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedTask { key: String, puzzle: Puzzle, layout: Solution, limit: u32, design: u32, #[serde(default)] macro_seed: u32 }
@@ -515,7 +518,7 @@ pub fn save_episodes(eps: &[Arc<Episode>], path: &std::path::Path) -> std::io::R
         u32le(&mut w, e.policy.ent.len() as u32)?;
         for &s in &e.policy.start { u32le(&mut w, s)?; }
         for &(a, p) in &e.policy.ent { w.write_all(&[a])?; w.write_all(&p.to_le_bytes())?; }
-        // a macro episode's record: rows of its program, cycles of each step, turn masks
+        // a macro episode's record: rows of its program, cycles of each step, whether each turn taken was reached
         match &e.mrec {
             None => u32le(&mut w, u32::MAX)?,
             Some(r) => {
@@ -523,7 +526,7 @@ pub fn save_episodes(eps: &[Arc<Episode>], path: &std::path::Path) -> std::io::R
                 for row in &r.grid { u32le(&mut w, row.len() as u32)?; w.write_all(row)?; }
                 u32le(&mut w, r.lens.len() as u32)?;
                 for &l in &r.lens { u32le(&mut w, l)?; }
-                u32le(&mut w, r.masks.len() as u32)?; w.write_all(&r.masks)?;
+                u32le(&mut w, r.hits.len() as u32)?; w.write_all(&r.hits)?;
             }
         }
         n += e.exec.len();
@@ -539,7 +542,9 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
     let b = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> { let s = b.get(at..at + n).ok_or("file ends early")?; at += n; Ok(s) };
-    if take(8)? != MAGIC { return Err("not a self-play file of this version".into()); }
+    let magic: [u8; 8] = take(8)?.try_into().unwrap();
+    let v3 = &magic == MAGIC_V3;
+    if &magic != MAGIC && !v3 { return Err("not a self-play file of this version".into()); }
     let rd = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap());
     let nt = rd(take(4)?) as usize;
     // a task that cannot be built again (an older file kept a half-designed layout) drops its episodes, not the file
@@ -576,10 +581,11 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
                 let n = rd(take(4)?) as usize;
                 r.lens = take(n * 4)?.chunks_exact(4).map(rd).collect();
                 let n = rd(take(4)?) as usize;
-                r.masks = take(n)?.to_vec();
+                r.hits = take(n)?.to_vec();
                 mrec = Some(Arc::new(r));
             }
         }
+        if v3 && mrec.is_some() { continue; }
         if let Some(task) = task { eps.push(Episode { task, exec, policy, value, max_len, source, outcome, marks: Default::default(), mrec }); }
     }
     Ok(eps)
