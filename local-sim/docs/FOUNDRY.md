@@ -356,6 +356,63 @@ engines come first. My expectation (*estimate*) for the 32 leaderboard puzzles w
   no-track puzzles (hub layouts), and disjoint products.
 - The 14 unsolved polymers are the least certain.
 
+## Expected results, reasoned from today's machines
+
+Measured on 8 Nov from `opus-lab-results.json` against the leaderboard records (`.cache/gap_rows.json`). The
+projections that follow are reasoning, not measurement.
+
+**Today:** 192 of 224 puzzles have a machine; the median Sum is 6.8 × the record. Two groups behave differently:
+
+| Group | Puzzles | Sum vs record (median) | Cost | Cycles | Area | Our period | Our arms |
+|---|---|---|---|---|---|---|---|
+| Best machine from Evolution or Width | 72 | 2.0 × | 0.75 × | 3.8 × | 1.3 × | 74 | 1.5 |
+| Best machine from Pipeline only | 120 | 13.8 × | 2.5 × | 33 × | 6.3 × | 1,414 | 3 |
+| No machine | 32 | — | | | | | |
+
+The search runners' share falls with product size: they hold 21 of 40 puzzles with 1–4 product atoms, but 14 of 75
+with 9–14. Over all puzzles, 86 % of the gap is cycles, 9 % area, 5 % cost. In the records themselves cost is half
+the Sum (median shares: cost 50 %, cycles 35 %, area 15 %), so arms cannot be bought freely.
+
+**Group A (the 72):** cheaper than the records but with periods 3–4 times longer, because 1.5 arms do the work of
+3–4.
+- Moving to record-like shapes (3–4 arms, period near 20) is exactly what G and X do.
+- Expected result: cycles 3.8 × → about 1.3 ×, and cost 0.75 × → about 1.1 × (the extra arms).
+- Weighted by the record shares, that is about **1.2–1.5 ×** the record, against 2.0 × now.
+- X proves the best period for each topology, so the remaining uncertainty is whether G finds the right seats.
+  Several of these machines are small, so I expect it does.
+
+**Group B (the 120):** Pipeline's machines are long single-track lines, about 1,400 ticks per loop.
+- **Rescheduling and relaying on Pipeline's own layout (build steps 1–2):** cuts the period by roughly the number of
+  arms on the line, but the carries stay long. Expected about **5–8 ×**, still a large gain over 13.8 ×.
+- **With compact layouts (build step 3, Grow on the same transfer plan):** a product of 9–14 atoms needs about
+  8–12 transfers per product, each 4–6 ticks with its return. That is about 60 ticks of work per product.
+  - Over 3–4 arms that gives a period of 15–30, which is the records' range (median 21).
+  - Cycles of about L + 5P ≈ 60 + 5 × 25 ≈ 185, against a record median of 119.
+  - That works out to cycles about 1.5 ×, cost about 1.3 ×, area about 1.7 ×: about **1.5–2.5 ×** the record.
+
+**The one number theory cannot give** is how often Grow finds a compact geometry for large products. A growing
+molecule of 10–15 atoms has to be swung past stations without collisions, and records solve that by assembling in
+place with several arms. G's Benders feedback attacks exactly this, but its hit rate is empirical. Scenarios, with my
+probabilities as judgement:
+
+| Scenario | Group B result | Median over all 224 | Chance |
+|---|---|---|---|
+| Grow works on most large products | ~2 × | ~1.6–2 × | 40 % |
+| Grow works on about half | half ~2 ×, half ~6 × | ~2.5–3 × | 40 % |
+| Grow rarely works | ~6 × | ~4–5 × | 20 % |
+
+**Coverage:** of the 32 puzzles without a machine, I expect 20–30 to get one (the finite recipe, bonds from
+reagents, hub layouts, disjoint products). The unsolved polymers are the uncertain part.
+
+**Compute:**
+- At about 60 s per puzzle per thread for a first full pass (*estimate*), all 224 puzzles take about 10 minutes on 24
+  threads.
+- A 300 s budget per puzzle is about 47 machine-minutes, under €0.50.
+- The GPUs are not used.
+
+**Records:** beating a record needs Group A machines at about 1.0 ×. Puzzles whose record sits above the bound X can
+prove are the candidates. I expect a handful, not dozens, and only on small puzzles.
+
 ## Risks that remain
 
 These are risks to how good it gets, not features it lacks.
