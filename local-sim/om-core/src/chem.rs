@@ -298,13 +298,15 @@ pub fn division_levels(l: usize) -> (usize, usize) {
 }
 /// Breadth-first over metal counts for glyphs that also lower metals or copy them: the fewest reactions, tried in a
 /// fixed order so the JS engine agrees. Waste counts spare metals and quicksilver.
-fn metal_search(avail: &[i32; 6], need: &[i32; 6], qs: i32, need_qs: i32, al: [bool; 5], disposal: bool, ravari: bool) -> Option<MetalPlan> {
+/// `deep`: a finite run's larger search (depth 40, 300,000 states) instead of 14 and 2,000.
+fn metal_search(avail: &[i32; 6], need: &[i32; 6], qs: i32, need_qs: i32, al: [bool; 5], disposal: bool, ravari: bool, deep: bool) -> Option<MetalPlan> {
+    let (depth, states) = if deep { (40, 300_000) } else { (14, 2000) };
     type S = ([i32; 6], i32, [i32; 5]);
     let start: S = (*avail, qs, [0; 5]);
     let mut seen = std::collections::HashSet::new();
     seen.insert((start.0, start.1));
     let mut layer = vec![start];
-    for _ in 0..=14 {
+    for _ in 0..=depth {
         let mut next: Vec<S> = vec![];
         for s in &layer {
             if (0..6).all(|l| s.0[l] >= need[l]) && s.1 >= need_qs {
@@ -316,7 +318,7 @@ fn metal_search(avail: &[i32; 6], need: &[i32; 6], qs: i32, need_qs: i32, al: [b
                 }
             }
             let mut push = |c: [i32; 6], q: i32, k: usize| {
-                if seen.len() < 2000 && seen.insert((c, q)) { let mut n = s.2; n[k] += 1; next.push((c, q, n)); }
+                if seen.len() < states && seen.insert((c, q)) { let mut n = s.2; n[k] += 1; next.push((c, q, n)); }
             };
             for l in 0..6 {
                 let mut c = s.0;
@@ -334,15 +336,19 @@ fn metal_search(avail: &[i32; 6], need: &[i32; 6], qs: i32, need_qs: i32, al: [b
 }
 
 /// Can `avail` be turned into exactly `need` with the allowed glyphs (waste only with disposal)?
-fn balance(avail: &[i32; 17], need: &[i32; 17], allowed: &[bool; N_GLYPHS], ravari: bool, searches: &mut i32) -> Option<Recipe> {
+/// `pile`: waste may stay on the board (a finite run of 6 products needs no loop), so no disposal is needed for it.
+fn balance(avail: &[i32; 17], need: &[i32; 17], allowed: &[bool; N_GLYPHS], ravari: bool, searches: &mut i32, pile: bool) -> Option<Recipe> {
     use GlyphType as G;
     let al = |g: G| allowed[g.idx()];
+    let dispose = al(G::Disposal) || pile;
+    // conversions per loop: 6 at most for loops; a finite run may need more (13 vitae from salt in one product)
+    let cap = if pile { 48 } else { 6 };
     let (q, vi, mo) = (QUINT as usize, VITAE as usize, MORS as usize);
     let mut best: Option<Recipe> = None;
-    let max_d = if al(G::Disp) { 6.min(avail[q]) } else { 0 };
+    let max_d = if al(G::Disp) { cap.min(avail[q]) } else { 0 };
     let card_avail = avail[2].min(avail[3]).min(avail[4]).min(avail[5]);
-    let max_u = if al(G::Unif) { 6.min(need[q] + 1).min(card_avail + if al(G::Dup) { 6 } else { 0 } + if max_d > 0 { 6 } else { 0 }) } else { 0 };
-    let max_a = if al(G::Anim) { 6.min(need[vi].max(need[mo])) } else { 0 };
+    let max_u = if al(G::Unif) { cap.min(need[q] + 1).min(card_avail + if al(G::Dup) { cap } else { 0 } + if max_d > 0 { cap } else { 0 }) } else { 0 };
+    let max_a = if al(G::Anim) { cap.min(need[vi].max(need[mo])) } else { 0 };
     for d in 0..=max_d { for u in 0..=max_u { for an in 0..=max_a {
         let mut a = *avail;
         a[q] += u - d;
@@ -365,10 +371,10 @@ fn balance(avail: &[i32; 17], need: &[i32; 17], allowed: &[bool; N_GLYPHS], rava
         let mut av = [0; 6]; let mut nd = [0; 6];
         for l in 0..6 { av[l] = a[12 - l]; nd[l] = need[12 - l]; }
         let plain = if qs_budget < 0 { None } else { metal_plan(&av, &nd, qs_budget, al(G::Proj), al(G::Purif)) };
-        let plain = plain.filter(|m| !extra || al(G::Disposal) || m.waste + qs_budget - m.proj == 0);
-        let Some(mp) = plain.or_else(|| if extra && *searches > 0 { *searches -= 1; metal_search(&av, &nd, a[6], need[6], [al(G::Proj), al(G::Purif), al(G::Reject), al(G::Divide), al(G::Prolif)], al(G::Disposal), ravari) } else { None }) else { continue };
+        let plain = plain.filter(|m| !extra || dispose || m.waste + qs_budget - m.proj == 0);
+        let Some(mp) = plain.or_else(|| if extra && *searches > 0 { *searches -= 1; metal_search(&av, &nd, a[6], need[6], [al(G::Proj), al(G::Purif), al(G::Reject), al(G::Divide), al(G::Prolif)], dispose, ravari, pile) } else { None }) else { continue };
         waste += mp.waste + (qs_budget - mp.proj);
-        if waste > 0 && !al(G::Disposal) { continue; }
+        if waste > 0 && !dispose { continue; }
         // every extra glyph type costs a part and layout room, weighted by the glyph's size
         let used = [(calc, 1), (mp.proj, 2), (mp.purif, 3), (dup, 2), (an, 4), (d, 5), (u, 5), (mp.rej, 2), (mp.div, 3), (mp.prol, 3)];
         let kinds: i32 = used.iter().filter(|x| x.0 > 0).map(|x| 1 + x.1).sum();
@@ -381,7 +387,12 @@ fn balance(avail: &[i32; 17], need: &[i32; 17], allowed: &[bool; N_GLYPHS], rava
     best
 }
 
-pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
+pub fn analyze_puzzle(p: &Puzzle) -> Analysis { analyze_puzzle_with(p, false) }
+
+/// `finite`: for `foundry`. Waste may pile on the board (only 6 products are needed, no loop has to close), and a
+/// product bond whose glyph the puzzle forbids is not fatal (it may come from a reagent kept whole). Off for every
+/// other caller, so their analysis does not change.
+pub fn analyze_puzzle_with(p: &Puzzle, finite: bool) -> Analysis {
     use GlyphType as G;
     let mut res = Analysis { supported: true, ..Default::default() };
     let bits = p.parts_available;
@@ -420,17 +431,17 @@ pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
         for (j, prod) in p.products.iter().enumerate() { for at in &prod.atoms { need[at.el as usize] += pmv[j]; } }
         let need_atoms: i32 = need.iter().sum();
         // a fixed amount of work, not time: the JS engine must reach the same answer, and every product count gets a turn
-        let mut searches = 200;
+        let mut searches = if finite { 4000 } else { 200 };
         let cap = 80.max(need_atoms * 2 + 6);
         let mut t = 1;
         let t1 = Instant::now();
-        while t <= cap && best.is_none() && t1.elapsed().as_millis() < 1500 {
-            fn rec(gi: usize, left: i32, t: i32, groups: &[Group], mult: &mut Vec<i32>, need: &[i32; 17], allowed: &[bool; N_GLYPHS], ravari: bool, searches: &mut i32, nr: usize, pmv: &[i32], best: &mut Option<Recipe>) {
+        while t <= cap && best.is_none() && t1.elapsed().as_millis() < if finite { 6000 } else { 1500 } {
+            fn rec(gi: usize, left: i32, t: i32, groups: &[Group], mult: &mut Vec<i32>, need: &[i32; 17], allowed: &[bool; N_GLYPHS], ravari: bool, searches: &mut i32, nr: usize, pmv: &[i32], best: &mut Option<Recipe>, pile: bool) {
                 if gi == groups.len() {
                     if left != 0 { return; }
                     let mut avail = [0i32; 17];
                     for (j, g) in groups.iter().enumerate() { if mult[j] > 0 { for e in 0..17 { avail[e] += g.counts[e] * mult[j]; } } }
-                    if let Some(mut bal) = balance(&avail, need, allowed, ravari, searches) {
+                    if let Some(mut bal) = balance(&avail, need, allowed, ravari, searches, pile) {
                         let score = t as f64 + bal.score;
                         if best.as_ref().map_or(true, |b| score < b.score) {
                             let mut reagents = vec![0; nr];
@@ -443,10 +454,10 @@ pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
                 }
                 let g = &groups[gi];
                 let mut m = 0;
-                while m * g.size <= left { mult[gi] = m; rec(gi + 1, left - m * g.size, t, groups, mult, need, allowed, ravari, searches, nr, pmv, best); m += 1; }
+                while m * g.size <= left { mult[gi] = m; rec(gi + 1, left - m * g.size, t, groups, mult, need, allowed, ravari, searches, nr, pmv, best, pile); m += 1; }
                 mult[gi] = 0;
             }
-            rec(0, t, t, &groups, &mut mult, &need, &res.allowed_glyph, res.ravari, &mut searches, nr, pmv, &mut best);
+            rec(0, t, t, &groups, &mut mult, &need, &res.allowed_glyph, res.ravari, &mut searches, nr, pmv, &mut best, finite);
             t += 1;
         }
     }
@@ -455,7 +466,7 @@ pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
     };
     let mut needs = [false; N_GLYPHS];
     for g in [G::Calc, G::Proj, G::Purif, G::Dup, G::Anim, G::Disp, G::Unif, G::Reject, G::Divide, G::Prolif] { needs[g.idx()] = best.count(g) > 0; }
-    needs[G::Disposal.idx()] = best.waste > 0;
+    needs[G::Disposal.idx()] = best.waste > 0 && !(finite && !res.allowed(G::Disposal));
     for prod in &p.products {
         if p.reagents.iter().any(|r| mol_isomorphic(r, prod)) { continue; }
         if prod.bonds.iter().any(|b| !b.triplex) { needs[G::Bonder.idx()] = true; }
@@ -466,7 +477,8 @@ pub fn analyze_puzzle(p: &Puzzle) -> Analysis {
     }
     if needs[G::Bonder.idx()] && !res.allowed(G::Bonder) && res.allowed(G::Multi) { needs[G::Bonder.idx()] = false; needs[G::Multi.idx()] = true; }
     for g in ALL_GLYPHS {
-        if needs[g.idx()] && !res.allowed(g) { res.supported = false; res.reason = format!("needs {} which the puzzle forbids", g.label()); }
+        let from_reagents = finite && matches!(g, G::Bonder | G::Triplex);
+        if needs[g.idx()] && !res.allowed(g) && !from_reagents { res.supported = false; res.reason = format!("needs {} which the puzzle forbids", g.label()); }
     }
     res.needs = needs;
     res.reagents_used = best.reagents.iter().enumerate().filter(|(_, &m)| m > 0).map(|(i, _)| i).collect();

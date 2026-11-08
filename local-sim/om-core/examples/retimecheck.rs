@@ -18,7 +18,7 @@ fn main() {
         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some((p, (sum, sol))) = jobs.get(i) else { break };
         let t = std::time::Instant::now();
-        let r = retime::retime(p, sol, 20_000);
+        let r = retime::retime(p, sol, 20_000, 30_000);
         let ms = t.elapsed().as_secs_f64() * 1e3;
         let line = match r {
             Err(e) => format!("{:<28} sum {:>5} skip {:?} ({ms:.0} ms)", p.name, sum, e),

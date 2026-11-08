@@ -790,8 +790,11 @@ fn finish(sol: &mut Solution, plan: &[(u8, u8)]) {
 
 /// The analysis this solver works from: the other solvers cannot make polymers, this one needs only the chemistry
 /// of one monomer.
-pub fn analysis(p: &Puzzle) -> Analysis {
-    let an = crate::analyze_cached(p);
+pub fn analysis(p: &Puzzle) -> Analysis { analysis_of(p, crate::analyze_cached) }
+/// The same with `analyze_finite` (waste may pile, bonds may come from reagents), for `foundry`.
+pub fn analysis_finite(p: &Puzzle) -> Analysis { analysis_of(p, crate::analyze_finite) }
+fn analysis_of(p: &Puzzle, analyze: fn(&Puzzle) -> Analysis) -> Analysis {
+    let an = analyze(p);
     if an.supported || p.production || !p.products.iter().any(|m| m.atoms.iter().any(|a| a.el == REPEAT)) { return an; }
     let mut q = p.clone();
     q.unsupported_feature = None;
@@ -802,15 +805,17 @@ pub fn analysis(p: &Puzzle) -> Analysis {
         m.atoms = keep.iter().map(|&i| m.atoms[i].clone()).collect();
         m.open.clear();
     }
-    crate::analyze_cached(&q)
+    analyze(&q)
 }
 
 pub struct Pipeline { base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32, loops: u32, zone: i32 }
 impl Pipeline {
     /// `zone`: hexes of track per piston, 0 for one piston on the whole track.
-    pub fn new(p: &Puzzle, seed: u32, zone: i32) -> Pipeline {
+    pub fn new(p: &Puzzle, seed: u32, zone: i32) -> Pipeline { Pipeline::with_analysis(p, seed, zone, analysis(p)) }
+    /// With a given analysis (`foundry` passes `analysis_finite`).
+    pub fn with_analysis(p: &Puzzle, seed: u32, zone: i32, an: Analysis) -> Pipeline {
         let mut base = Base::new(p, seed);
-        base.an = analysis(p);
+        base.an = an;
         Pipeline { base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0, zone }
     }
     fn attempt(&mut self) {

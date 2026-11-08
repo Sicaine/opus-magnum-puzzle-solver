@@ -24,7 +24,9 @@ use std::collections::BTreeMap;
 const QUEUE: usize = 24;
 /// Size caps: a queued machine is retimed once and may take a second or two; Evolution's hook runs often.
 const QUEUE_OPS: usize = 20_000;
+const QUEUE_CYCLES: u32 = 6_000;
 const HOOK_OPS: usize = 3_000;
+const HOOK_CYCLES: u32 = 2_000;
 
 /// The parts that share the time.
 const PARTS: [&str; 2] = ["construction", "evolution"];
@@ -56,8 +58,11 @@ impl Foundry {
     pub fn new(p: &Puzzle, seed: u32) -> Foundry {
         let mut base = Base::new(p, seed);
         // polymers are supported by construction; Evolution works on whatever construction builds
-        base.an = pipeline::analysis(p);
-        let build = Pipeline::new(p, seed ^ 0x51ed_270b, 12);
+        // where no loop can balance the elements, the finite analysis: waste may pile on the board, and bonds may come
+        // from reagents kept whole. Elsewhere the usual one, whose recipes close their loops
+        let usual = pipeline::analysis(p);
+        base.an = if usual.supported { usual } else { pipeline::analysis_finite(p) };
+        let build = Pipeline::with_analysis(p, seed ^ 0x51ed_270b, 12, base.an.clone());
         let mut evo = Evo3::new(p, seed ^ 0x9e37_79b9, 6);
         evo.base_mut().an = base.an.clone();
         evo.retime = Some(retimed_best);
@@ -110,7 +115,7 @@ impl Foundry {
         let (sum0, sol, from) = self.queue.remove(0);
         let before = self.base.best.as_ref().map_or(u32::MAX, |b| b.score.sum);
         self.retimed += 1;
-        let r = match retime::retime(&self.base.p, &sol, QUEUE_OPS) {
+        let r = match retime::retime(&self.base.p, &sol, QUEUE_OPS, QUEUE_CYCLES) {
             Ok(r) => r,
             Err(e) => { *self.skips.entry(e.name()).or_default() += 1; return 0.0; }
         };
@@ -160,7 +165,7 @@ fn retimed_best(p: &Puzzle, sol: &Solution) -> Option<(Solution, Score)> {
     out
 }
 fn retimed_best_inner(p: &Puzzle, sol: &Solution) -> Option<(Solution, Score)> {
-    let r = retime::retime(p, sol, HOOK_OPS).ok()?;
+    let r = retime::retime(p, sol, HOOK_OPS, HOOK_CYCLES).ok()?;
     let mut best: Option<(Solution, Score)> = None;
     for (_, s) in r.sols {
         if !retime::permitted(p, &s) { continue; }

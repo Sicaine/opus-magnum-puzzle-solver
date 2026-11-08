@@ -254,7 +254,7 @@ impl Library {
     fn retime(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str) -> PyResult<String> {
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
         let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
-        Ok(py.allow_threads(|| match om_core::solvers::foundry::retime::retime(&p, &sol, 20_000) {
+        Ok(py.allow_threads(|| match om_core::solvers::foundry::retime::retime(&p, &sol, 20_000, 30_000) {
             Err(e) => json!({ "skip": e.name() }).to_string(),
             Ok(r) => {
                 let c: Vec<_> = r.sols.iter().map(|(pp, s)| json!({ "period": pp, "sum": evaluate(&p, s, EvalOpts::stored()).score.map(|x| x.sum), "solution": s })).collect();

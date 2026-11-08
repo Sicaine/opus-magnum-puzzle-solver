@@ -65,8 +65,9 @@ impl Graph {
 }
 
 /// Retime `sol`: machines at the shortest period found and the next two, for the caller to check.
-/// `max_ops` caps the work: a machine with more instructions is skipped (its graph search would take seconds).
-pub fn retime(p: &Puzzle, sol: &Solution, max_ops: usize) -> Result<Retimed, Skip> {
+/// `max_ops` and `max_cycles` cap the work: a machine with more instructions, or one that runs longer to its last
+/// product, is skipped (recording and searching it would take seconds).
+pub fn retime(p: &Puzzle, sol: &Solution, max_ops: usize, max_cycles: u32) -> Result<Retimed, Skip> {
     let rt = compile(p, sol, CompileOpts::default()).map_err(|_| Skip::Compile)?;
     if rt.arms.iter().any(|a| a.halts) { return Err(Skip::Halts); }
     let p0 = rt.period as usize;
@@ -85,8 +86,8 @@ pub fn retime(p: &Puzzle, sol: &Solution, max_ops: usize) -> Result<Retimed, Ski
     // that start-up, growing polymer chains or waste piles impose is then in the graph
     let mut st = State::new(&rt, false, false);
     st.trace = Some(Box::default());
-    while !st.done && st.err.is_none() && st.cycle < MAX_CYCLES { st.step(&rt, None); }
-    if !st.done { return Err(Skip::Unfinished); }
+    while !st.done && st.err.is_none() && st.cycle < max_cycles.min(MAX_CYCLES) { st.step(&rt, None); }
+    if !st.done { return Err(if st.err.is_none() && st.cycle >= max_cycles { Skip::TooLarge } else { Skip::Unfinished }); }
     let touches = *st.trace.take().unwrap();
     // resources: every hex, plus one per glyph, input and output for the hexes it watches
     let mut watch: FxHashMap<u32, u32> = FxHashMap::default();
