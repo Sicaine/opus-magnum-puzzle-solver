@@ -8,6 +8,37 @@ Numbers marked *estimate* are not measured.
 The build follows `FOUNDRY_CHECKLIST.md`. It lists every item from the simulator, omsim, both file formats, the code
 foundry plugs into, the lessons and `OPTIMIZATIONS.md`, each with the part of this plan that covers it.
 
+## Construction rework (10 Nov), measured
+
+Where construction machines spend their cycles, measured per purpose of each carry (`Pipeline::spent`, shown in the
+runner's progress): 60–80 % was travel. Buffers lay at the far end of the track, every atom rode the whole track
+twice, and one arm did everything in turn, so the retimer had nothing to overlap. Cycles = atoms × carries per atom ×
+cycles per carry, and all three factors were poor (about 6 carries per atom at 12–50 cycles each).
+
+Changes, all options on `Pipeline` that only Foundry switches on (`pipeline@*` are unchanged):
+
+| Option | What it does |
+|---|---|
+| `near` | Every station and the buffers go below the track, under the assembly area (products grow above it). An atom is then a few hexes from the bonders. The disposal sits after the reagents, where waste turns up. Every fifth attempt keeps the old layout, which a few polymers need |
+| lazy parking | Single atoms stay where the unbonder left them until the cells are needed |
+| kept waste | On half the attempts waste stays in the buffers and all six rounds are written out, instead of hauling it to the disposal to close a loop |
+| `supply` | On half the attempts a second piston on a track below the stations takes reagents apart and runs conversions; the first keeps to the product. It pays only after retiming, so built machines are retimed before they compete (`Pipeline::retime`) |
+| Scheduling | Foundry now holds its time shares in wall time. A construction attempt takes seconds and overran its 50 ms slice, so construction had up to 29 of 30 s. Construction gets 5 % where its machines are far behind (small puzzles) and 15–60 % by gain otherwise |
+
+**Measured** on the 131 leaderboard puzzles whose best machine came from construction:
+- Construction alone, 10 s: 28 % lower Sum than `pipeline@2` (geometric mean over 124), better on 118, worse on 5.
+- Foundry, 20 s: 41 % lower than `pipeline@2`, and better than the stored best of all runners after hours of race on
+  88 of 126. Median against the record: 11.9 × → 9.1 ×.
+- Five long polymers do not build within 20 s (Sailcloth Thread, Celestial Thread, Virulent Vector, Lubricating
+  Filament, Voltaic Coil).
+- First 20 leaderboard puzzles, 30 s: geometric-mean Sum 311–316 on the 16 every runner solves (`evolution@6` 314.8,
+  Foundry before 323.6), all 20 solved.
+
+The supply arm gained 11–16 % on two of six sample puzzles and nothing on the rest. Supply and assembly hand atoms
+over one at a time, and keeping every hex's order of use ties each fetch to the delivery before it, so the two arms
+overlap little. The next step for parallelism is a feeder that puts atoms on the bonder itself, so the assembly arm
+never leaves the product (not built).
+
 ## Built (9 Nov), measured
 
 `foundry@1` is registered, in the race's default lineup and the web UI, and runs in budget runs and `om-py`

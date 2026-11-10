@@ -51,6 +51,9 @@ pub struct Foundry {
     compact: (u32, u32, u32),
     /// wall milliseconds per activity: construction, evolution, topology, retime queue (not discounted)
     total_ms: [f64; 4],
+    /// time the parts had before the first machine (coverage phase, not counted against the shares)
+    build_ms0: f64,
+    evo_ms0: f64,
     retimed: u32,
     improved: u32,
     rejected: u32,
@@ -81,7 +84,8 @@ impl Foundry {
         let mut evo = Evo3::new(p, seed ^ 0x9e37_79b9, 6);
         evo.base_mut().an = base.an.clone();
         evo.retime = Some(retimed_best);
-        Foundry { base, build, evo, queue: vec![], seen: FxHashSet::default(), given: [u32::MAX; 2], gain: [1.0; 3], spent: [1.0; 3], topo_seen: FxHashSet::default(), topo: (0, 0, 0), compact: (0, 0, 0), total_ms: [0.0; 4], retimed: 0, improved: 0, rejected: 0, forbidden: 0, skips: BTreeMap::new(), last: None, held: vec![] }
+        evo.seed_boost = true;
+        Foundry { base, build, evo, queue: vec![], seen: FxHashSet::default(), given: [u32::MAX; 2], gain: [1.0; 3], spent: [1.0; 3], topo_seen: FxHashSet::default(), topo: (0, 0, 0), compact: (0, 0, 0), total_ms: [0.0; 4], build_ms0: 0.0, evo_ms0: 0.0, retimed: 0, improved: 0, rejected: 0, forbidden: 0, skips: BTreeMap::new(), last: None, held: vec![] }
     }
 
     /// Keep a machine if the puzzle allows its parts and instructions and it beats the best.
@@ -248,16 +252,24 @@ impl Solver for Foundry {
             // coverage first: construction and Evolution's seed engines until any machine exists
             self.run(0, left * 0.6);
             self.run(1, left * 0.4);
+            self.build_ms0 = self.total_ms[0];
+            self.evo_ms0 = self.total_ms[1];
         } else {
             // construction keeps 15 % (as in `pipeline@3`), 40 % while it gains clearly faster per ms; topology runs
             // when its best machines are new to it, 10 % to 30 % of the slice by its gain
             let rate = |i: usize, s: &Self| (s.gain[i] + 0.1) / s.spent[i];
-            let fb = if rate(0, self) > 2.0 * rate(1, self) { 0.4 } else { 0.15 };
+            // where construction's best machine is far behind (small puzzles, which search solves better), it gets 5 %
+            let behind = match (self.build.base().best.as_ref(), self.base.best.as_ref()) { (Some(b), Some(o)) => b.score.sum as f64 > 1.3 * o.score.sum as f64, _ => false };
+            let fb = if behind { 0.05 } else { (rate(0, self) / (rate(0, self) + rate(1, self))).clamp(0.15, 0.6) };
             let fresh = |s: &Self, sol: Option<&Solution>| sol.map_or(false, |x| !s.topo_seen.contains(&retime::machine_hash(x)));
             let todo = fresh(self, self.base.best.as_ref().map(|b| &b.sol)) || fresh(self, self.evo.base().best.as_ref().map(|b| &b.sol));
             let ft = if !todo { 0.0 } else if rate(2, self) > rate(1, self) { 0.3 } else { 0.1 };
             self.run(2, left * ft);
-            self.run(0, left * fb * (1.0 - ft));
+            // one construction attempt can take seconds, far over its slice: it runs only while the time it has really
+            // had is under its share, so the shares hold in wall time
+            let had = self.total_ms[0] - self.build_ms0;
+            let all = had + self.total_ms[1] - self.evo_ms0;
+            if had <= fb * all { self.run(0, left * fb * (1.0 - ft)); }
             self.run(1, left * (1.0 - fb) * (1.0 - ft));
         }
         self.release();

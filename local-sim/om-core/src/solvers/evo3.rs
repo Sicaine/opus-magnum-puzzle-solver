@@ -500,6 +500,8 @@ pub struct Evo3 {
     /// Run the embedded Planner and Width (true for `evolution@*`). `foundry` turns it off on the Evolution it feeds,
     /// since another Evolution of its own already runs them.
     pub own_seeds: bool,
+    /// See `slice`: more time for the seed engines while they have found nothing (off for `evolution@*`).
+    pub seed_boost: bool,
     /// operators in use: v3 has the first four, then v4 five, v5 six, v6 all
     ops: usize,
     copied: FxHashSet<String>,
@@ -522,7 +524,7 @@ pub struct Evo3 {
 
 impl Evo3 {
     pub fn new(p: &Puzzle, seed: u32, version: u8) -> Evo3 {
-        Evo3 { base: Base::new(p, seed), retime: None, own_seeds: true, ops: match version { 3 => 4, 4 => 5, 5 => 6, _ => OPS.len() }, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
+        Evo3 { base: Base::new(p, seed), retime: None, own_seeds: true, seed_boost: false, ops: match version { 3 => 4, 4 => 5, 5 => 6, _ => OPS.len() }, copied: Default::default(), foreign: vec![], planner: Planner::new(p, seed ^ 0x5bd1_e995, Version::V3), width: Width::new(p, seed ^ 0x2545_f491, version >= 5), seen: Default::default(), seed_evals: 0, seeds: 0, archive: Default::default(),
                plays: [1.0; OPS.len()], wins: [1.0; OPS.len()], polisher: Polisher::new(), polished: Default::default(), splits_valid: 0, splits_tried: 0, best_arms: 0, regrips_valid: 0, copies_tried: 0, copies_valid: 0, total_plays: Default::default(), total_wins: Default::default() }
     }
     /// Simulate for at most `limit` cycles.
@@ -804,7 +806,11 @@ impl Evo3 {
             if self.own_seeds { self.width.iterate(ms * 0.6); self.planner.iterate(ms * 0.4); self.sync(); }
             return;
         }
-        if self.own_seeds { self.width.iterate(ms * 0.15); self.planner.iterate(ms * 0.1); self.sync(); }
+        // fed from outside before its own seed engines found anything (`foundry`): they keep half the time for the
+        // first minute, since on mid-size puzzles Width needs 5 to 20 s and its machines are far better seeds
+        let boost = self.seed_boost && self.width.base().best.is_none() && self.planner.base().best.is_none() && self.base.elapsed < 60_000.0;
+        let (w, pl) = if boost { (0.35, 0.15) } else { (0.15, 0.1) };
+        if self.own_seeds { self.width.iterate(ms * w); self.planner.iterate(ms * pl); self.sync(); }
         while std::time::Instant::now() < end { self.step(); }
     }
 }
