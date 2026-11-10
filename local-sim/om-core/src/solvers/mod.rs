@@ -135,6 +135,10 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "pipeline@2" => Box::new(pipeline::Pipeline::new(p, seed, 12)),
         "pipeline@3" => Box::new(pipeline::Squeezed::new(p, seed, 12)),
         "foundry@1" | "foundry" => Box::new(foundry::Foundry::new(p, seed)),
+        // construction alone with Foundry's layout options, to measure them (not in the lineup)
+        "pipeline@near" => { let mut b = pipeline::Pipeline::new(p, seed, 12); b.near = true; b.tight = true; Box::new(b) }
+        "pipeline@supply" => { let mut b = pipeline::Pipeline::new(p, seed, 12); b.near = true; b.tight = true; b.supply = true; b.retime = Some(foundry::retimed_full); Box::new(b) }
+        "pipeline@nearrt" => { let mut b = pipeline::Pipeline::new(p, seed, 12); b.near = true; b.tight = true; b.retime = Some(foundry::retimed_full); Box::new(b) }
         _ => return None,
     })
 }

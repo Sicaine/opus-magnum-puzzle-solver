@@ -74,6 +74,10 @@ impl Foundry {
         let mut build = Pipeline::with_analysis(p, seed ^ 0x51ed_270b, 12, base.an.clone());
         // every other layout without free hexes between stations: shorter rides
         build.tight = true;
+        // stations and buffers under the assembly area, lazy parking, waste kept on some attempts
+        build.near = true;
+        build.supply = true;
+        build.retime = Some(retimed_full);
         let mut evo = Evo3::new(p, seed ^ 0x9e37_79b9, 6);
         evo.base_mut().an = base.an.clone();
         evo.retime = Some(retimed_best);
@@ -216,8 +220,11 @@ fn retimed_best(p: &Puzzle, sol: &Solution) -> Option<(Solution, Score)> {
     HOOK_US.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     out
 }
-fn retimed_best_inner(p: &Puzzle, sol: &Solution) -> Option<(Solution, Score)> {
-    let r = retime::retime(p, sol, HOOK_OPS, HOOK_CYCLES).ok()?;
+/// The same with the large caps, for machines construction has just built (one call per built machine).
+pub fn retimed_full(p: &Puzzle, sol: &Solution) -> Option<(Solution, Score)> { retimed_caps(p, sol, QUEUE_OPS, QUEUE_CYCLES) }
+fn retimed_best_inner(p: &Puzzle, sol: &Solution) -> Option<(Solution, Score)> { retimed_caps(p, sol, HOOK_OPS, HOOK_CYCLES) }
+fn retimed_caps(p: &Puzzle, sol: &Solution, ops: usize, cycles: u32) -> Option<(Solution, Score)> {
+    let r = retime::retime(p, sol, ops, cycles).ok()?;
     let mut best: Option<(Solution, Score)> = None;
     for (_, s) in r.sols {
         if !retime::permitted(p, &s) { continue; }
