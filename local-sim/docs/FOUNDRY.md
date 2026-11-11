@@ -34,10 +34,27 @@ Changes, all options on `Pipeline` that only Foundry switches on (`pipeline@*` a
 - First 20 leaderboard puzzles, 30 s: geometric-mean Sum 311–316 on the 16 every runner solves (`evolution@6` 314.8,
   Foundry before 323.6), all 20 solved.
 
-The supply arm gained 11–16 % on two of six sample puzzles and nothing on the rest. Supply and assembly hand atoms
-over one at a time, and keeping every hex's order of use ties each fetch to the delivery before it, so the two arms
-overlap little. The next step for parallelism is a feeder that puts atoms on the bonder itself, so the assembly arm
-never leaves the product (not built).
+**Supply arms (11 Nov).** Three variants, tried in turn once a puzzle has a machine (`supply` in `lay_out`):
+
+| Variant | Arms | Division of work |
+|---|---|---|
+| 1, low | A piston on a track at row -5 | Takes apart and converts; hands atoms to the first piston on row -2 |
+| 2, feeder | A piston on a track at row -1, stations one row lower | Reaches the bonders' lower cells itself: it does all single-atom work, the first piston only moves the product |
+| 3, both | Feeder plus a low piston at row -6, buffers on rows -3 and -4 | Low arm takes apart, parks and converts; feeder lifts atoms to the bonders; first piston moves the product |
+
+The product always goes to the assembly arm first, everything else to the supply arms first (`Plant::order`,
+reversed for the phases "product to bonder" and "output"). Without that rule the feeder, which reaches everything,
+did 94 % of the instructions and nothing overlapped.
+
+Measured on the six sample puzzles, construction alone at 20 s (Sum): variant 3 is the best on five of them, for
+example Elemental Jewel Setting 7,640 (no supply arm) → 5,683, Nightmare Fuel 14,970 → 12,875, Film Crystal
+5,479 → 4,002. Arms overlap by a factor of about 1.7, not the 3 that three stages could give: the retimer keeps the
+order of use of every hex, which ties stages together more than physics requires.
+
+Foundry at 20 s on the 131 construction-only puzzles, after this step: 127 solved; 46 % lower Sum than `pipeline@2`
+(geometric mean); better than the stored best of hours of race on 95 of 127; median 8.2 × the record (stored best
+11.9 ×). Until a puzzle has a machine, attempts alternate between the old layout and the plain new one, with no
+supply arms, so coverage comes first.
 
 ## Built (9 Nov), measured
 
