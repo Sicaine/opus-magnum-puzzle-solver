@@ -89,6 +89,8 @@ if [ ! -d "$OML_DATA/omsim" ]; then
   (cd "$OML_DATA/omsim" && make -j"$(nproc)" omsim >/dev/null 2>&1) || echo "omsim build failed (only needed to verify records)"
 fi
 "$CARGO_TARGET_DIR/release/opus-lab" verify --repo "$OML_DATA/om-leaderboard" | sed -n '/^records/,/^area/p'
+# the leaderboard's best machines per puzzle, for the seeded puzzle set (Race tab: "Leaderboard, seeded")
+(cd "$LS" && "$CARGO_TARGET_DIR/release/opus-lab" seeds --repo "$OML_DATA/om-leaderboard" --out data/record-seeds.json)
 
 say "smoke test"
 bash "$LS/scripts/smoke-test.sh"

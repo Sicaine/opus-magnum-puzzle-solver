@@ -41,6 +41,8 @@ def main():
     lib = om.Library()
     lib.load_leaderboard(str(LS.parent / "src" / "leaderboard.json"))
     names = {p["id"]: p for p in json.loads(lib.puzzles_json())}
+    # the seeded copies of the leaderboard puzzles (`seed:<id>`) are the same puzzles: checked and exported as such
+    as_lb = lambda pid: "lb:" + pid[5:] if pid.startswith("seed:") else pid
     best = {}
     for r in results:
         s = r["best"]["score"]
@@ -52,14 +54,17 @@ def main():
     rows, written = [], 0
     for pid, r in sorted(best.items()):
         s = r["best"]["score"]
-        row = {"puzzle": pid, "name": names.get(pid, {}).get("name"), "runner": r["rid"], "sum": s["sum"], "cost": s["cost"], "cycles": s["cycles"], "area": s["area"], "how": r["best"].get("how")}
-        if pid in names:
+        lid, seeded = as_lb(pid), pid.startswith("seed:")
+        row = {"puzzle": pid, "name": names.get(lid, {}).get("name"), "runner": r["rid"], "sum": s["sum"], "cost": s["cost"], "cycles": s["cycles"], "area": s["area"], "how": r["best"].get("how")}
+        if seeded:
+            row["seeded"] = True
+        if lid in names:
             # re-checked by our simulator on the way out; a machine it no longer accepts is listed, not exported
-            ev = json.loads(lib.evaluate(pid, json.dumps(r["best"]["sol"])))
+            ev = json.loads(lib.evaluate(lid, json.dumps(r["best"]["sol"])))
             row["checked"] = bool(ev.get("score"))
             if row["checked"]:
-                fname = pid.split(":")[-1] + " " + "".join(c for c in names[pid]["name"] if c.isalnum() or c in " -") + ".solution"
-                (sol_dir / fname).write_bytes(bytes(lib.solution_file(pid, json.dumps(r["best"]["sol"]), f"{r['rid']} sum {s['sum']}")))
+                fname = pid.split(":")[-1] + " " + "".join(c for c in names[lid]["name"] if c.isalnum() or c in " -") + (" seeded" if seeded else "") + ".solution"
+                (sol_dir / fname).write_bytes(bytes(lib.solution_file(lid, json.dumps(r["best"]["sol"]), f"{r['rid']} sum {s['sum']}")))
                 row["file"] = f"best/{fname}"
                 written += 1
         rows.append(row)

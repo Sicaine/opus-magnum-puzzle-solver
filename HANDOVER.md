@@ -3,6 +3,13 @@
 State of the project and how to continue. Written for whoever picks this up next, including Claude
 running locally on the GPU machine.
 
+## Start here (24 Nov 2026)
+
+**`local-sim/docs/STRATEGY.md` is the current direction.** Every leaderboard puzzle exists twice: `lb:<id>` from
+scratch and `seed:<id>` started from the leaderboard's machines ("Leaderboard, seeded" in the Race tab, made by
+`opus-lab seeds`). `repair@1` breaks one piece of a working machine and mends it where the simulator reports the
+failure: 9 machines below the record at 60 s per puzzle, omsim-checked. "omsim-checked" now includes overlap 0.
+
 ## What this is
 
 | Part | Where | Status |
