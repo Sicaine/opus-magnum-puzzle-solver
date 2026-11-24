@@ -12,6 +12,7 @@ pub mod hybrid;
 pub mod width;
 pub mod pipeline;
 pub mod foundry;
+pub mod repair;
 
 use crate::chem::*;
 use crate::sim::*;
@@ -113,6 +114,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("pipeline@2", "Pipeline v2: v1 + a piston per stretch of track, handing atoms along like a relay"),
     ("pipeline@3", "Pipeline v3: v2 + Evolution on every new best machine, which overlaps the arms; also polymers"),
     ("foundry@1", "Foundry: construction and Evolution v6 for machines, every machine retimed exactly to its shortest period"),
+    ("repair@1", "Repair: starts from working machines, breaks one piece and mends it where the simulator reports the failure; Evolution v6 inside"),
 ];
 pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> {
     Some(match key {
@@ -135,6 +137,7 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "pipeline@2" => Box::new(pipeline::Pipeline::new(p, seed, 12)),
         "pipeline@3" => Box::new(pipeline::Squeezed::new(p, seed, 12)),
         "foundry@1" | "foundry" => Box::new(foundry::Foundry::new(p, seed)),
+        "repair@1" | "repair" => Box::new(repair::Repair::new(p, seed)),
         // construction alone with Foundry's layout options, to measure them (not in the lineup)
         "pipeline@near" => { let mut b = pipeline::Pipeline::new(p, seed, 12); b.near = true; b.tight = true; Box::new(b) }
         "pipeline@supply" => { let mut b = pipeline::Pipeline::new(p, seed, 12); b.near = true; b.tight = true; b.supply = true; b.retime = Some(foundry::retimed_full); Box::new(b) }

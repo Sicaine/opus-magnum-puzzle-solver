@@ -39,7 +39,7 @@ pub fn version(rid: &str) -> u32 { rid.split('@').nth(1).and_then(|v| v.parse().
 pub fn default_lineup() -> Vec<String> {
     let mut best: BTreeMap<&str, &str> = BTreeMap::new();
     for (rid, _) in RUNNERS { let f = family(rid); if best.get(f).map_or(true, |b| version(b) < version(rid)) { best.insert(f, rid); } }
-    let order = ["planner", "evolution", "hybrid", "nrpa", "width", "pipeline", "foundry"];
+    let order = ["planner", "evolution", "hybrid", "nrpa", "width", "pipeline", "foundry", "repair"];
     order.iter().filter_map(|f| best.get(f).map(|s| s.to_string())).collect()
 }
 pub fn family_lineup(fam: &str) -> Vec<String> {
@@ -90,6 +90,8 @@ pub struct Pool {
     pub config: RwLock<Config>,
     pub puzzles: RwLock<HashMap<String, Arc<Puzzle>>>,
     pub sets: RwLock<HashMap<String, Vec<String>>>,
+    /// machines a puzzle's runners start from (the seeded copies of the leaderboard puzzles)
+    pub seeds: RwLock<HashMap<String, Vec<om_core::Solution>>>,
     jobs: Mutex<HashMap<JobKey, Arc<Mutex<Job>>>>,
     active: RwLock<Vec<Arc<Mutex<Job>>>>,
     active_keys: RwLock<Vec<JobKey>>,
@@ -116,7 +118,7 @@ impl Pool {
         Arc::new(Pool {
             cores, max_threads,
             config: RwLock::new(Config { running: false, mode: Mode::Focus, focus: String::new(), threads, enabled, lineup: default_lineup(), compare: None, set: "lb".into(), slice_ms: 50.0 }),
-            puzzles: RwLock::new(HashMap::new()), sets: RwLock::new(HashMap::new()),
+            puzzles: RwLock::new(HashMap::new()), sets: RwLock::new(HashMap::new()), seeds: RwLock::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()), active: RwLock::new(vec![]), active_keys: RwLock::new(vec![]), cursor: AtomicUsize::new(0),
             results: Mutex::new(HashMap::new()), evals_total: AtomicU64::new(0), busy_ns: AtomicU64::new(0), dirty: AtomicBool::new(false),
             data_path, config_path, shutdown: AtomicBool::new(false), started: Instant::now(),
@@ -140,7 +142,7 @@ impl Pool {
         let on: Vec<String> = cfg.lineup.iter().filter(|r| *cfg.enabled.get(*r).unwrap_or(&true)).cloned().collect();
         let mut keys: Vec<JobKey> = vec![];
         // polymers are for the Pipeline runner alone
-        let supported = |rid: &str, pid: &str| ps.get(pid).map_or(false, |p| if rid.starts_with("pipeline") { om_core::solvers::pipeline::analysis(p).supported } else if rid.starts_with("foundry") { om_core::solvers::pipeline::analysis(p).supported || om_core::solvers::pipeline::analysis_finite(p).supported } else { om_core::analyze_cached(p).supported });
+        let supported = |rid: &str, pid: &str| ps.get(pid).map_or(false, |p| if rid.starts_with("pipeline") { om_core::solvers::pipeline::analysis(p).supported } else if rid.starts_with("foundry") || rid.starts_with("repair") { om_core::solvers::pipeline::analysis(p).supported || om_core::solvers::pipeline::analysis_finite(p).supported } else { om_core::analyze_cached(p).supported });
         match cfg.mode {
             Mode::Focus => {
                 let on: Vec<&String> = on.iter().filter(|r| supported(r, &cfg.focus)).collect();
@@ -174,6 +176,7 @@ impl Pool {
         for ((_, other), r) in self.results.lock().unwrap().iter() {
             if other == pid { if let Some(b) = &r.best { solver.seed(&b.sol); } }
         }
+        for m in self.seeds.read().unwrap().get(pid).into_iter().flatten() { solver.seed(m); }
         let last_evals = solver.base().evals;
         Job { solver, last_evals }
     }

@@ -1,8 +1,9 @@
 //! opus-lab: local Opus Lab server.
 //!
 //!   opus-lab serve   [--port 8080] [--host 127.0.0.1] [--threads N] [--data opus-lab-results.json] [--race-config opus-lab-race.json]
-//!   opus-lab bench   [--solver planner@3] [--ms 5000] [--set gen|lb|rich] [--seed 7] [--limit N] [--threads N] [--stats] [--export DIR] [--demos FILE]
+//!   opus-lab bench   [--solver planner@3] [--ms 5000] [--set gen|lb|seed|rich] [--seed 7] [--limit N] [--threads N] [--stats] [--export DIR] [--demos FILE]
 //!   opus-lab simbench
+//!   opus-lab seeds   [--repo data/om-leaderboard] [--out data/record-seeds.json]
 //!
 //! `serve` runs every enabled solver over a worker pool sized to the cores this process may use and
 //! serves the web UI; `bench` solves a puzzle set in parallel (one puzzle per core) and prints the
@@ -10,6 +11,7 @@
 
 mod gpu;
 mod pool;
+mod seeds;
 mod train;
 
 use std::io::Write;
@@ -54,10 +56,14 @@ fn leaderboard() -> (Vec<Puzzle>, HashMap<String, serde_json::Value>) {
     (out, meta)
 }
 
-fn load_sets(pool: &Pool) -> HashMap<String, serde_json::Value> {
+fn load_sets(pool: &Pool, seed_file: &std::path::Path) -> HashMap<String, serde_json::Value> {
     pool.add_puzzles("gen", om_core::gen::generate_puzzles(7, 24));
-    let (lb, meta) = leaderboard();
+    let (lb, mut meta) = leaderboard();
+    // every leaderboard puzzle a second time, started from the leaderboard's own machines
+    let (seeded, machines) = seeds::load(seed_file, &lb);
+    for p in &lb { if let Some(m) = meta.get(&p.id).cloned() { meta.insert(seeds::seed_id(&p.id), m); } }
     pool.add_puzzles("lb", lb);
+    if !seeded.is_empty() { pool.add_puzzles("seed", seeded); *pool.seeds.write().unwrap() = machines; }
     meta
 }
 
@@ -68,8 +74,9 @@ async fn main() {
         Some("bench") => bench(&args),
         Some("simbench") => simbench(),
         Some("verify") => verify(&args),
+        Some("seeds") => seeds::build(arg(&args, "--repo").unwrap_or_else(|| "data/om-leaderboard".into()).as_ref(), &leaderboard().0, arg(&args, "--out").unwrap_or_else(|| seeds::DEFAULT_PATH.into()).as_ref(), detected_cores()),
         Some("serve") | None => serve(&args).await,
-        Some(x) => { eprintln!("unknown command {x}; use serve, bench or simbench"); std::process::exit(2); }
+        Some(x) => { eprintln!("unknown command {x}; use serve, bench, simbench, verify or seeds"); std::process::exit(2); }
     }
 }
 
@@ -78,7 +85,7 @@ async fn serve(args: &[String]) {
     let data = arg(args, "--data").unwrap_or_else(|| "opus-lab-results.json".into());
     let race_cfg = arg(args, "--race-config").unwrap_or_else(|| "opus-lab-race.json".into());
     let pool = Pool::new(threads, Some(data.clone().into()), Some(race_cfg.into()));
-    let meta = load_sets(&pool);
+    let meta = load_sets(&pool, arg(args, "--seeds").unwrap_or_else(|| seeds::DEFAULT_PATH.into()).as_ref());
     let restored = pool.load();
     pool.load_config();
     {
@@ -274,7 +281,9 @@ fn bench(args: &[String]) {
     let stats = args.iter().any(|a| a == "--stats");
     let export = arg(args, "--export");
     let demos = arg(args, "--demos").map(|f| Mutex::new(std::fs::File::create(f).unwrap()));
-    let puzzles: Vec<Puzzle> = if set == "rich" { om_core::gen::generate_rich(seed, limit.min(100_000)) } else if set == "lb" { let ids = arg(args, "--ids"); leaderboard().0.into_iter().filter(|p| ids.as_ref().map_or(om_core::analyze_cached(p).supported, |x| x.split(',').any(|i| i == p.id))).take(limit).collect() } else { om_core::gen::generate_puzzles(seed, 24).into_iter().take(limit).collect() };
+    let seeded = if set == "seed" { seeds::load(arg(args, "--seeds").unwrap_or_else(|| seeds::DEFAULT_PATH.into()).as_ref(), &leaderboard().0) } else { Default::default() };
+    if set == "seed" && seeded.0.is_empty() { eprintln!("no seed file: run `opus-lab seeds` first"); std::process::exit(2); }
+    let puzzles: Vec<Puzzle> = if set == "rich" { om_core::gen::generate_rich(seed, limit.min(100_000)) } else if set == "lb" { let ids = arg(args, "--ids"); leaderboard().0.into_iter().filter(|p| ids.as_ref().map_or(om_core::analyze_cached(p).supported, |x| x.split(',').any(|i| i == p.id))).take(limit).collect() } else if set == "seed" { let ids = arg(args, "--ids"); seeded.0.iter().filter(|p| ids.as_ref().map_or(true, |x| x.split(',').any(|i| i == p.id))).take(limit).cloned().collect() } else { om_core::gen::generate_puzzles(seed, 24).into_iter().take(limit).collect() };
     if make_solver(&solver, &puzzles[0], 1).is_none() { eprintln!("unknown solver {solver}"); std::process::exit(2); }
     println!("bench: {solver}, {} puzzles, {ms} ms each, {threads} threads ({} cores detected)", puzzles.len(), detected_cores());
     let t0 = Instant::now();
@@ -287,6 +296,7 @@ fn bench(args: &[String]) {
                 if i >= puzzles.len() { break; }
                 let p = &puzzles[i];
                 let mut sv = make_solver(&solver, p, 12345).unwrap();
+                for m in seeded.1.get(&p.id).into_iter().flatten() { sv.seed(m); }
                 let st = Instant::now();
                 while (st.elapsed().as_secs_f64() * 1000.0) < ms { sv.iterate(50.0); }
                 let mut line = match &sv.base().best {

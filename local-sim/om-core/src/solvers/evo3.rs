@@ -20,10 +20,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 // ---------------------------------------------------------------- machines in period form
 /// One period of work: every tape has exactly `period` slots, and arm i starts at cycle `starts[i]`.
 #[derive(Clone, PartialEq, Debug)]
-struct Mach { tapes: Vec<Vec<u8>>, starts: Vec<i32>, period: usize }
+pub(crate) struct Mach { pub(crate) tapes: Vec<Vec<u8>>, pub(crate) starts: Vec<i32>, pub(crate) period: usize }
 
 impl Mach {
-    fn of(sol: &Solution) -> Mach {
+    pub(crate) fn of(sol: &Solution) -> Mach {
         let exp: Vec<(Vec<u8>, i32)> = sol.arms.iter().map(expand_tape).collect();
         let period = exp.iter().map(|e| e.0.len()).max().unwrap_or(0);
         let starts = sol.arms.iter().zip(&exp).map(|(a, e)| a.start + e.1).collect();
@@ -40,7 +40,7 @@ impl Mach {
     }
     /// The machine as a solution; `sol` supplies the parts. A do-nothing grip at the last slot keeps the period
     /// when every arm ends on a blank.
-    fn apply(&self, sol: &Solution) -> Solution {
+    pub(crate) fn apply(&self, sol: &Solution) -> Solution {
         let mut s = sol.clone();
         let mut tapes: Vec<(Vec<u8>, i32)> = self.tapes.iter().zip(&self.starts).map(|(t, &st)| {
             let f = t.iter().position(|&c| c != b'O').unwrap_or(0);
@@ -67,7 +67,7 @@ impl Mach {
         self.period += n;
     }
     /// Drop one slot from the period: every arm loses a blank at or after cycle `tau`.
-    fn cut(&mut self, tau: i32) -> bool {
+    pub(crate) fn cut(&mut self, tau: i32) -> bool {
         if self.period < 2 || self.tapes.iter().any(|t| !t.contains(&b'O')) { return false; }
         let p = self.period as i32;
         for (t, &st) in self.tapes.iter_mut().zip(&self.starts) {

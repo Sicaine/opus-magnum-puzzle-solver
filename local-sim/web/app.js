@@ -6,7 +6,7 @@ const OM = window.OM;
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const store = { get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* ignore */ } } };
-const FAM_NAMES = { planner: 'Planner', evolution: 'Evolution', hybrid: 'Hybrid', nrpa: 'Monte Carlo', width: 'Width', pipeline: 'Pipeline', foundry: 'Foundry' };
+const FAM_NAMES = { planner: 'Planner', evolution: 'Evolution', hybrid: 'Hybrid', nrpa: 'Monte Carlo', width: 'Width', pipeline: 'Pipeline', foundry: 'Foundry', repair: 'Repair' };
 let RUNNERS = {}, FAMILIES = [];
 const S = {
   tab: 'race', info: null, sets: {}, set: 'lb', sel: store.get('opuslab.local.sel', null), full: {}, results: {}, stats: {}, listSums: {},
@@ -64,7 +64,7 @@ async function poll() {
     }
     renderRunBar();
     $('mode-focus').setAttribute('aria-pressed', S.mode === 'focus'); $('mode-sweep').setAttribute('aria-pressed', S.mode === 'sweep');
-    $('set-lb').setAttribute('aria-pressed', S.set === 'lb'); $('set-gen').setAttribute('aria-pressed', S.set === 'gen');
+    $('set-lb').setAttribute('aria-pressed', S.set === 'lb'); $('set-seed').setAttribute('aria-pressed', S.set === 'seed'); $('set-seed').hidden = !(S.sets.seed || []).length; $('set-gen').setAttribute('aria-pressed', S.set === 'gen');
     renderPanel(); renderList(); renderRace(); refreshPlayback();
   } catch (e) { $('panel').innerHTML = `<span class="err">Cannot reach the local server (${esc(e.message)}). Is <span class="mono">opus-lab serve</span> running?</span>`; }
   polling = false;
@@ -86,6 +86,7 @@ const STRATEGY = {
   width: ['Reach milestones in order', 'Splits the puzzle into milestones, such as "this bond exists", and searches from one to the next. Spreads the work over several arms.'],
   pipeline: ['Build it like a factory', 'Does not search for a program. It works out the steps and builds the product atom by atom, like an assembly line. Solves almost everything, but slowly: long machines with a high Sum.'],
   foundry: ['Build, then time it exactly', 'Builds machines like Pipeline and breeds them like Evolution, then solves the timing of every machine exactly: each arm starts as early as the others let it, so arms work in parallel. Hands carries of the busiest arm to new arms. Solves every leaderboard puzzle it can balance, also those the others call impossible.'],
+  repair: ['Break one piece, mend it', 'Builds nothing itself. It takes machines that already work, such as the leaderboard\'s on the seeded puzzles, changes one piece, and when that breaks the machine it repairs the spot where the simulator reported the failure. Keeps count of which kind of change pays per second.'],
 };
 const VERSION_NOTE = {
   'planner@1': 'Random layouts.', 'planner@2': 'Adds layouts learned from good results.', 'planner@3': 'Adds tracks and a deeper search.', 'planner@4': 'Adds search in stages, for long programs.',
@@ -94,6 +95,7 @@ const VERSION_NOTE = {
   'width@1': 'Several arms working one after another.', 'width@2': 'Mixed arm kinds and up to 5 arms.',
   'pipeline@1': 'One piston on a long track.', 'pipeline@2': 'Several pistons hand atoms along like a relay.', 'pipeline@3': 'Adds Evolution on every new best machine, and builds polymers.',
   'foundry@1': 'Construction, Evolution with exact retiming, new arms for long carries.',
+  'repair@1': 'Breaks one piece of a working machine and mends it where the simulator reports the failure.',
 };
 function explainSolver(a) {
   const st = STRATEGY[a.fam] || [a.name, a.desc];
@@ -145,7 +147,7 @@ function renderList() {
     if (box.innerHTML !== html) box.innerHTML = html;
   }
   const all = summaries();
-  $('setnote').textContent = `${machines} of ${all.length} puzzles have a machine · ${all.filter((p) => p.supported).length} can be attempted` + (S.set === 'lb' ? ' · oldest Sum record first' : '');
+  $('setnote').textContent = `${machines} of ${all.length} puzzles have a machine · ${all.filter((p) => p.supported).length} can be attempted` + (S.set === 'lb' ? ' · oldest Sum record first' : S.set === 'seed' ? ' · every solver starts from the leaderboard\'s machines' : '');
   const th = L.map((a) => `<span title="${a.name} solved"><i class="dot" style="background:${a.color}"></i>${solved[a.id]}</span>`).join('');
   if ($('tally').innerHTML !== th) $('tally').innerHTML = th;
 }
@@ -616,6 +618,7 @@ $('run').onclick = () => control({ running: !S.running });
 $('mode-focus').onclick = () => control({ mode: 'focus' });
 $('mode-sweep').onclick = () => control({ mode: 'sweep' });
 $('set-lb').onclick = () => { listSig = ''; control({ set: 'lb' }); };
+$('set-seed').onclick = () => { listSig = ''; control({ set: 'seed' }); };
 $('set-gen').onclick = () => { listSig = ''; control({ set: 'gen' }); };
 $('unsup').onchange = () => { S.showUnsupported = $('unsup').checked; store.set('opuslab.local.unsup', S.showUnsupported); renderList(); };
 $('play').onclick = () => { S.play.playing = !S.play.playing; $('play').textContent = S.play.playing ? 'Pause' : 'Play'; };

@@ -225,9 +225,17 @@ pub fn compile(p: &Puzzle, sol: &Solution, opts: CompileOpts) -> Result<Runtime,
         let poly = Polymer::new(&cells, o.u, o.v);
         let mut map = FxHashMap::default();
         for c in cells.iter().filter(|c| c.el != REPEAT) { claim(&mut occ, c.u, c.v, -1, &mut rt)?; map.insert(hex_key(c.u, c.v), *c); }
-        // the rest of the chain is visible on the board but blocks nothing
+        // the rest of the chain is part of the output: omsim counts any part placed on it as overlap (`initial_setup`
+        // marks every atom of the repeated molecule), and an overlap machine is not legal for Sum
         if let Some(p) = &poly {
-            for k in p.atoms[p.n..].iter().map(|c| (c.u, c.v)).chain(p.ends.iter().copied()).map(|h| hex_key(h.0, h.1)) { if !rt.footprint.contains(&k) { rt.footprint.push(k); } }
+            let mut own: Vec<u32> = vec![];
+            for (u, v) in p.atoms[p.n..].iter().map(|c| (c.u, c.v)).chain(p.ends.iter().copied()) {
+                let k = hex_key(u, v);
+                if map.contains_key(&k) || own.contains(&k) { continue; }
+                if occ.contains_key(&k) { return Err(format!("parts overlap at ({u},{v})")); }
+                own.push(k);
+            }
+            for k in own { occ.insert(k, -1); if !rt.footprint.contains(&k) { rt.footprint.push(k); } }
         }
         rt.outputs.push(RtOutput { cells, map, idx: o.idx, poly });
     }

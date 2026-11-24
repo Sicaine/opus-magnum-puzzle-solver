@@ -170,15 +170,15 @@ def run(a):
 
 
 def omsim_check(lib, pid, row, files, tmp):
-    """True when omsim agrees with our simulator on cycles and cost."""
+    """True when omsim agrees with our simulator on cycles and cost and finds no overlapping parts (not legal for Sum)."""
     score = json.loads(lib.evaluate(pid, json.dumps(row["solution"])))["score"]
     puzzle = Path(tmp) / f"{pid[3:]}.puzzle"
     puzzle.write_bytes(base64.b64decode(files[pid[3:]]))
     sol = Path(tmp) / f"{threading.get_ident()}.solution"
     sol.write_bytes(bytes(lib.solution_file(pid, json.dumps(row["solution"]), "x")))
-    r = subprocess.run([str(OMSIM), "-p", str(puzzle), "-m", "cycles", "-m", "cost", str(sol)], capture_output=True, text=True, timeout=60)
+    r = subprocess.run([str(OMSIM), "-p", str(puzzle), "-m", "cycles", "-m", "cost", "-m", "overlap", str(sol)], capture_output=True, text=True, timeout=60)
     got = dict(line.split(": ", 1) for line in r.stdout.splitlines() if ": " in line)
-    return r.returncode == 0 and "cycles" in got and "cost" in got and int(got["cycles"]) == score["cycles"] and int(got["cost"]) == score["cost"]
+    return r.returncode == 0 and "cycles" in got and "cost" in got and int(got["cycles"]) == score["cycles"] and int(got["cost"]) == score["cost"] and got.get("overlap") == "0"
 
 
 def report(a):
