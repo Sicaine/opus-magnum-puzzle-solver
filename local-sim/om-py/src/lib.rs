@@ -352,7 +352,7 @@ impl SelfPlay {
     fn set_weights(&self, w: Vec<f64>) -> PyResult<()> {
         let mut g = self.inner.lock().unwrap();
         if w.len() != g.tasks.len() { return Err(err("weights must match the task list")); }
-        g.weights = w;
+        g.set_sampling_weights(w);
         Ok(())
     }
     fn stats(&self) -> String {

@@ -267,6 +267,18 @@ impl SelfPlay {
         for i in 0..n_envs.min(sp.tasks.len()) { if let Some(s) = sp.new_slot(i as u32 + 1) { sp.slots.push(s); } }
         sp
     }
+    /// The Python actor configures its curriculum after creating the slots.
+    /// Draw the first wave from that curriculum too, without resetting live games.
+    pub fn set_sampling_weights(&mut self, weights: Vec<f64>) {
+        assert_eq!(weights.len(), self.tasks.len());
+        self.weights = weights;
+        if !self.one_pass && self.decisions == 0 && self.slots.iter().all(|s| s.tree.is_none()) {
+            for i in 0..self.slots.len() {
+                let seed = self.rng.int(1 << 30) as u32 + 1;
+                self.slots[i] = self.new_slot(seed).unwrap();
+            }
+        }
+    }
     fn new_slot(&mut self, seed: u32) -> Option<Slot> {
         if self.tasks.is_empty() { return None; }
         let task = if self.one_pass {
