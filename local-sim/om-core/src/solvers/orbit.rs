@@ -233,7 +233,7 @@ impl Orbit {
 // Match all atom labels and oriented bonds, including triplex colours.
 // The footprint excludes occupied stations from consideration. Existing
 // outputs are conservatively reserved too, even the one being replaced.
-fn find_output(
+pub(super) fn find_output(
     st: &State,
     idx: usize,
     rotations: &[Vec<Cell>],

@@ -40,6 +40,7 @@ from .curriculum import balance_programs
 from . import exams, flow
 from .data import batch_tensors, is_holdout_lb, packed_tensors, root_tensors
 from .demos import RUNNERS
+from .patterns import Patterns
 from .model import F_QUERY, SIZES, T_ARM, Net, losses, n_params, padding_error
 
 HERE = Path(__file__).resolve().parent
@@ -325,10 +326,10 @@ class Trainer:
             sums = json.loads(self.replay.add_solver_runs(lib, ids, a.teacher, a.teacher_ms, self.threads, a.max_len))
             # Preserve compact program labels. Only backfill generated misses
             # with the heavier factory runner, whose tapes can exceed max_len.
-            if a.factory_backfill and a.teacher != "orbit@8":
+            if a.factory_backfill and a.teacher != "orbit@9":
                 missing = sorted(set(self.train_gen) - sums.keys())
-                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@8", a.teacher_ms, self.threads, a.max_len))
-                self.log(f"orbit@8 backfill: {len(extra)}/{len(missing)} replayable programs")
+                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@9", a.teacher_ms, self.threads, a.max_len))
+                self.log(f"orbit@9 backfill: {len(extra)}/{len(missing)} replayable programs")
                 sums.update(extra)
             multi = sum(json.loads(lib.task_json("solver:" + pid))["arms"] > 1 for pid in sums)
             self.log(f"programs including {a.teacher} teacher: {len(sums)}/{len(ids)} programs ({multi} multi-arm), "
@@ -352,6 +353,11 @@ class Trainer:
         names += lib.make_layouts_many(self.train_gen, per, 1, self.threads, self.wide_share())
         names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads, self.wide_share())
         names += lib.make_layouts_many(self.train_rich, per, 70_000, self.threads, self.wide_share())
+        production = lib.production_layouts(sorted(self.teaching_ids), self.replay, a.max_len)
+        names += production
+        rows = self.replay.pattern_examples(sorted(self.teaching_ids), 8192)
+        self.patterns = Patterns(rows) if len(rows) >= 32 else None
+        self.log(f"production layouts {len(production)}, verified pattern examples {len(rows)}, prior active {self.patterns is not None}")
         names += lib.add_design_tasks(self.train_gen + self.train_lb + self.train_rich, DESIGN_SEEDS, 1)
         t_m = now()
         self.macro_tasks = lib.add_macro_tasks(self.train_rich, MACRO_SEEDS, 1, self.threads)
@@ -633,11 +639,17 @@ class Trainer:
             with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
                 s, q = model.layout_scores(torch.from_numpy(toks[ix, :T].astype(np.int64)).to(dev), torch.from_numpy(pos[ix, :T].astype(np.float32)).to(dev), torch.from_numpy(ntok[ix].astype(np.int64)).to(dev))
             solved[ix], sums[ix] = s.float().cpu().numpy(), q.float().cpu().numpy()
+        # Training only. Keep the fixed exam's sorting and candidate set unchanged.
+        prior = (self.patterns.scores(self.lib, names)
+                 if model is self.infer_model and self.patterns is not None else None)
         out, at = {}, 0
         for pid, v in by_puzzle.items():
             s, q = solved[at:at + len(v)], sums[at:at + len(v)]
             at += len(v)
             score = (s - s.mean()) / (s.std() + 1e-6) - (q - q.mean()) / (q.std() + 1e-6)
+            if prior is not None:
+                z = prior[at - len(v):at]
+                score += .2 * np.clip((z - z.mean()) / (z.std() + .01), -2, 2)
             out[pid] = [v[i] for i in np.argsort(-score)]
         return out
 
@@ -677,7 +689,7 @@ class Trainer:
             priority = float(self.settings["selfplay"].get("success_priority", 0.))
             t = now()
             micro = min(self.micro or math.ceil(batch / LENGTH_BUCKETS), batch)
-            s = self.replay.sample(batch, self.max_tok, seed, True, self.threads, w, priority, bucket=micro)
+            s = self.replay.sample(batch, self.max_tok, seed, True, self.threads, w, priority, bucket=micro, intents=True)
             t = self.tick("learner.sample", t)
             if s[0] == 0:
                 self.learner_state = f"empty sample (source weights {[round(x, 3) for x in w]})"
@@ -699,9 +711,12 @@ class Trainer:
                 for sl, inputs in b["chunks"]:
                     frac = (sl.stop - sl.start) / b["b"]
                     with torch.autocast(self.dev_learn.type, dtype=torch.bfloat16, enabled=self.dev_learn.type == "cuda"):
-                        logits, value = self.model_c(*inputs)
+                        logits, value, intent = self.model_c(*inputs, handling=True)
                     loss, pl, vl, _ = losses(logits, value, b["policy"][sl], b["value"][sl])
-                    (loss * frac).backward()
+                    # Only held-object decisions in demonstrations have labels.
+                    # Average over all rows so rare labels cannot dominate a bucket.
+                    aux = F.cross_entropy(intent, b["intent"][sl] - 1, ignore_index=-1, reduction="sum")
+                    (loss * frac + .1 * aux / b["b"]).backward()
                     pls.append(pl * frac)
                     vls.append(vl * frac)
                     with torch.no_grad():
@@ -1831,7 +1846,7 @@ def main(argv=None):
     p.add_argument("--leaderboard-json", default=None, help="default: <repo>/src/leaderboard.json")
     p.add_argument("--results", default=None, help="opus-lab-results.json from the server (classical solutions)")
     p.add_argument("--factory-backfill", action=argparse.BooleanOptionalAction, default=None,
-                   help="try orbit@8 on generated teacher misses (default on for 2x4090)")
+                   help="try orbit@9 on generated teacher misses (default on for 2x4090)")
     p.add_argument("--teacher", default="orbit@4", help="classical demonstration runner")
     p.add_argument("--teacher-ms", type=int, help="milliseconds per training puzzle, 0 disables (2x4090 default 50)")
     p.add_argument("--expert-share", type=float, help="known layout fraction within eligible program families")

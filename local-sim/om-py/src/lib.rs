@@ -56,6 +56,7 @@ fn batch_tuple<'py>(py: Python<'py>, b: &Batch, order: Option<Vec<i32>>, targets
         push(bytes_of(&b.policy));
         push(bytes_of(&b.value));
         push(&b.source);
+        if !b.intent.is_empty() { push(&b.intent); }
     }
     if let Some(idx) = order { push(bytes_of(&idx)); }
     pyo3::types::PyTuple::new(py, fields)
@@ -189,6 +190,47 @@ impl Library {
         });
         Ok(add_layouts(&mut self.inner.write().unwrap(), puzzle_id, made))
     }
+    /// Blank boards for program learning. Kept separate from fixed exam layouts.
+    #[pyo3(signature = (ids, replay=None, max_len=96))]
+    fn production_layouts(&self, py: Python<'_>, ids: Vec<String>, replay: Option<&Replay>, max_len: u32) -> PyResult<Vec<String>> {
+        let ps = {
+            let g = self.inner.read().unwrap();
+            ids.iter().map(|id| g.puzzles.get(id).cloned().ok_or_else(|| PyKeyError::new_err(id.clone()))).collect::<PyResult<Vec<_>>>()?
+        };
+        let teach = replay.is_some();
+        let boards = py.allow_threads(|| ps.into_iter().filter_map(|p| {
+            let s = om_core::solvers::orbit9::Lines::board(&p)?;
+            let id = p.id.clone();
+            let demo = if teach { demo_from_solution(&id, &p, &s, max_len, 0.5, SRC_SOLVER).ok() } else { None };
+            Some((format!("production:{id}"), Task::new(&id, p, s).ok()?, demo))
+        }).collect::<Vec<_>>());
+        let mut names = vec![];
+        let mut demos = vec![];
+        {
+            let mut g = self.inner.write().unwrap();
+            for (name, task, demo) in boards {
+                g.tasks.insert(name.clone(), task);
+                names.push(name);
+                demos.extend(demo);
+            }
+        }
+        if let Some(replay) = replay {
+            let mut r = replay.inner.lock().unwrap();
+            for demo in demos { r.push(demo); }
+        }
+        Ok(names)
+    }
+
+    fn pattern_features<'py>(&self, py: Python<'py>, names: Vec<String>) -> PyResult<Bound<'py, PyBytes>> {
+        let g = self.inner.read().unwrap();
+        let mut rows = vec![];
+        for name in names {
+            let task = g.tasks.get(&name).ok_or_else(|| PyKeyError::new_err(name.clone()))?;
+            rows.extend(patterns::features(task));
+        }
+        Ok(PyBytes::new(py, bytes_of(&rows)))
+    }
+
     /// Score blank macro boards using the same two networks as orbit@5.
     fn factory_scores(&self, puzzle_id: &str, names: Vec<String>) -> PyResult<(f32, Vec<f32>)> {
         use om_core::solvers::{guide, pipeline};
@@ -327,11 +369,17 @@ impl Library {
             while let Some(next) = joint.run(&p, &sol, score, start + budget / 5) {
                 (sol, score) = next;
             }
+            let mut lines = om_core::solvers::orbit9::Lines::new(&p);
+            let mut gains = 0;
+            while let Some(next) = lines.search(&p, Some((&sol, score.sum)), start + budget * 3 / 10) {
+                (sol, score) = next;
+                gains += 1;
+            }
             let mut po = om_core::solvers::evo::Polisher::new();
             po.reset(&p, &an, &sol, score);
             while !po.done && std::time::Instant::now() < end { po.run(&p, &an, end); }
             let (s, sc) = po.cur.as_ref()?;
-            Some(json!({ "sum": sc.sum, "evals": po.evals + joint.tried, "improvements": po.improvements + joint.gains, "joint_improvements": joint.gains, "solution": s }).to_string())
+            Some(json!({ "sum": sc.sum, "evals": po.evals + joint.tried + lines.trials(), "production_improvements": gains, "improvements": po.improvements + joint.gains + gains, "joint_improvements": joint.gains, "solution": s }).to_string())
         }))
     }
     /// Foundry's exact retimer on a working solution: the shortest period that keeps every hex, glyph, input and output
@@ -417,6 +465,22 @@ impl Replay {
     #[new]
     fn new(capacity_decisions: usize) -> Self { Replay { inner: Mutex::new(om_core::rl::Replay::new(capacity_decisions)) } }
     fn __len__(&self) -> usize { self.inner.lock().unwrap().decisions }
+    fn pattern_examples(&self, py: Python<'_>, ids: Vec<String>, limit: usize) -> Vec<Vec<f32>> {
+        let allowed: std::collections::HashSet<_> = ids.into_iter().collect();
+        let examples = {
+            let replay = self.inner.lock().unwrap();
+            let mut rows = vec![];
+            for source in [SRC_LEADERBOARD, SRC_SOLVER] {
+                let pool: Vec<_> = replay.eps.iter().filter(|ep| ep.source == source && ep.mrec.is_none()
+                    && ep.exec.last() == Some(&b'!') && allowed.contains(&ep.task.key)).collect();
+                let n = pool.len().min(limit / 2);
+                for i in 0..n { rows.push(Arc::clone(pool[i * pool.len() / n])); }
+            }
+            rows
+        };
+        py.allow_threads(|| examples.iter().filter_map(|ep| patterns::example(ep)).collect())
+    }
+
     fn stats(&self) -> String { stats_json(&self.inner.lock().unwrap()) }
     /// Write the self-play episodes to `path`; the lock is held only to take them. Returns (episodes, decisions).
     fn save_selfplay(&self, py: Python<'_>, path: &str) -> PyResult<(usize, usize)> {
@@ -645,14 +709,15 @@ impl Replay {
 
     /// A training batch: (b, toks u8[b,T,S], pos i16[b,T,2], ntok i32[b], mask u8[b,A],
     /// policy f32[b,A], value f32[b], source u8[b]) as bytes.
+    /// intents=True appends one handling label per row before any permutation.
     /// With bucket > 0, tokens and positions use per-bucket padding and the
     /// tuple ends with the packed-to-original row order as i32 bytes.
-    #[pyo3(signature = (batch, max_tok, seed, augment=true, threads=4, source_weights=None, success_priority=0.0, bucket=0))]
-    fn sample<'py>(&self, py: Python<'py>, batch: usize, max_tok: usize, seed: u32, augment: bool, threads: usize, source_weights: Option<Vec<f32>>, success_priority: f64, bucket: usize) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+    #[pyo3(signature = (batch, max_tok, seed, augment=true, threads=4, source_weights=None, success_priority=0.0, bucket=0, intents=false))]
+    fn sample<'py>(&self, py: Python<'py>, batch: usize, max_tok: usize, seed: u32, augment: bool, threads: usize, source_weights: Option<Vec<f32>>, success_priority: f64, bucket: usize, intents: bool) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
         let w = source_weights.map(|v| { let mut a = [1.0f32; N_KINDS]; for (i, x) in v.iter().take(N_KINDS).enumerate() { a[i] = *x; } a });
         let picks = self.inner.lock().unwrap().pick_mixed(batch, seed, augment, w, success_priority);
         let (b, order) = py.allow_threads(|| {
-            let mut b = build_batch(&picks, max_tok, threads);
+            let mut b = build_labelled_batch(&picks, max_tok, threads, intents);
             let order = (bucket > 0).then(|| pack_observations(&mut b, bucket, false));
             (b, order)
         });
@@ -762,7 +827,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 5, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 6, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 
