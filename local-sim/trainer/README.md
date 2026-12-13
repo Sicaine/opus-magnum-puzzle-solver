@@ -145,6 +145,35 @@ held-out puzzles within 3 minutes.
 - Checkpoints are plain PyTorch files in `runs/checkpoints/<run>/ckpt-NNNN.pt`, containing `model`,
   `size`, `constants` and `step`. Load one with `oml.model.Net(constants["slot_vocab"], constants["n_act"], size)`.
 
+## Self-play throughput and recovery
+
+Run `./start.sh --detach` from the repository root to upgrade an existing installation. Keep
+the same output directory and launcher arguments. The launcher rebuilds the native extension
+and asks the running trainer to save before restarting. The active run resumes its latest
+weights and replay. Optimizer moments and the learning-rate warmup restart as before.
+
+- Fresh self-play starts learning at 10,000 ordinary decisions. Its target share within
+  non-macro draws rises linearly through 10%, 20%, 35%, 50% and 70% at 10k, 25k,
+  50k, 100k and 200k decisions. A self-play checkpoint with missing replay waits for 200k.
+- `reuse_limit` defaults to eight ordinary draws per new ordinary decision. A small reserve
+  handles bursty episode completions. Zero disables pacing. The displayed ratio uses the last
+  20 seconds, so it can exceed the long-run limit. It excludes macro and demonstration data.
+- `success_priority` reserves part of ordinary draws for successful episodes. It defaults to
+  zero because preferential sampling can bias the value target. The remaining draws still
+  include successes. `macro_lookaheads` caps training searches for construction moves at
+  eight by default. Both settings apply live.
+- Automatic exams include an imitation baseline. While an exam runs the latest periodic
+  request replaces older queued requests. The trainer retries an interrupted exam from the
+  beginning if the server still reports it as running. Exam search budgets stay fixed.
+- Auto-pause counts steps at the evaluated checkpoints. Optional `rollback` branches from an
+  earlier, better self-play checkpoint with matching exam settings and attempt count. The
+  parent stays paused. The child uses the latest saved replay and has rollback disabled.
+  Without a better qualifying checkpoint the run pauses normally.
+
+Compare fixed exam attempts solved and median Sum over equal wall time. Check program,
+macro and exam rates separately. The training summary includes batch shapes and time
+spent on search, preparing observations, waiting for inference and running the model.
+
 ## Self-play settings: what to tune
 
 - **Look-aheads per move** (search simulations). Every look-ahead costs one network evaluation, so time

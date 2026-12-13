@@ -28,6 +28,10 @@ pub fn settings_schema() -> Value {
       { "group": "selfplay", "key": "lookaheads", "label": "Look-aheads per move", "type": "integer", "min": 4, "max": 256, "step": 4, "live": true },
       { "group": "selfplay", "key": "auto_lookaheads", "label": "Auto look-aheads: raise them when progress stalls", "type": "bool", "live": true },
       { "group": "selfplay", "key": "lookaheads_max", "label": "Auto look-aheads: maximum", "type": "integer", "min": 4, "max": 256, "step": 4, "live": true },
+      { "group": "selfplay", "key": "macro_lookaheads", "label": "Macro look-ahead limit", "type": "integer", "min": 4, "max": 256, "step": 4, "live": true },
+      { "group": "selfplay", "key": "reuse_limit", "label": "Replay uses per fresh decision", "type": "integer", "min": 0, "max": 100, "step": 1, "live": true },
+      { "group": "selfplay", "key": "success_priority", "label": "Share reserved for solved attempts", "type": "number", "min": 0, "max": 0.5, "step": 0.05, "live": true },
+      { "group": "selfplay", "key": "rollback", "label": "Branch from a better exam on auto-pause", "type": "bool", "live": true },
       { "group": "selfplay", "key": "difficulty_min", "label": "Curriculum: min difficulty", "type": "integer", "min": 1, "max": 40, "step": 1, "live": true },
       { "group": "selfplay", "key": "difficulty_max", "label": "Curriculum: max difficulty", "type": "integer", "min": 1, "max": 40, "step": 1, "live": true },
       { "group": "selfplay", "key": "auto_curriculum", "label": "Auto curriculum: move the difficulty ceiling to keep 20–50 % of attempts solved", "type": "bool", "live": true },
@@ -55,7 +59,7 @@ pub fn settings_schema() -> Value {
 pub fn default_settings() -> Value {
     json!({
       "imitation": { "mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": true },
-      "selfplay": { "lookaheads": 16, "auto_lookaheads": true, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 3, "auto_pause": true, "plateau_steps": 20000, "fresh_layouts": true, "layout_scorer": true },
+      "selfplay": { "lookaheads": 16, "auto_lookaheads": true, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 1000, "reuse_limit": 8, "success_priority": 0.0, "macro_lookaheads": 8, "rollback": false, "eval_every": 3, "auto_pause": true, "plateau_steps": 20000, "fresh_layouts": true, "layout_scorer": true },
       "common": { "model": "small (7M)", "teacher": false, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000 },
       "jobs": { "hindsight_job": true, "eval_job": true }
     })
@@ -200,6 +204,14 @@ impl Training {
         let mut st = self.state.lock().unwrap();
         let action = a["action"].as_str().unwrap_or("");
         let run_id = a["run"].as_str().map(String::from).or(st.active.clone()).ok_or("no run")?;
+        if a["automatic"] == true {
+            let r = st.runs.iter().find(|r| r.id == run_id).ok_or("no such run")?;
+            if st.active.as_ref() != Some(&run_id) || r.status != "running" || r.stage != "selfplay"
+                || r.settings["selfplay"]["auto_pause"] == false
+                || (action == "branch" && r.settings["selfplay"]["rollback"] != true) {
+                return Ok(());
+            }
+        }
         if action == "select" { st.active = Some(run_id); self.mark(); return Ok(()); }
         if action == "branch" {
             let (settings, stage, name) = {
