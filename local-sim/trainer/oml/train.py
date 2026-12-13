@@ -171,6 +171,9 @@ class Trainer:
         self.stage = a.stage
         self.status = "running" if not a.server else "idle"
         self.settings = copy.deepcopy(DEFAULT_SETTINGS)
+        for g, key, pk in (("imitation", "batch", "batch"), ("imitation", "max_steps", "max_steps"), ("selfplay", "checkpoint_every", "checkpoint_every"), ("selfplay", "lookaheads", "sims")):
+            if prof.get(pk):
+                self.settings[g][key] = prof[pk]
         for kv in a.set or []:
             k, v = kv.split("=", 1)
             g, key = k.split(".", 1)
@@ -179,9 +182,6 @@ class Trainer:
             except ValueError:
                 val = v
             self.settings.setdefault(g, {})[key] = val
-        for g, key, pk in (("imitation", "batch", "batch"), ("imitation", "max_steps", "max_steps"), ("selfplay", "checkpoint_every", "checkpoint_every"), ("selfplay", "lookaheads", "sims")):
-            if prof.get(pk):
-                self.settings[g][key] = prof[pk]
         self.settings_version = -1
         self.restart_seen = None
         self.restart_done_for = None
@@ -414,7 +414,7 @@ class Trainer:
         p = self.ckpt_path(self.run, cid)
         p.parent.mkdir(parents=True, exist_ok=True)
         with self.lock:
-            sd = {k: v.detach().cpu() for k, v in self.model.state_dict().items()}
+            sd = {k: v.detach().to("cpu", copy=True) for k, v in self.model.state_dict().items()}
         torch.save({"model": sd, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
                     "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best, "length": self.sp_len}}, p)
         if self.stage == "selfplay":
@@ -426,7 +426,7 @@ class Trainer:
         self.log(f"checkpoint {cid} at step {self.step}")
         every = int(self.settings["selfplay"].get("eval_every", 1))
         if self.settings["jobs"].get("eval_job", True) and self.ckpt_n % max(1, every) == 0:
-            self.eval_due = cid
+            self.eval_due = (self.run, cid)
         return cid
 
     def load_checkpoint(self, run, cid):
@@ -1075,7 +1075,7 @@ class Trainer:
             cid = self.eval_due
             if cid:
                 self.eval_due = False
-                self.run_eval(cid)
+                self.run_eval(*cid)
 
     # ------------------------------------------------------------------ test jobs (Test button)
     def test_puzzles(self, spec):
@@ -1192,11 +1192,14 @@ class Trainer:
         self.log(f"evaluation pass {label}: {solved}/{len(tasks)} solved in {dt:.0f}s at {rate:,.0f} evals/s; resigning would stop {flagged} attempts, {flagged_won} of them solved, and spare {spared}/{decisions} decisions")
         return best, solved
 
-    def run_eval(self, cid):
+    def run_eval(self, run, cid):
         if self.eval_tasks is None:
             self.build_eval()
-        with self.lock:
-            self.eval_model.load_state_dict(self.model.state_dict())
+        if self.quit or run != self.run:
+            return
+        checkpoint = torch.load(self.ckpt_path(run, cid), map_location="cpu", weights_only=False)
+        self.eval_model.load_state_dict(checkpoint["model"])
+        del checkpoint
         t0 = now()
         last = self.eval_state.get("seconds")
         self.eval_state = {"state": "running", "checkpoint": cid, "started": time.time(), "passes": 5, "seconds": last}
@@ -1255,6 +1258,9 @@ class Trainer:
               "solved_designed": len(on_design), "designed_attempts": len(design), "designed_attempts_solved": won_design,
               "solved_scored": len(on_scored), "scored_attempts": n_scored, "scored_attempts_solved": won_scored,
               "classical_layouts": len(by_solver), "classical_runner": "Best of " + ", ".join(RUNNERS), "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
+        if self.quit or run != self.run:
+            self.eval_state = {"state": "idle", "seconds": round(now() - t0)}
+            return
         self.outbox["eval"] = ev
         self.eval_state = {"state": "idle", "seconds": round(now() - t0)}
         self.ema.v["eval_solve_rate"] = ev["solve_rate"]
