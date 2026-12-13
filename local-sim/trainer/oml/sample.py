@@ -51,6 +51,8 @@ def main():
     parser.add_argument("--samples", type=int, default=32)
     parser.add_argument("--layouts", type=int, default=16)
     parser.add_argument("--pickup", action="store_true", help="prefer short fixed arms starting at an input")
+    parser.add_argument("--ranker", help="optional layout_rank checkpoint for pickup candidates")
+    parser.add_argument("--pool", type=int, help="pickup candidates to consider before selection")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
@@ -66,10 +68,21 @@ def main():
     net = Net(c["slot_vocab"], c["n_act"], d["size"]).to(args.device).eval()
     net.load_state_dict(d["model"])
     tok = d.get("max_tok", 128)
+    if (args.ranker or args.pool is not None) and not args.pickup:
+        parser.error("--pool and --ranker require --pickup")
+    pool = args.pool if args.pool is not None else (3 * args.layouts if args.ranker else args.layouts)
+    if args.layouts < 1 or pool < args.layouts:
+        parser.error("require pool >= layouts >= 1")
+    if args.ranker:
+        from .layout_rank import load, rank
+        ranker = load(args.ranker)
     tasks = []
     for i, p in enumerate(puzzles):
         if args.pickup:
-            tasks.extend(pickup_layouts(lib, p["id"], args.layouts, args.seed + i))
+            names = pickup_layouts(lib, p["id"], pool, args.seed + i)
+            if args.ranker:
+                names = rank(lib, names, ranker)
+            tasks.extend(names[:args.layouts])
         else:
             tasks.extend(lib.make_layouts(p["id"], args.layouts, args.seed + i))
     if not tasks or args.samples < 1:
