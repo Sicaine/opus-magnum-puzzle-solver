@@ -14,7 +14,7 @@ const STAGE = {
   imitation: { label: 'Imitation', sub: 'Copies known working machines, so that the network does not start from nothing.' },
   selfplay: { label: 'Self-play', sub: 'Solves puzzles alone. A search finds better moves than the network, and the network learns from them.' },
 };
-const DEFAULTS = { lookaheads_max: 64, layout_scorer: true, auto_lookaheads: true, auto_curriculum: true, auto_pause: true, fresh_layouts: true, plateau_steps: 20000, teacher: false };
+const DEFAULTS = { reuse_limit: 8, macro_lookaheads: 8, success_priority: 0, rollback: false, lookaheads_max: 64, layout_scorer: true, auto_lookaheads: true, auto_curriculum: true, auto_pause: true, fresh_layouts: true, plateau_steps: 20000, teacher: false };
 const HELP = {
   mix_leaderboard: 'Share of known-machine data taken from public record solutions. These are the best examples we have.',
   mix_solver: 'Share taken from machines our classical solvers built. Includes Pipeline, so it covers long machines and polymers.',
@@ -26,6 +26,10 @@ const HELP = {
   auto_advance: 'Move on to self-play by itself when imitation finishes.',
   lookaheads: 'How many futures the search tries before each move. More finds better moves, but each one costs a network call.',
   auto_lookaheads: 'Raises the look-aheads by itself when progress stalls.',
+  macro_lookaheads: 'Macro moves run their own arm search. Caps their look-aheads at this value or the ordinary budget, whichever is smaller. Exams keep their fixed budget.',
+  reuse_limit: 'Average ordinary self-play draws allowed per new decision. Short bursts are allowed. Set to zero to disable pacing.',
+  success_priority: 'Reserve this fraction of ordinary self-play draws for solved attempts. Zero keeps uniform sampling within each source.',
+  rollback: 'When auto-pause fires, start a child run from an earlier self-play checkpoint with a better comparable exam. Keeps the latest replay and turns this option off in the child.',
   lookaheads_max: 'The most look-aheads the automatic rule may use.',
   difficulty_min: 'Easiest generated puzzles used in self-play.',
   difficulty_max: 'Hardest old generated puzzles allowed. The rich puzzles use 3 times the current ceiling.',
@@ -48,9 +52,14 @@ const HELP = {
   replay_buffer: 'How many decisions are kept in memory to train on. Oldest self-play goes first.',
 };
 const TP_HELP = {
+  selfplay_evals_per_s: 'Positions judged for instruction and layout searches.',
+  macro_evals_per_s: 'Positions judged for macro searches.',
+  exam_evals_per_s: 'Positions judged for automatic held-out exams.',
+  selfplay_attempts_per_s: 'Finished instruction and layout attempts.',
+  macro_attempts_per_s: 'Finished macro attempts.',
   evals_per_s: 'How many positions the network judges per second. This is the main speed limit of self-play.',
   attempts_per_s: 'Finished puzzle attempts per second. Lower is normal when attempts get longer.',
-  train_steps_per_s: 'Network updates per second, each on one batch of 2,048 decisions.',
+  train_steps_per_s: 'Network updates per second at the configured batch size.',
   samples_produced_per_s: 'New decisions from self-play per second.',
   samples_consumed_per_s: 'Decisions read by training per second, known machines included.',
   hindsight_per_s: 'New hindsight examples per second. Zero when that job is off.',
@@ -67,7 +76,7 @@ const METRICS = {
 };
 const METRIC_FALLBACK = { what: 'A training detail, useful for finding bugs.', read: 'Not a measure of how good the network is.' };
 const GROUP_LABEL = { imitation: 'Imitation', selfplay: 'Self-play', common: 'Both stages' };
-const TP_LABEL = { evals_per_s: 'Network evals/s', attempts_per_s: 'Self-play attempts/s', train_steps_per_s: 'Training steps/s', samples_produced_per_s: 'Samples produced/s', samples_consumed_per_s: 'Samples consumed/s', hindsight_per_s: 'Hindsight examples/s' };
+const TP_LABEL = { selfplay_evals_per_s: 'Program evals/s', macro_evals_per_s: 'Macro evals/s', exam_evals_per_s: 'Exam evals/s', selfplay_attempts_per_s: 'Program attempts/s', macro_attempts_per_s: 'Macro attempts/s', evals_per_s: 'Self-play evals/s', attempts_per_s: 'Self-play attempts/s', train_steps_per_s: 'Training steps/s', samples_produced_per_s: 'Samples produced/s', samples_consumed_per_s: 'Samples consumed/s', hindsight_per_s: 'Hindsight examples/s' };
 
 const fmtN = (x, d = 0) => x == null || Number.isNaN(x) ? '–' : Math.abs(x) >= 1e9 ? (x / 1e9).toFixed(1) + 'G' : Math.abs(x) >= 1e6 ? (x / 1e6).toFixed(1) + 'M' : Math.abs(x) >= 1e4 ? (x / 1e3).toFixed(0) + 'k' : Math.abs(x) >= 1e3 ? (x / 1e3).toFixed(1) + 'k' : (+x).toFixed(d);
 const pct = (x, d = 0) => x == null ? '–' : (100 * x).toFixed(d) + '%';
@@ -141,23 +150,24 @@ function renderStatus(run) {
 
 // ---------------------------------------------------------------- pipeline
 function batchShares(run) {
+  if (run.data?.shares) return run.data.shares;
   const d = run.data || {}, m = run.settings.imitation;
   const known = { leaderboard: m.mix_leaderboard, solver: m.mix_solver, hindsight: m.mix_hindsight };
   const tot = Object.values(known).reduce((a, b) => a + b, 0) || 1, own = run.stage === 'selfplay' && d.selfplay > 0 ? 0.7 : 0;
-  const raw = { selfplay: own };
+  const raw = { selfplay: own, macro: 0 };
   for (const k of Object.keys(known)) raw[k] = (1 - own) * known[k] / tot;
   for (const k of Object.keys(raw)) raw[k] *= Math.min(1, (d[k] || 0) / 200000);
   const sum = Object.values(raw).reduce((a, b) => a + b, 0) || 1;
   for (const k of Object.keys(raw)) raw[k] /= sum;
   return raw;
 }
-const SOURCES = [['leaderboard', 'Expert records', '--c-planner-3'], ['solver', 'Classical machines', '--c-evolution-2'], ['hindsight', 'Hindsight', '--c-nrpa-1'], ['selfplay', 'Own attempts', '--accent']];
+const SOURCES = [['leaderboard', 'Expert records', '--c-planner-3'], ['solver', 'Classical machines', '--c-evolution-2'], ['hindsight', 'Hindsight', '--c-nrpa-1'], ['selfplay', 'Own attempts', '--accent'], ['macro', 'Macro moves', '--c-planner-2']];
 function evalLine(run) {
   const e = run.jobs && run.jobs.eval, sch = schedule(run);
   if (!run.settings.jobs.eval_job) return 'Off. No exam runs.';
   if (e && e.state === 'running') {
     const pc = e.total ? Math.round(100 * e.done / e.total) : 0;
-    return `<span class="j-live">● Running now</span> on ${esc(ckName(run.id, e.checkpoint))}: part ${e.pass_no || 1} of ${e.passes || 5}, ${esc(e.pass || '')}, ${pc}% · ${untilText(T.st.now - e.started)} so far. Self-play waits.`;
+    return `<span class="j-live">● Running now</span> on ${esc(ckName(run.id, e.checkpoint))}: part ${e.pass_no || 1} of ${e.passes || 5}, ${esc(e.pass || '')}, ${pc}% · ${untilText(T.st.now - e.started)} so far. Runs alongside training.`;
   }
   const ev = chainCheckpoints(run).filter((c) => c.eval && c.eval.puzzles).pop();
   const last = ev ? (() => { const x = evalStats(ev); return `Last: <b>${x.solved}/${x.total}</b>, ${ago(ev.t)}.`; })() : 'No exam yet.';
@@ -172,11 +182,11 @@ function renderPipeline(run) {
   const btn = (s) => `<button class="chip grp" data-g-c="${s}" data-act="group" data-g="${s}" aria-pressed="${T.group === s}">Settings</button>`;
   // imitation: when it ran, and what it still feeds
   const root = lineage(run)[0].run, adv = root.log.find((l) => l.kind === 'stage' && /selfplay/.test(l.msg));
-  const firstSelf = root.checkpoints.find((c) => c.stage === 'selfplay');
-  const when = adv ? `Ran once, on ${new Date(root.created * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}, for ${untilText(adv.t - root.created)}${firstSelf ? `, up to step ${fmtN(firstSelf.step)}` : ''}.` : 'Runs first in a new run.';
-  const keep = cur > 0 ? ` Its data stays: <b>${pct(1 - shares.selfplay)}</b> of each training batch is still known machines.` : '';
-  const mixBar = SOURCES.filter(([k]) => k !== 'selfplay').map(([k, , c]) => `<i style="flex:${(d[k] || 0) + 1};background:var(${c})"></i>`).join('');
-  const key = SOURCES.filter(([k]) => k !== 'selfplay').map(([k, n, c]) => `<span><i class="dot" style="background:var(${c})"></i>${n} <b>${fmtN(d[k])}</b></span>`).join('');
+  const baseline = root.checkpoints.filter((c) => c.stage === 'imitation' && c.t <= (adv?.t || 0)).at(-1);
+  const when = adv ? `Ran once, on ${new Date(root.created * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}, for ${untilText(adv.t - root.created)}${baseline && baseline.t === adv.t ? `, up to step ${fmtN(baseline.step)}` : ''}.` : 'Runs first in a new run.';
+  const keep = cur > 0 ? ` Its data stays: <b>${pct(shares.leaderboard + shares.solver + shares.hindsight)}</b> of each training batch is still known machines.` : '';
+  const mixBar = SOURCES.filter(([k]) => k !== 'selfplay' && k !== 'macro').map(([k, , c]) => `<i style="flex:${(d[k] || 0) + 1};background:var(${c})"></i>`).join('');
+  const key = SOURCES.filter(([k]) => k !== 'selfplay' && k !== 'macro').map(([k, n, c]) => `<span><i class="dot" style="background:var(${c})"></i>${n} <b>${fmtN(d[k])}</b></span>`).join('');
   const imit = `<div class="stage" data-g-c="imitation" aria-current="${cur === 0}">
     <div class="st-head"><span class="st-name">1 · ${STAGE.imitation.label} <span class="qm" data-tip="The network studies solved machines and learns to copy each move. It is a head start: without it, self-play would almost never see a success. Hindsight data are random machines, relabelled as the answer to whatever they built.">?</span></span>${badge(stateOf('imitation', 0))}</div>
     <span class="st-note">${STAGE.imitation.sub} ${when}${keep}</span>
@@ -191,6 +201,7 @@ function renderPipeline(run) {
   const self = `<div class="stage" data-g-c="selfplay" aria-current="${cur === 1}">
     <div class="st-head"><span class="st-name">2 · ${STAGE.selfplay.label} <span class="qm" data-tip="It has no end date. It runs until you stop it, or until the exam stays flat for too long and it pauses itself.">?</span></span>${badge(stateOf('selfplay', 1))}</div>
     <span class="st-note">${running ? `Now: <b>${fmtN(jobs.n_envs || 1024)}</b> attempts at once, <b>${jobs.lookaheads ?? sp.lookaheads}</b> look-aheads per move, up to <b>${fmtN(jobs.episode_limit)}</b> cycles.` : STAGE.selfplay.sub}</span>
+    ${running && jobs.flow ? `<span class="st-note">Learner · ${esc(jobs.flow.learner)} · macro look-aheads ${jobs.flow.macro_budget} · replay reuse ${fmtN(jobs.flow.reuse, 1)}×</span>` : ''}
     <div class="st-rows">${row('Next checkpoint', 1 - sch.toCk / sch.every, 'in ' + untilText(sch.secCk), 'A saved copy of the network, every ' + fmtN(sch.every) + ' steps.')}
     ${row('Next exam', toEval, 'in ' + untilText(sch.secEval), 'The held-out exam runs on every ' + (sp.eval_every || 1) + '. checkpoint.')}
     ${plLeft != null ? row('Pauses if flat', Math.min(1, 1 - plLeft / (sp.plateau_steps || 20000)), untilText(v.train_steps_per_s ? plLeft / v.train_steps_per_s : null), 'The run pauses itself if the exam does not improve for ' + fmtN(sp.plateau_steps || 20000) + ' steps. Each real gain resets this.') : ''}</div>
@@ -570,11 +581,14 @@ function renderThroughput(run) {
   if (!keys.length) { setHTML($('t-tp'), '<div class="t-empty">Throughput appears while the trainer runs.</div>'); return; }
   let html = keys.map((k) => { const s = (run.metrics['tp.' + k] || []).slice(-120).map((p) => p.v); return `<div class="tile" data-tip="${esc(TP_HELP[k] || '')}"><small>${TP_LABEL[k]} <span class="qm">?</span></small><b>${fmtN(tp[k], 1)}</b>${spark(s, css('--accent'))}</div>`; }).join('');
   if (tp.attempts_per_s != null) html += `<div class="tile" data-tip="Attempts per second, scaled to 24 hours. Only a rough idea of how much practice a day gives."><small>Self-play attempts per day</small><b>${fmtN(tp.attempts_per_s * 86400)}</b><span class="note">at the current rate</span></div>`;
+  for (const [k, times] of Object.entries(run.jobs?.flow?.seconds || {})) {
+    html += `<div class="tile" data-tip="Wall time for the last 512 completed attempts, including pauses."><small>${k === 'macro' ? 'Macro' : 'Program'} duration (s)</small><b>${times.map(t => fmtN(t, 1)).join(' / ')}</b><span class="note">p50 / p95 / p99</span></div>`;
+  }
   setHTML($('t-tp'), `<div class="tiles">${html}</div>`);
 }
 function renderData(run) {
   const d = run.data || {}, sh = batchShares(run), pz = (run.jobs && run.jobs.puzzles) || {};
-  const INFO = { leaderboard: 'Moves from public record machines.', solver: 'Moves from our classical solvers, Pipeline included.', hindsight: 'Random machines, relabelled as the answer to what they built.', selfplay: 'Its own recent attempts, with the search\'s better moves.' };
+  const INFO = { macro: 'Construction moves from demonstrations and self-play.', leaderboard: 'Moves from public record machines.', solver: 'Moves from our classical solvers, Pipeline included.', hindsight: 'Random machines, relabelled as the answer to what they built.', selfplay: 'Its own recent attempts, with the search\'s better moves.' };
   const bar = SOURCES.map(([k, , c]) => `<i style="flex:${(1000 * sh[k]).toFixed(0)};background:var(${c})"></i>`).join('');
   const rows = SOURCES.map(([k, n, c]) => `<div class="row"><i style="background:var(${c})"></i><b>${n}</b><span class="mono">${pct(sh[k])}</span><span class="mono">${fmtN(d[k])}</span><small>${INFO[k]}</small></div>`).join('');
   const pair = (a, b, tip) => `<div class="pair" data-tip="${esc(tip)}"><span>${a}</span><span>${b}</span></div>`;

@@ -359,6 +359,7 @@ struct Replay { inner: Mutex<om_core::rl::Replay> }
 fn stats_json(r: &om_core::rl::Replay) -> String {
     let c = r.counts();
     json!({ "episodes": r.eps.len(), "decisions": r.decisions, "capacity": r.capacity,
+            "produced": r.produced, "sampled": r.sampled,
             "by_source": { "leaderboard": c[0], "solver": c[1], "hindsight": c[2], "selfplay": c[3], "macro": c[4] },
             "added": { "leaderboard": r.added[0], "solver": r.added[1], "hindsight": r.added[2], "selfplay": r.added[3] } }).to_string()
 }
@@ -577,10 +578,10 @@ impl Replay {
 
     /// A training batch: (b, toks u8[b,T,S], pos i16[b,T,2], ntok i32[b], mask u8[b,A],
     /// policy f32[b,A], value f32[b], source u8[b]) as bytes.
-    #[pyo3(signature = (batch, max_tok, seed, augment=true, threads=4, source_weights=None))]
-    fn sample<'py>(&self, py: Python<'py>, batch: usize, max_tok: usize, seed: u32, augment: bool, threads: usize, source_weights: Option<Vec<f32>>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+    #[pyo3(signature = (batch, max_tok, seed, augment=true, threads=4, source_weights=None, success_priority=0.0))]
+    fn sample<'py>(&self, py: Python<'py>, batch: usize, max_tok: usize, seed: u32, augment: bool, threads: usize, source_weights: Option<Vec<f32>>, success_priority: f64) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
         let w = source_weights.map(|v| { let mut a = [1.0f32; N_KINDS]; for (i, x) in v.iter().take(N_KINDS).enumerate() { a[i] = *x; } a });
-        let picks = self.inner.lock().unwrap().pick(batch, seed, augment, w);
+        let picks = self.inner.lock().unwrap().pick_mixed(batch, seed, augment, w, success_priority);
         let b = py.allow_threads(|| build_batch(&picks, max_tok, threads));
         let mask: Vec<u8> = b.mask.iter().map(|&m| m as u8).collect();
         (b.b, PyBytes::new(py, &b.toks), PyBytes::new(py, bytes_of(&b.pos)), PyBytes::new(py, bytes_of(&b.ntok)), PyBytes::new(py, &mask),
@@ -678,7 +679,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 1, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 

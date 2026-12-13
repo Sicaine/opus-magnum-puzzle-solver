@@ -271,3 +271,61 @@ fn selfplay_episodes_replay_to_their_outcome() {
     }
     assert!(designed > 0);
 }
+
+#[test]
+fn mixed_replay_fills_rare_sources_and_indexes_new_solutions() {
+    let cases = valid_cases();
+    let (p, sol, _) = &cases[0];
+    let mut demo = demo_from_solution("t", p, sol, 400, 0.0, SRC_LEADERBOARD).unwrap();
+    let mut r = Replay::new(usize::MAX);
+    for _ in 0..1000 { r.push(demo.clone()); }
+    let own = Some([0., 0., 0., 1., 0.]);
+    assert!(r.pick(32, 1, false, own).is_empty());
+    demo.source = SRC_SELFPLAY;
+    r.push(demo.clone());
+    let picks = r.pick(512, 1, false, own);
+    assert_eq!(picks.len(), 512);
+    assert!(picks.iter().all(|(e, j, _)| e.source == SRC_SELFPLAY && *j < e.exec.len()));
+    demo.outcome = Some(Outcome { ok: true, ..Default::default() });
+    r.push(demo.clone());
+    let picks = r.pick_mixed(128, 2, true, own, 1.);
+    assert_eq!(picks.len(), 128);
+    assert!(picks.iter().all(|(e, _, _)| e.outcome.as_ref().unwrap().ok));
+    assert_eq!(r.sampled, 640);
+    assert_eq!(r.produced, 2 * demo.exec.len() as u64);
+    assert!(r.pick(1, 3, true, Some([0.; 5])).is_empty());
+}
+
+#[test]
+fn first_wave_respects_zero_weight_layouts() {
+    let cases = valid_cases();
+    let tasks: Vec<_> = cases.iter().take(3).map(|(p, s, _)| Task::new(&p.id, p.clone(), s.clone()).unwrap()).collect();
+    let key = tasks[1].key.clone();
+    let mut sp = SelfPlay::new(tasks, 8, SearchCfg { sims: 4, ..Default::default() }, 3, 5, 2);
+    sp.set_sampling_weights(vec![0., 1., 0.]);
+    for _ in 0..1000 {
+        let n = sp.advance();
+        if n > 0 { sp.feed(&vec![0.; n * N_ACT], &vec![0.; n]); }
+        if sp.finished.len() >= 16 { break; }
+    }
+    assert!(sp.finished.len() >= 16);
+    assert!(sp.finished.iter().all(|f| f.task == key));
+}
+
+#[test]
+fn refresh_does_not_relabel_in_flight_attempts() {
+    let cases = valid_cases();
+    let (p, s, _) = &cases[0];
+    let original = Task::new(&p.id, p.clone(), s.clone()).unwrap();
+    let replacement = Task::new(&p.id, p.clone(), s.clone()).unwrap();
+    let mut sp = SelfPlay::new(vec![original.clone()], 1, SearchCfg { sims: 4, ..Default::default() }, 3, 5, 1);
+    sp.tasks[0] = replacement.clone();
+    for _ in 0..1000 {
+        let n = sp.advance();
+        if n > 0 { sp.feed(&vec![0.; n * N_ACT], &vec![0.; n]); }
+        if sp.finished.len() >= 2 { break; }
+    }
+    let mut attempts = sp.episodes.iter().filter(|e| e.source == SRC_SELFPLAY);
+    assert!(Arc::ptr_eq(&attempts.next().unwrap().task, &original));
+    assert!(Arc::ptr_eq(&attempts.next().unwrap().task, &replacement));
+}

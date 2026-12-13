@@ -212,8 +212,11 @@ impl Tree {
 // ---------------------------------------------------------------- self-play driver
 
 pub struct Slot {
+    started: std::time::Instant,
     env: Env,
-    task: usize,
+    // The catalog can refresh mid-game, and design moves can change env.task.
+    // Replay always starts from the original layout.
+    initial: Arc<Task>,
     tree: Option<Tree>,
     exec: Vec<u8>,
     policy: Targets,
@@ -232,6 +235,7 @@ const NEVER_RESIGN: f64 = 0.1;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Finished {
+    pub elapsed_ms: f64,
     pub task: String, pub outcome: Outcome, pub reward: f32, pub decisions: usize, pub threshold: f32,
     pub solution: Option<crate::sim::Solution>,
     /// per decision (cycle-major, arms in order): the search's top-3 instructions and the root value
@@ -249,7 +253,7 @@ fn relabelled_demo(env: &Env, t: u32, rng: &mut Rng) -> Option<Episode> {
 
 pub struct SelfPlay {
     pub tasks: Vec<Arc<Task>>,
-    pub weights: Vec<f64>,
+    cumulative: Vec<f64>,
     pub cfg: SearchCfg,
     pub max_len: u32,
     pub slots: Vec<Slot>,
@@ -273,8 +277,8 @@ pub struct SelfPlay {
 
 impl SelfPlay {
     pub fn new(tasks: Vec<Arc<Task>>, n_envs: usize, cfg: SearchCfg, max_len: u32, seed: u32, threads: usize) -> SelfPlay {
-        let weights = vec![1.0; tasks.len()];
-        let mut sp = SelfPlay { tasks, weights, cfg, max_len, slots: vec![], history: HashMap::new(), alpha: 0.75, best: HashMap::new(), episodes: vec![], finished: vec![],
+        let cumulative = (1..=tasks.len()).map(|i| i as f64).collect();
+        let mut sp = SelfPlay { tasks, cumulative, cfg, max_len, slots: vec![], history: HashMap::new(), alpha: 0.75, best: HashMap::new(), episodes: vec![], finished: vec![],
                                 order: vec![], rng: Rng::new(seed.max(1)), threads: threads.max(1), decisions: 0, leaf_evals: 0, one_pass: false, next_task: 0, relabelled: 0 };
         for i in 0..n_envs { if let Some(s) = sp.new_slot(seed.wrapping_add(i as u32 * 7919)) { sp.slots.push(s); } }
         sp
@@ -283,7 +287,7 @@ impl SelfPlay {
     pub fn one_pass(tasks: Vec<Arc<Task>>, n_envs: usize, mut cfg: SearchCfg, max_len: u32, threads: usize) -> SelfPlay {
         cfg.greedy = true;
         let mut sp = SelfPlay::new(vec![], 0, cfg, max_len, 1, threads);
-        sp.tasks = tasks; sp.weights = vec![1.0; sp.tasks.len()]; sp.one_pass = true;
+        sp.tasks = tasks; sp.one_pass = true;
         for i in 0..n_envs.min(sp.tasks.len()) { if let Some(s) = sp.new_slot(i as u32 + 1) { sp.slots.push(s); } }
         sp
     }
@@ -291,7 +295,14 @@ impl SelfPlay {
     /// Draw the first wave from that curriculum too, without resetting live games.
     pub fn set_sampling_weights(&mut self, weights: Vec<f64>) {
         assert_eq!(weights.len(), self.tasks.len());
-        self.weights = weights;
+        let mut sum = 0.;
+        self.cumulative = weights.into_iter().map(|w| {
+            if w.is_finite() && w > 0. { sum += w; }
+            sum
+        }).collect();
+        if sum == 0. || !sum.is_finite() {
+            for (i, x) in self.cumulative.iter_mut().enumerate() { *x = (i + 1) as f64; }
+        }
         if !self.one_pass && self.decisions == 0 && self.slots.iter().all(|s| s.tree.is_none()) {
             for i in 0..self.slots.len() {
                 let seed = self.rng.int(1 << 30) as u32 + 1;
@@ -305,11 +316,11 @@ impl SelfPlay {
             if self.next_task >= self.tasks.len() { return None; }
             self.next_task += 1; self.next_task - 1
         } else {
-            let w: Vec<(usize, f64)> = self.weights.iter().enumerate().map(|(i, &w)| (i, w)).collect();
-            self.rng.weighted(&w)
+            let x = self.rng.next_f64() * self.cumulative.last()?;
+            self.cumulative.partition_point(|&p| p <= x).min(self.tasks.len() - 1)
         };
         let may_resign = !self.one_pass && !self.rng.chance(NEVER_RESIGN);
-        Some(Slot { env: Env::new(self.tasks[task].clone(), self.max_len), task, tree: None, exec: vec![], policy: Targets::default(), vals: vec![], rng: Rng::new(seed.max(1)), low: 0, may_resign, resign_at: 0 })
+        Some(Slot { started: std::time::Instant::now(), env: Env::new(self.tasks[task].clone(), self.max_len), initial: self.tasks[task].clone(), tree: None, exec: vec![], policy: Targets::default(), vals: vec![], rng: Rng::new(seed.max(1)), low: 0, may_resign, resign_at: 0 })
     }
     pub fn threshold(&self, key: &str) -> f32 {
         match self.history.get(key) {
@@ -327,13 +338,11 @@ impl SelfPlay {
     pub fn advance(&mut self) -> usize {
         let cfg = self.cfg.clone();
         // only the tasks in play: there can be tens of thousands of tasks and this runs every batch
-        let mut thr = vec![f32::INFINITY; self.tasks.len()];
-        for s in &self.slots { thr[s.task] = self.threshold(&self.tasks[s.task].key); }
+        let thr: Vec<_> = self.slots.iter().map(|s| self.threshold(&s.initial.key)).collect();
         let threads = self.threads.min(self.slots.len().max(1));
         // advance searches in parallel, each thread taking the next slot: a slow slot (a macro move's arm search
         // can take a second) holds up only its own thread. Finished decisions are applied here too
         let one_pass = self.one_pass;
-        let tasks = &self.tasks;
         let work = std::sync::Mutex::new(self.slots.iter_mut().enumerate());
         let mut results: Vec<(usize, Vec<f32>, Option<Episode>, Option<Episode>)> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads).map(|_| {
@@ -344,7 +353,7 @@ impl SelfPlay {
                         let Some((si, s)) = work.lock().unwrap().next() else { break };
                         loop {
                             if s.env.done { break; }
-                            if s.tree.is_none() { s.tree = Some(Tree::new(s.env.clone(), thr[s.task], cfg.obj)); }
+                            if s.tree.is_none() { s.tree = Some(Tree::new(s.env.clone(), thr[si], cfg.obj)); }
                             let tr = s.tree.as_mut().unwrap();
                             tr.advance(cfg);
                             if !tr.finished { break; }
@@ -360,10 +369,10 @@ impl SelfPlay {
                             if s.may_resign && s.low >= RESIGN_AFTER && !s.env.done && s.env.design.is_none() { s.env.resign(); }
                             if s.env.done {
                                 let o = Outcome { resign_at: s.resign_at, ..s.env.outcome.clone().unwrap_or_default() };
-                                let z = reward(&o, thr[s.task], cfg.obj);
+                                let z = reward(&o, thr[si], cfg.obj);
                                 let vals = std::mem::take(&mut s.vals);
                                 let demo = if !o.ok && o.last_closed > 0 && !one_pass && s.env.macros.is_none() { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
-                                done.push((si, vals, Some(Episode { task: tasks[s.task].clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default(), mrec: s.env.macros.as_ref().map(|m| Arc::new(m.record(&s.env.grid))) }), demo));
+                                done.push((si, vals, Some(Episode { task: s.initial.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default(), mrec: s.env.macros.as_ref().map(|m| Arc::new(m.record(&s.env.grid))) }), demo));
                                 break;
                             }
                         }
@@ -400,7 +409,7 @@ impl SelfPlay {
                 sol = Some(s);
             }
             let root = (!self.one_pass).then(|| super::feat::root_obs(&ep.task, self.max_len));
-            self.finished.push(Finished { task: key, reward: ep.value, decisions: ep.exec.len(), threshold: thr_k, outcome: o, solution: sol, top, values: vals, n_arms, root });
+            self.finished.push(Finished { elapsed_ms: self.slots[si].started.elapsed().as_secs_f64() * 1000., task: key, reward: ep.value, decisions: ep.exec.len(), threshold: thr_k, outcome: o, solution: sol, top, values: vals, n_arms, root });
             self.episodes.push(ep);
             restart.push(si);
         }

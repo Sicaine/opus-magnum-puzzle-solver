@@ -296,6 +296,10 @@ pub struct Replay {
     pub capacity: usize,
     pub decisions: usize,
     prefix: Vec<usize>,
+    sources: [Vec<(usize, usize)>; N_KINDS],
+    solved: Vec<(usize, usize)>,
+    pub produced: u64,
+    pub sampled: u64,
     dirty: bool,
     pub added: [u64; 4],
     by_src: [usize; N_KINDS],
@@ -305,12 +309,13 @@ pub struct Replay {
 
 impl Replay {
     pub fn new(capacity_decisions: usize) -> Replay {
-        Replay { eps: Default::default(), capacity: capacity_decisions, decisions: 0, prefix: vec![], dirty: true, added: [0; 4], by_src: [0; N_KINDS], selfplay_share: 0.7 }
+        Replay { eps: Default::default(), capacity: capacity_decisions, decisions: 0, prefix: vec![], sources: Default::default(), solved: vec![], produced: 0, sampled: 0, dirty: true, added: [0; 4], by_src: [0; N_KINDS], selfplay_share: 0.7 }
     }
     pub fn push(&mut self, ep: Episode) {
         if ep.exec.is_empty() { return; }
         self.decisions += ep.exec.len();
         self.added[ep.source.min(3) as usize] += 1;
+        if kind(&ep) == SRC_SELFPLAY as usize { self.produced += ep.exec.len() as u64; }
         self.by_src[kind(&ep)] += ep.exec.len();
         self.eps.push_back(Arc::new(ep));
         // When full, evict the oldest self-play episode while self-play holds more than
@@ -321,36 +326,74 @@ impl Replay {
             let sp = self.by_src[SRC_SELFPLAY as usize] as f64;
             let first = if sp > self.selfplay_share * self.capacity as f64 { SRC_SELFPLAY } else { SRC_HINDSIGHT };
             let Some(idx) = self.eps.iter().position(|e| e.source == first).or_else(|| self.eps.iter().position(|e| e.source >= SRC_HINDSIGHT)) else { break };
+            self.dirty = true;
             let old = self.eps.remove(idx).unwrap();
             self.decisions -= old.exec.len();
             self.by_src[kind(&old)] -= old.exec.len();
         }
-        self.dirty = true;
     }
     /// Decisions by kind (`N_KINDS`).
     pub fn counts(&self) -> [usize; N_KINDS] { self.by_src }
     fn rebuild(&mut self) {
-        self.prefix.clear();
-        let mut s = 0;
-        for e in &self.eps { s += e.exec.len(); self.prefix.push(s); }
+        // Appends extend the indexes. Only removals invalidate old positions.
+        if self.dirty {
+            self.prefix.clear();
+            for index in &mut self.sources { index.clear(); }
+            self.solved.clear();
+        }
+        let mut s = self.prefix.last().copied().unwrap_or(0);
+        for (i, e) in self.eps.iter().enumerate().skip(self.prefix.len()) {
+            let len = e.exec.len();
+            s += len;
+            self.prefix.push(s);
+            let k = kind(e);
+            let index = &mut self.sources[k];
+            index.push((index.last().map_or(0, |p| p.0) + len, i));
+            if k == SRC_SELFPLAY as usize && e.outcome.as_ref().is_some_and(|o| o.ok) {
+                self.solved.push((self.solved.last().map_or(0, |p| p.0) + len, i));
+            }
+        }
         self.dirty = false;
     }
 
-    /// Pick `b` decisions uniformly (optionally weighting sources) with a random board rotation each.
-    pub fn pick(&mut self, b: usize, seed: u32, augment: bool, source_weight: Option<[f32; N_KINDS]>) -> Vec<(Arc<Episode>, usize, i32)> {
-        if self.dirty { self.rebuild(); }
+    pub fn pick(&mut self, b: usize, seed: u32, augment: bool, weights: Option<[f32; N_KINDS]>) -> Vec<(Arc<Episode>, usize, i32)> {
+        self.pick_mixed(b, seed, augment, weights, 0.)
+    }
+
+    /// Draw a source by total mass, then a decision within it. Rare sources
+    /// cannot exhaust a rejection budget. Unweighted draws keep the old RNG sequence.
+    pub fn pick_mixed(&mut self, b: usize, seed: u32, augment: bool, weights: Option<[f32; N_KINDS]>, priority: f64) -> Vec<(Arc<Episode>, usize, i32)> {
+        if self.dirty || self.prefix.len() != self.eps.len() { self.rebuild(); }
         if self.decisions == 0 { return vec![]; }
         let mut rng = Rng::new(seed.max(1));
         let mut picks = Vec::with_capacity(b);
-        let mut tries = 0;
-        while picks.len() < b && tries < b * 200 {
-            tries += 1;
-            let x = rng.int(self.decisions);
-            let ei = self.prefix.partition_point(|&p| p <= x);
-            let ep = &self.eps[ei];
-            if let Some(w) = source_weight { if (rng.next_f64() as f32) > w[kind(ep)] { continue; } }
-            let j = x - if ei == 0 { 0 } else { self.prefix[ei - 1] };
-            picks.push((ep.clone(), j, if augment { rng.int(6) as i32 } else { 0 }));
+        let mut total = 0.;
+        let mut ends = [0.; N_KINDS];
+        if let Some(w) = weights {
+            for k in 0..N_KINDS {
+                if w[k].is_finite() { total += self.by_src[k] as f64 * w[k].max(0.) as f64; }
+                ends[k] = total;
+            }
+            if total == 0. { return picks; }
+        }
+        for _ in 0..b {
+            let (ei, j) = if weights.is_some() {
+                let target = rng.next_f64() * total;
+                let k = ends.partition_point(|&end| end <= target);
+                let mut index = &self.sources[k];
+                if k == SRC_SELFPLAY as usize {
+                    self.sampled += 1;
+                    if priority > 0. && !self.solved.is_empty() && rng.chance(priority) { index = &self.solved; }
+                }
+                let x = rng.int(index.last().unwrap().0);
+                let i = index.partition_point(|&(end, _)| end <= x);
+                (index[i].1, x - if i == 0 { 0 } else { index[i - 1].0 })
+            } else {
+                let x = rng.int(self.decisions);
+                let i = self.prefix.partition_point(|&p| p <= x);
+                (i, x - if i == 0 { 0 } else { self.prefix[i - 1] })
+            };
+            picks.push((self.eps[ei].clone(), j, if augment { rng.int(6) as i32 } else { 0 }));
         }
         picks
     }

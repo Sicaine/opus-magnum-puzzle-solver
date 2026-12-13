@@ -36,6 +36,7 @@ import om
 
 from .client import Client
 from .curriculum import balance_programs
+from . import flow
 from .data import batch_tensors, is_holdout_lb, obs_tensors, root_tensors
 from .demos import RUNNERS
 from .model import F_QUERY, SIZES, T_ARM, Net, losses, n_params, padding_error
@@ -44,7 +45,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
-    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 2000, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True, "layout_scorer": True},
+    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 1000, "reuse_limit": 8, "success_priority": 0.0, "macro_lookaheads": 8, "rollback": False, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True, "layout_scorer": True},
     "common": {"model": "small (7M)", "teacher": False, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 14000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
@@ -57,8 +58,6 @@ PROFILES = {
                    max_steps=None, checkpoint_every=None, eval_layouts=8, eval_gen=24, classical_ms=5000, threads=0),
 }
 EVAL_GEN_SEED = 7  # the generated set shown in the Race tab is held out for evaluation
-SELFPLAY_SHARE = 0.7  # of a training batch
-FULL_SOURCE = 200_000  # decisions a data source must hold to get its full share of a batch
 CURRICULUM_WINDOW = 1500  # attempts per curriculum decision: more than are in flight, so a change has taken effect
 LOOKAHEAD_WINDOW = 2000  # recent attempts on generated puzzles that an auto look-ahead decision looks at
 LOOKAHEAD_STEPS = 4000  # training steps between decisions: the network must have learned from the last change
@@ -74,7 +73,6 @@ DESIGN_SHARE = 0.25  # of self-play attempts
 # takes a quarter of a second and would hold up every other search in the same step
 MACRO_ENVS, MACRO_THREADS = 64, 10
 MACRO_SEEDS, EVAL_MACRO_SEEDS = 2, 2  # Pipeline layouts per rich puzzle, for training and for the exam
-MACRO_BATCH_SHARE = 0.1  # of a training batch: macro episodes, demonstrations and self-play
 MACRO_DEMO_VERSION = 3  # bump when the moves or their encoding change: the kept demonstrations are made again
 EVAL_DESIGN_SEEDS = 4
 EVAL_RICH_LAYOUTS = 4
@@ -195,14 +193,19 @@ class Trainer:
         self.outbox: dict = {}
         self.messages: list[str] = []
         self.ema = EMA()
-        self.rates = {k: Rate() for k in ("train_steps", "polished", "samples_consumed", "evals", "attempts", "samples_produced", "hindsight")}
+        self.rates = {k: Rate() for k in ("train_steps", "polished", "samples_consumed", "evals", "attempts", "samples_produced", "hindsight",
+                                            "selfplay_evals", "macro_evals", "exam_evals", "selfplay_attempts", "macro_attempts", "ordinary_draws", "ordinary_new")}
         self.sp = None
         self.sp_dirty = True
         self.best_sums: dict[str, int] = {}
         self.recent = []  # recent self-play outcomes
         self.finished_imitation_sent = False
         self.eval_due = False
-        self.last_eval_ckpt = None
+        self.baseline_due = None
+        self.reuse = flow.Reuse()
+        self.recovering = False
+        self.durations = {k: collections.deque(maxlen=512) for k in ("selfplay", "macro")}
+        self.last_counts = None
         self.weights_version = 0
         self.micro = 0
         self.cur_hi = None
@@ -234,6 +237,10 @@ class Trainer:
             run = next((r for r in (st or {}).get("runs", []) if r["id"] == st.get("active")), None)
             if run:
                 self.settings = run["settings"]
+                exam = (run.get("jobs") or {}).get("eval") or {}
+                cid = exam.get("checkpoint")
+                if exam.get("state") == "running" and cid and self.ckpt_path(run["id"], cid).exists():
+                    self.baseline_due = (run["id"], cid)
         t0 = now()
         self.build_data()
         self.build_model()
@@ -434,15 +441,17 @@ class Trainer:
     def ckpt_path(self, run, cid):
         return self.out / "checkpoints" / str(run) / f"{cid}.pt"
 
-    def save_checkpoint(self):
+    def save_checkpoint(self, baseline=False):
         self.ckpt_n += 1
         cid = f"ckpt-{self.ckpt_n:04d}"
         p = self.ckpt_path(self.run, cid)
         p.parent.mkdir(parents=True, exist_ok=True)
         with self.lock:
             sd = {k: v.detach().to("cpu", copy=True) for k, v in self.model.state_dict().items()}
+        tmp = p.with_suffix(".pt.tmp")
         torch.save({"model": sd, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
-                    "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best, "length": self.sp_len}}, p)
+                    "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best, "length": self.sp_len}}, tmp)
+        tmp.replace(p)
         if self.stage == "selfplay":
             t = now()
             n_eps, n_dec = self.replay.save_selfplay(str(p.parent / "selfplay.bin"))
@@ -451,8 +460,11 @@ class Trainer:
         self.outbox["checkpoint"] = {"id": cid, "step": self.step, "stage": self.stage, "metrics": metrics}
         self.log(f"checkpoint {cid} at step {self.step}")
         every = int(self.settings["selfplay"].get("eval_every", 1))
-        if self.settings["jobs"].get("eval_job", True) and self.ckpt_n % max(1, every) == 0:
-            self.eval_due = (self.run, cid)
+        if self.settings["jobs"].get("eval_job", True):
+            if baseline:
+                self.baseline_due = (self.run, cid)
+            elif self.ckpt_n % max(1, every) == 0:
+                self.eval_due = (self.run, cid)
         return cid
 
     def load_checkpoint(self, run, cid):
@@ -475,13 +487,17 @@ class Trainer:
         self.sp_len = max(self.sp_len, auto.get("length") or 0)
         self.log(f"loaded {run}/{cid} (step {self.step})")
         hist = p.parent / "selfplay.bin"
+        restored = False
         if hist.exists():
             t = now()
             try:
                 n_eps, n_dec = self.replay.load_selfplay(str(hist))
+                restored = n_dec > 0
                 self.log(f"self-play history loaded from {run}: {n_eps} episodes, {n_dec} decisions in {now() - t:.1f}s")
             except ValueError as e:
                 self.log(f"self-play history of {run} not loaded: {e}")
+        # A resumed RL model with missing replay needs a full refill to avoid forgetting.
+        self.recovering = d.get("stage") == "selfplay" and not restored
         self.check_inference()
         return True
 
@@ -510,7 +526,7 @@ class Trainer:
     # ------------------------------------------------------------------ inference
     def sync_inference(self, force=False):
         if force or self.infer_version != self.weights_version:
-            with self.lock:
+            with self.infer_lock, self.lock:
                 sd = self.model.state_dict()
                 self.infer_model.load_state_dict(sd)
                 self.infer_version = self.weights_version
@@ -520,30 +536,30 @@ class Trainer:
         n, toks, pos, ntok, mask = pend
         t, p, nt, m = obs_tensors(n, toks, pos, ntok, mask, self.max_tok, self.S, self.A, dev)
         logits, value = torch.empty(n, self.A, device=dev), torch.empty(n, device=dev)
-        for idx in nt.argsort().split(math.ceil(n / max(1, min(LENGTH_BUCKETS, n // BUCKET_SIZE)))):
-            T = int(nt[idx].max())
+        # Lengths are already on the host. Reading CUDA scalars here synchronised every bucket.
+        lengths = np.frombuffer(ntok, np.int32)[:n]
+        width = math.ceil(n / max(1, min(LENGTH_BUCKETS, n // BUCKET_SIZE)))
+        order = np.argsort(lengths, kind="stable")
+        indices = torch.from_numpy(order).to(dev, non_blocking=True)
+        for start in range(0, n, width):
+            idx = indices[start:start + width]
+            T = int(lengths[order[min(start + width, n) - 1]])
             logits[idx], value[idx] = model(t[idx, :T], p[idx, :T], nt[idx], m[idx])
         return logits.cpu().numpy().astype(np.float32), value.cpu().numpy().astype(np.float32)
 
     # ------------------------------------------------------------------ learner
-    def source_weights(self):
-        """Acceptance weights so that each source makes up its configured share of a batch."""
-        c = json.loads(self.replay.stats())["by_source"]
-        im = self.settings["imitation"]
-        share = {"leaderboard": im["mix_leaderboard"], "solver": im["mix_solver"], "hindsight": im["mix_hindsight"], "selfplay": 0.0}
-        if self.stage == "selfplay" and c["selfplay"] > 0:
-            tot = sum(share.values()) or 1
-            share = {k: (1 - SELFPLAY_SHARE) * v / tot for k, v in share.items()}
-            share["selfplay"] = SELFPLAY_SHARE
-        # a source only gets its share in proportion to what it holds: 30 % of a batch from a few hundred
-        # decisions would repeat them endlessly, and rejection sampling gives up before filling the batch
-        share = {k: v * min(1.0, c[k] / FULL_SOURCE) for k, v in share.items()}
-        ms = float(self.settings["selfplay"].get("macro_batch_share", MACRO_BATCH_SHARE)) * min(1.0, c.get("macro", 0) / FULL_SOURCE)
-        share = {k: v * (1 - ms) for k, v in share.items()}
-        share["macro"] = ms
-        dens = {k: share[k] / c[k] if c.get(k, 0) > 0 else 0.0 for k in share}
-        mx = max(dens.values()) or 1.0  # acceptance weights: the relative density of each source
-        return [dens[k] / mx for k in ("leaderboard", "solver", "hindsight", "selfplay", "macro")]
+    def wait_reason(self, stats, batch):
+        if self.stage != "selfplay":
+            return None
+        held = stats["by_source"]["selfplay"]
+        minimum = flow.FULL if self.recovering else 10_000
+        if held < minimum:
+            return f"waiting for self-play ({held:,} of {minimum:,} decisions)"
+        self.recovering = False
+        limit = self.settings["selfplay"].get("reuse_limit", 8)
+        if not self.reuse.ready(stats, limit, batch):
+            return f"waiting for fresh decisions (reuse limit {limit}×)"
+        return None
 
     # ------------------------------------------------------------------ layout scorer
     def scorer_add(self, pid, o, root):
@@ -621,10 +637,12 @@ class Trainer:
                 armed = 0.0
                 time.sleep(0.5)
                 continue
-            # after a start, self-play's history is gone: batches of nearly pure demos would undo what self-play taught
-            sp_held = json.loads(self.replay.stats())["by_source"]["selfplay"] if self.stage == "selfplay" else FULL_SOURCE
-            if sp_held < FULL_SOURCE:
-                self.learner_state = f"waiting for self-play ({sp_held} of {FULL_SOURCE} decisions)"
+            stats = json.loads(self.replay.stats())
+            reason = self.wait_reason(stats, batch)
+            if self.stage == "imitation" and self.finished_imitation_sent and self.settings["imitation"].get("auto_advance", True):
+                reason = "waiting for server to advance to self-play"
+            if reason:
+                self.learner_state = reason
                 faulthandler.cancel_dump_traceback_later()
                 armed = 0.0
                 time.sleep(0.5)
@@ -634,20 +652,24 @@ class Trainer:
                 armed = now()
             seed += 1
             self.learner_state = "sampling"
-            w = self.source_weights()
+            counts = stats["by_source"]
+            w = flow.weights(counts, flow.mix(counts, self.settings, self.stage))
+            priority = float(self.settings["selfplay"].get("success_priority", 0.))
             t = now()
-            s = self.replay.sample(batch, self.max_tok, seed, True, self.threads, w)
+            s = self.replay.sample(batch, self.max_tok, seed, True, self.threads, w, priority)
             t = self.tick("learner.sample", t)
             if s[0] == 0:
                 self.learner_state = f"empty sample (source weights {[round(x, 3) for x in w]})"
                 time.sleep(0.2)
                 continue
             b = batch_tensors(s, self.max_tok, self.S, self.A, self.dev_learn)
-            self.batch_shape["learner"] = {"n": b["b"], "longest": b["toks"].shape[1], "mean_tokens": round(b["ntok"].float().mean().item(), 1)}
+            lengths = np.frombuffer(s[3], np.int32)[:b["b"]]
+            self.batch_shape["learner"] = {"n": b["b"], "longest": b["toks"].shape[1], "mean_tokens": round(float(lengths.mean()), 1)}
             t = self.tick("learner.to_gpu", t)
             self.learner_state = "training"
             # micro-batches of similar length, each padded only to its own longest
-            order = b["ntok"].argsort()
+            host_order = np.argsort(lengths, kind="stable")
+            order = torch.from_numpy(host_order).to(self.dev_learn, non_blocking=True)
             for k in ("toks", "pos", "ntok", "mask", "policy", "value"):
                 b[k] = b[k][order]
             micro = min(self.micro or math.ceil(b["b"] / LENGTH_BUCKETS), b["b"])
@@ -657,48 +679,47 @@ class Trainer:
                     g["lr"] = self.lr()
                 self.model.train()
                 self.opt.zero_grad(set_to_none=True)
-                pls, vls, accs = [], [], []
-                src = torch.from_numpy(b["source"]).to(self.dev_learn)[order]
-                hit_demo = n_demo = hit_sp = n_sp = hit_end = n_end = 0
-                by_src = [[0, 0, 0.0] for _ in range(4)]  # hits, n, summed |value error|
+                pls, vls, diagnostics = [], [], []
                 for i in range(0, b["b"], micro):
                     sl = slice(i, i + micro)
                     frac = (min(i + micro, b["b"]) - i) / b["b"]
-                    T = int(b["ntok"][sl].max())
+                    T = int(lengths[host_order[sl][-1]])
                     with torch.autocast(self.dev_learn.type, dtype=torch.bfloat16, enabled=self.dev_learn.type == "cuda"):
                         logits, value = self.model_c(b["toks"][sl][:, :T], b["pos"][sl][:, :T], b["ntok"][sl], b["mask"][sl])
-                    loss, pl, vl, acc = losses(logits, value, b["policy"][sl], b["value"][sl])
-                    if not torch.isfinite(loss):
-                        raise FloatingPointError(f"non-finite loss {loss.item()} at step {self.step}")
+                    loss, pl, vl, _ = losses(logits, value, b["policy"][sl], b["value"][sl])
                     (loss * frac).backward()
-                    pls.append(pl * frac); vls.append(vl * frac); accs.append(acc * frac)
-                    with torch.no_grad():  # split: expert moves vs the search's choice
-                        hit = logits.argmax(-1) == b["policy"][sl].argmax(-1)
-                        is_sp = src[sl] == 3
-                        hit_demo += int((hit & ~is_sp).sum()); n_demo += int((~is_sp).sum())
-                        hit_sp += int((hit & is_sp).sum()); n_sp += int(is_sp.sum())
-                        is_end = (b["policy"][sl].argmax(-1) == self.C["end"]) & ~is_sp
-                        hit_end += int((hit & is_end).sum()); n_end += int(is_end.sum())
+                    pls.append(pl * frac)
+                    vls.append(vl * frac)
+                    with torch.no_grad():
+                        target = b["policy"][sl].argmax(-1)
+                        hit = logits.argmax(-1) == target
                         verr = (value.float() - b["value"][sl]).abs()
-                        for k in range(4):
-                            of = src[sl] == k
-                            by_src[k][0] += int((hit & of).sum()); by_src[k][1] += int(of.sum()); by_src[k][2] += float(verr[of].sum())
-                pl, vl, acc = sum(pls), sum(vls), sum(accs)
-                gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                        diagnostics.append(torch.stack((hit, target == self.C["end"], verr)))
+                pl, vl = sum(pls), sum(vls)
+                # Validate before updating. Avoid scalar reads for every source and micro-batch.
+                if not torch.isfinite(pl + .5 * vl):
+                    raise FloatingPointError(f"non-finite loss at step {self.step}")
+                gn = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, error_if_nonfinite=True)
                 self.opt.step()
                 self.step += 1
                 if self.step % SCORER_EVERY == 0 and len(self.lay_data) >= SCORER_READY:
                     self.scorer_step()
                 self.weights_version += 1
                 self.last_step_t = now()
-            if self.dev_learn.type == "cuda":
-                torch.cuda.synchronize(self.dev_learn)
+            hit, end, verr = torch.cat(diagnostics, dim=1).cpu().numpy()
+            src = b["source"][host_order]
+            is_sp = src == 3
+            is_end = (end != 0) & ~is_sp
+            hit_demo, n_demo = float(hit[~is_sp].sum()), int((~is_sp).sum())
+            hit_sp, n_sp = float(hit[is_sp].sum()), int(is_sp.sum())
+            hit_end, n_end = float(hit[is_end].sum()), int(is_end.sum())
             t = self.tick("learner.train", t)
             for k, name in enumerate(self.C["sources"]):
-                if by_src[k][1]:
-                    self.ema.add(f"acc_{name}", by_src[k][0] / by_src[k][1])
-                    self.ema.add(f"value_err_{name}", by_src[k][2] / by_src[k][1])
-                self.src_acc[name] = by_src[k][1]
+                of = src == k
+                if of.any():
+                    self.ema.add(f"acc_{name}", float(hit[of].mean()))
+                    self.ema.add(f"value_err_{name}", float(verr[of].mean()))
+                self.src_acc[name] = int(of.sum())
             if n_end:
                 self.ema.add("end_recall", hit_end / n_end)
             self.ema.add("policy_loss", pl.item())
@@ -715,10 +736,10 @@ class Trainer:
             if self.step % 50 == 0:
                 self.heldout_eval()
                 t = self.tick("learner.heldout", t)
+            if self.stage == "imitation" and self.check_imitation_done():
+                continue
             if self.step % int(self.settings["selfplay"]["checkpoint_every"]) == 0:
                 self.save_checkpoint()
-            if self.stage == "imitation":
-                self.check_imitation_done()
 
     @torch.no_grad()
     def heldout_eval(self):
@@ -744,11 +765,13 @@ class Trainer:
         if self.finished_imitation_sent or self.step - self.stage_step0 < 200:
             return
         if self.imitation_progress() >= 1.0:
+            self.save_checkpoint(baseline=True)
             self.finished_imitation_sent = True
             self.outbox["stage_finished"] = "imitation"
             self.log(f"imitation finished: held-out accuracy {self.ema.get('heldout_accuracy', 0):.3f} at step {self.step}")
             if not self.a.server and self.settings["imitation"].get("auto_advance", True):
                 self.switch_stage("selfplay")
+            return True
 
     # ------------------------------------------------------------------ actor (self-play)
     def task_weights(self):
@@ -819,6 +842,9 @@ class Trainer:
             n = max(n, min(self.auto_sims, int(sp.get("lookaheads_max", 64))))
         return n
 
+    def macro_budget(self):
+        return min(self.lookaheads(), int(self.settings["selfplay"].get("macro_lookaheads", 8)))
+
     def apply_selfplay_settings(self):
         if not self.sp:
             return
@@ -852,11 +878,13 @@ class Trainer:
                 nt = np.frombuffer(pend[3], np.int32)[:n]
                 self.batch_shape["actor"] = {"n": n, "longest": int(nt.max()), "mean_tokens": round(float(nt.mean()), 1)}
                 with self.infer_lock:
+                    t = self.tick("actor.lock", t)
                     logits, values = self.infer(self.infer_fast, self.dev_inf, pend)
                 t = self.tick("actor.infer", t)
                 self.sp.feed(logits.tobytes(), values.tobytes())
                 t = self.tick("actor.feed", t)
                 self.rates["evals"].add(n)
+                self.rates["selfplay_evals"].add(n)
             else:
                 time.sleep(0.05)
             if now() - last_drain > 0.5:
@@ -875,12 +903,20 @@ class Trainer:
                 time.sleep(0.5)
                 continue
             if msp is None:
-                msp = om.SelfPlay(self.lib, self.macro_tasks, n_envs, sims=self.lookaheads(), max_k=8, max_len=EVAL_MAX_LEN, seed=random.randint(1, 1 << 30), threads=MACRO_THREADS)
+                msp = om.SelfPlay(self.lib, self.macro_tasks, n_envs, sims=self.macro_budget(), max_k=8, max_len=EVAL_MAX_LEN, seed=random.randint(1, 1 << 30), threads=MACRO_THREADS)
                 self.log(f"macro self-play: {n_envs} searches over {len(self.macro_tasks)} tasks")
+            msp.set_sims(self.macro_budget())
+            t = now()
             n = msp.advance()
+            t = self.tick("macro.advance", t)
             if n:
+                pend = msp.pending(self.max_tok)
+                t = self.tick("macro.pending", t)
                 with self.infer_lock:
-                    logits, values = self.infer(self.infer_fast, self.dev_inf, msp.pending(self.max_tok))
+                    t = self.tick("macro.lock", t)
+                    logits, values = self.infer(self.infer_fast, self.dev_inf, pend)
+                self.tick("macro.infer", t)
+                self.rates["macro_evals"].add(n)
                 msp.feed(logits.tobytes(), values.tobytes())
                 self.rates["evals"].add(n)
             else:
@@ -978,6 +1014,8 @@ class Trainer:
             if root and where != "macro":  # the scorer ranks layouts for instruction episodes
                 self.scorer_add(pid, o, root)
             self.rates["attempts"].add()
+            self.rates[where + "_attempts"].add()
+            self.durations[where].append(f["elapsed_ms"] / 1000)
             self.rates["samples_produced"].add(f["decisions"])
             self.recent.append((o["ok"], f["reward"]))
             self.recent = self.recent[-500:]
@@ -1102,10 +1140,16 @@ class Trainer:
                 self.tests_started.add(todo[0]["id"])
                 self.run_test(todo[0])
                 continue
-            cid = self.eval_due
+            if not self.run or not self.settings["jobs"].get("eval_job", True):
+                continue
+            cid = self.baseline_due or self.eval_due
             if cid:
-                self.eval_due = False
-                self.run_eval(*cid)
+                if cid == self.baseline_due:
+                    self.baseline_due = None
+                else:
+                    self.eval_due = None
+                if cid[0] == self.run:
+                    self.run_eval(*cid)
 
     # ------------------------------------------------------------------ test jobs (Test button)
     def test_puzzles(self, spec):
@@ -1199,11 +1243,16 @@ class Trainer:
         self.eval_state.update({"pass": label, "pass_no": self.eval_state.get("pass_no", 0) + 1, "done": 0, "total": len(tasks)})
         sp = om.SelfPlay(self.lib, tasks, min(EVAL_ENVS, len(tasks)), sims=sims, max_len=EVAL_MAX_LEN, threads=max(1, self.threads // 2), one_pass=True)
         t0, decisions, spared, flagged, flagged_won = now(), 0, 0, 0, 0
+        rounds = 0
         while not self.quit:
             n = sp.advance()
             if n:
+                self.rates["exam_evals"].add(n)
                 logits, values = self.infer(self.eval_fast, self.dev_inf, sp.pending(self.max_tok))
                 sp.feed(logits.tobytes(), values.tobytes())
+                rounds += 1
+                if rounds % 16:
+                    continue
             for f in json.loads(sp.drain(None, True)):
                 o = f["outcome"]
                 solved += bool(o["ok"])
@@ -1229,17 +1278,21 @@ class Trainer:
             return
         checkpoint = torch.load(self.ckpt_path(run, cid), map_location="cpu", weights_only=False)
         self.eval_model.load_state_dict(checkpoint["model"])
+        exam_step, exam_stage = checkpoint["step"], checkpoint["stage"]
         del checkpoint
         t0 = now()
         last = self.eval_state.get("seconds")
-        self.eval_state = {"state": "running", "checkpoint": cid, "started": time.time(), "passes": 5, "seconds": last}
+        self.eval_state = {"state": "running", "checkpoint": cid, "started": time.time(), "seconds": last}
         # a fixed test: the same layouts and look-aheads every time, so two evaluations can be compared
         sims = self.a.eval_lookaheads or self.prof.get("eval_lookaheads", 64)
         by_solver = [t for ts in self.eval_solver_tasks.values() for t in ts]
+        score_layouts = self.scorer_ready(self.eval_model)
+        self.eval_state["passes"] = (int(bool(self.eval_tasks)) + int(bool(by_solver)) + int(score_layouts)
+                                     + int(bool(self.eval_ids)) + 2 * int(bool(self.holdout_rich)))
         on_sampled, won_sampled = self.eval_pass(self.eval_tasks, sims, "sampled layouts")
         on_solver, won_solver = self.eval_pass(by_solver, sims, "classical layouts")
         on_scored, won_scored, n_scored = {}, 0, 0
-        if self.scorer_ready(self.eval_model):
+        if score_layouts:
             pool = collections.defaultdict(list)
             for n in self.lib.make_layouts_many(self.eval_ids, EVAL_SCORER_POOL, 910_000, self.threads):
                 pool[n[len("layout:"):].rsplit(":", 1)[0]].append(n)
@@ -1288,7 +1341,10 @@ class Trainer:
               "solved_designed": len(on_design), "designed_attempts": len(design), "designed_attempts_solved": won_design,
               "solved_scored": len(on_scored), "scored_attempts": n_scored, "scored_attempts_solved": won_scored,
               "classical_layouts": len(by_solver), "classical_runner": "Best of " + ", ".join(RUNNERS), "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
-        if self.quit or run != self.run:
+        if self.quit:
+            # Leave the checkpoint visible to the next trainer for a full retry.
+            return
+        if run != self.run:
             self.eval_state = {"state": "idle", "seconds": round(now() - t0)}
             return
         self.outbox["eval"] = ev
@@ -1303,22 +1359,34 @@ class Trainer:
         self.log(f"evaluation of {cid}: rich held out solved {len(on_rich)}/{len(self.holdout_rich)}, polymers {ev['solved_polymers']}/{len(polymers)}, {won_rich}/{len(rich)} attempts")
         self.log(f"evaluation of {cid}: rich held out with macro moves solved {len(on_macro)}/{len(self.holdout_rich)}, polymers {ev['solved_macro_polymers']}/{len(polymers)}, {won_macro}/{len(macro)} attempts, median Sum {ev['macro_median_sum']}")
         self.log(f"evaluation of {cid}: solved {solved}/{len(rows)} ({len(on_sampled)} on sampled layouts, {len(on_solver)} on solver layouts, {len(on_scored)} on scored layouts), {ev['attempts_solved']}/{ev['attempts']} attempts, {won_scored}/{n_scored} scored, median gap vs classical {ev['median_gap_classical']}, vs record {ev['median_gap_record']} ({now() - t0:.0f}s)")
-        self.check_plateau(ev)
+        if exam_stage == "selfplay":
+            self.check_plateau(ev, exam_step)
 
-    def check_plateau(self, ev):
+    def check_plateau(self, ev, exam_step):
         """Pause a run whose fixed test has stopped improving: machine time is not free."""
         sp = self.settings["selfplay"]
-        if self.stage != "selfplay":
+        if self.stage != "selfplay" or not ev["attempts"]:
             return
         self.plateau_recent.append(ev["attempts_solved"])
         recent = self.plateau_recent[-PLATEAU_WINDOW:]
         score = sum(recent) / len(recent)
         if self.plateau_best is None or score >= self.plateau_best + PLATEAU_MARGIN * ev["attempts"]:
-            self.plateau_best, self.plateau_step = score, self.step
-        elif sp.get("auto_pause", True) and self.step - self.plateau_step >= int(sp.get("plateau_steps", 20000)):
+            self.plateau_best, self.plateau_step = score, exam_step
+        elif sp.get("auto_pause", True) and exam_step - self.plateau_step >= int(sp.get("plateau_steps", 20000)):
             self.log(f"auto pause: {score:.0f} of {ev['attempts']} attempts solved, no gain since step {self.plateau_step}")
             self.plateau_recent, self.plateau_best = [], None  # a resumed run gets a fresh chance
-            self.client.call("/api/train/control", {"action": "pause"})
+            if sp.get("rollback", False):
+                state = self.client.state() or {}
+                if state.get("active") != self.run:
+                    return
+                current = next(r for r in state["runs"] if r["id"] == self.run)
+                best = flow.better_checkpoint(current["checkpoints"], ev, exam_step)
+                if best and self.ckpt_path(self.run, best).exists():
+                    self.client.call("/api/train/control", {"action": "branch", "run": self.run, "checkpoint": best,
+                                     "reason": "Plateau recovery from the best fixed exam", "settings": {"selfplay": {"rollback": False}},
+                                     "automatic": True})
+                    return
+            self.client.call("/api/train/control", {"action": "pause", "run": self.run, "automatic": True})
 
     # ------------------------------------------------------------------ desired state
     restarting = False
@@ -1373,9 +1441,17 @@ class Trainer:
                 time.sleep(0.05)
             self.run, self.run_name = ans["run"], ans.get("name")
             om.set_teacher(bool((ans.get("settings") or self.settings)["common"].get("teacher", False)))
+            self.reuse = flow.Reuse()
+            self.recovering = False
+            self.last_counts = None
             self.ckpt_n = 0
             self.step = 0
-            self.plateau_recent, self.plateau_best = [], None
+            self.plateau_recent, self.plateau_best, self.plateau_step = [], None, 0
+            self.la_window, self.la_step, self.cur_window, self.len_window = [], None, [], []
+            self.recent.clear()
+            self.episodes.clear()
+            for q in self.durations.values():
+                q.clear()
             self.restart_seen = ans.get("restart_requested")
             self.settings = ans.get("settings") or self.settings
             self.settings_version = ans.get("settings_version")
@@ -1483,18 +1559,29 @@ class Trainer:
         tp = {"train_steps_per_s": self.rates["train_steps"].rate(), "samples_consumed_per_s": self.rates["samples_consumed"].rate(),
               "evals_per_s": self.rates["evals"].rate(), "attempts_per_s": self.rates["attempts"].rate(),
               "samples_produced_per_s": self.rates["samples_produced"].rate(), "hindsight_per_s": self.rates["hindsight"].rate()}
+        for name in ("selfplay_evals", "macro_evals", "exam_evals", "selfplay_attempts", "macro_attempts"):
+            tp[name + "_per_s"] = self.rates[name].rate()
+        if self.last_counts:
+            for name, key in (("ordinary_draws", "sampled"), ("ordinary_new", "produced")):
+                self.rates[name].add(max(0, st[key] - self.last_counts[key]))
+        self.last_counts = st
+        fresh = self.rates["ordinary_new"].rate()
+        duration = {k: np.percentile(list(q), [50, 95, 99]).round(2).tolist() for k, q in self.durations.items() if q}
+        status = {"learner": self.learner_state, "macro_budget": self.macro_budget(), "seconds": duration,
+                  "reuse": round(self.rates["ordinary_draws"].rate() / fresh, 2) if fresh else None}
         working = self.status == "running" and not self.restarting
         rep = {
             "run": self.run, "stage": self.stage, "status": "running" if working else (self.status if self.status in ("paused", "stopped") else "idle"),
             "step": self.step,
             "stage_progress": self.imitation_progress() if self.stage == "imitation" else min(1.0, (self.step % int(self.settings["selfplay"]["checkpoint_every"])) / int(self.settings["selfplay"]["checkpoint_every"])),
             "metrics": {k: round(v, 6) for k, v in self.metrics().items()},
-            "jobs": {"eval": self.eval_state, "plateau": {"since": self.plateau_step}, "ckpt_n": self.ckpt_n,
+            "jobs": {"flow": status, "eval": self.eval_state, "plateau": {"since": self.plateau_step}, "ckpt_n": self.ckpt_n,
                      "episode_limit": self.sp_len, "n_envs": self.a.n_envs or self.prof.get("n_envs", 256), "lookaheads": self.lookaheads(),
                      "puzzles": {"generated": len(self.train_gen), "rich": len(self.train_rich), "leaderboard": len(self.train_lb), "layouts": len(self.sp_tasks or [])}},
             "diag": self.diag(st),
             "throughput": {k: round(v, 2) for k, v in tp.items()},
-            "data": {"leaderboard": st["by_source"]["leaderboard"], "solver": st["by_source"]["solver"], "hindsight": st["by_source"]["hindsight"], "selfplay": st["by_source"]["selfplay"],
+            "data": {"shares": flow.mix(st["by_source"], self.settings, self.stage), "macro": st["by_source"]["macro"],
+                     "leaderboard": st["by_source"]["leaderboard"], "solver": st["by_source"]["solver"], "hindsight": st["by_source"]["hindsight"], "selfplay": st["by_source"]["selfplay"],
                      "curriculum": [self.settings["selfplay"]["difficulty_min"], self.curriculum_ceiling() if self.settings["selfplay"].get("auto_curriculum", True) else self.settings["selfplay"]["difficulty_max"]], "replay_fill": round(st["decisions"] / max(1, st["capacity"]), 4)},
             "system": {"actors": self.a.n_envs or self.prof.get("n_envs", 256), "replayFill": round(st["decisions"] / max(1, st["capacity"]), 4), "cpuThreads": self.threads,
                        "model": self.size, "learner": str(self.dev_learn), "inference": str(self.dev_inf)},
@@ -1531,6 +1618,7 @@ class Trainer:
 
     def main(self):
         self.check_inference()
+        self.last_step_t = now()
         workers = [threading.Thread(target=self.guard, args=(f,), daemon=True, name=f.__name__) for f in (self.learner, self.actor, self.macro_actor, self.data_job, self.eval_job)]
         for w in workers:
             w.start()
@@ -1550,7 +1638,7 @@ class Trainer:
                 if now() - last_print > 15:
                     last_print = now()
                     m = self.metrics()
-                    stalled = self.status == "running" and now() - self.last_step_t > 120
+                    stalled = self.status == "running" and not self.learner_state.startswith("waiting") and now() - self.last_step_t > 120
                     if stalled:
                         self.log(f"learner has not stepped for {now() - self.last_step_t:.0f} s (state: {self.learner_state}; crashes: {self.crashes or 'none'})")
                     print(f"[{self.stage} {self.status}] learner: {self.learner_state} · step {self.step} loss {m.get('policy_loss', float('nan')):.3f} acc {m.get('accuracy', float('nan')):.3f} "
@@ -1562,6 +1650,8 @@ class Trainer:
         except KeyboardInterrupt:
             pass
         self.quit = True
+        # Let any in-flight optimizer update or periodic save finish before snapshotting.
+        workers[0].join()
         if self.step and self.run:
             self.save_checkpoint()
             self.client.report(self.report()[0])
