@@ -38,7 +38,7 @@ import om
 from .client import Client
 from .curriculum import balance_programs
 from . import exams, flow
-from .data import batch_tensors, is_holdout_lb, obs_tensors, root_tensors
+from .data import batch_tensors, is_holdout_lb, packed_tensors, root_tensors
 from .demos import RUNNERS
 from .model import F_QUERY, SIZES, T_ARM, Net, losses, n_params, padding_error
 
@@ -322,10 +322,10 @@ class Trainer:
             sums = json.loads(self.replay.add_solver_runs(lib, ids, a.teacher, a.teacher_ms, self.threads, a.max_len))
             # Preserve compact program labels. Only backfill generated misses
             # with the heavier factory runner, whose tapes can exceed max_len.
-            if a.factory_backfill and a.teacher != "orbit@6":
+            if a.factory_backfill and a.teacher != "orbit@7":
                 missing = sorted(set(self.train_gen) - sums.keys())
-                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@6", a.teacher_ms, self.threads, a.max_len))
-                self.log(f"orbit@6 backfill: {len(extra)}/{len(missing)} replayable programs")
+                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@7", a.teacher_ms, self.threads, a.max_len))
+                self.log(f"orbit@7 backfill: {len(extra)}/{len(missing)} replayable programs")
                 sums.update(extra)
             multi = sum(json.loads(lib.task_json("solver:" + pid))["arms"] > 1 for pid in sums)
             self.log(f"programs including {a.teacher} teacher: {len(sums)}/{len(ids)} programs ({multi} multi-arm), "
@@ -537,26 +537,32 @@ class Trainer:
                 self.infer_model.load_state_dict(sd)
                 self.infer_version = self.weights_version
 
+    def packed_shape(self, batch, lengths):
+        longest = int(lengths.max())
+        return {"n": len(lengths), "longest": longest, "mean_tokens": round(float(lengths.mean()), 1),
+                "saved_fraction": round(1 - len(batch[1]) / (len(lengths) * longest * self.S), 4)}
+
+    @staticmethod
+    def inference_width(n):
+        return math.ceil(n / max(1, min(LENGTH_BUCKETS, n // BUCKET_SIZE)))
+
     @torch.no_grad()
     def infer(self, model, dev, pend):
-        n, toks, pos, ntok, mask = pend
-        t, p, nt, m = obs_tensors(n, toks, pos, ntok, mask, self.max_tok, self.S, self.A, dev)
-        # obs_tensors already trimmed to the longest row. One bucket has
-        # no padding to save by sorting, gathering and scattering again.
-        if n < 2 * BUCKET_SIZE:
-            logits, value = model(t, p, nt, m)
+        n = pend[0]
+        b = packed_tensors(pend, self.inference_width(n), self.S, self.A, dev)
+        if len(b["chunks"]) == 1:
+            logits, value = model(*b["chunks"][0][1])
             return logits.float().cpu().numpy(), value.float().cpu().numpy()
         logits, value = torch.empty(n, self.A, device=dev), torch.empty(n, device=dev)
-        # Lengths are already on the host. Reading CUDA scalars here synchronised every bucket.
-        lengths = np.frombuffer(ntok, np.int32)[:n]
-        width = math.ceil(n / max(1, min(LENGTH_BUCKETS, n // BUCKET_SIZE)))
-        order = np.argsort(lengths, kind="stable")
-        indices = torch.from_numpy(order).to(dev, non_blocking=True)
-        for start in range(0, n, width):
-            idx = indices[start:start + width]
-            T = int(lengths[order[min(start + width, n) - 1]])
-            logits[idx], value[idx] = model(t[idx, :T], p[idx, :T], nt[idx], m[idx])
-        return logits.cpu().numpy().astype(np.float32), value.cpu().numpy().astype(np.float32)
+        for sl, inputs in b["chunks"]:
+            logits[sl], value[sl] = model(*inputs)
+        # Scatter only the small predictions on the host. The actor expects
+        # the same slot order it sent to the network.
+        out = np.empty((n, self.A), np.float32)
+        values = np.empty(n, np.float32)
+        out[b["order"]] = logits.cpu().numpy()
+        values[b["order"]] = value.cpu().numpy()
+        return out, values
 
     # ------------------------------------------------------------------ learner
     def wait_reason(self, stats, batch):
@@ -667,20 +673,19 @@ class Trainer:
             w = flow.weights(counts, flow.mix(counts, self.settings, self.stage))
             priority = float(self.settings["selfplay"].get("success_priority", 0.))
             t = now()
-            s = self.replay.sample(batch, self.max_tok, seed, True, self.threads, w, priority)
+            micro = min(self.micro or math.ceil(batch / LENGTH_BUCKETS), batch)
+            s = self.replay.sample(batch, self.max_tok, seed, True, self.threads, w, priority, bucket=micro)
             t = self.tick("learner.sample", t)
             if s[0] == 0:
                 self.learner_state = f"empty sample (source weights {[round(x, 3) for x in w]})"
                 time.sleep(0.2)
                 continue
             lengths = np.frombuffer(s[3], np.int32)[:s[0]]
-            host_order = np.argsort(lengths, kind="stable")
-            b = batch_tensors(s, self.max_tok, self.S, self.A, self.dev_learn, host_order)
-            self.batch_shape["learner"] = {"n": b["b"], "longest": b["toks"].shape[1], "mean_tokens": round(float(lengths.mean()), 1)}
+            b = packed_tensors(s, micro, self.S, self.A, self.dev_learn)
+            self.batch_shape["learner"] = self.packed_shape(s, lengths)
             t = self.tick("learner.to_gpu", t)
             self.learner_state = "training"
             # micro-batches of similar length, each padded only to its own longest
-            micro = min(self.micro or math.ceil(b["b"] / LENGTH_BUCKETS), b["b"])
             with self.lock:
                 t = self.tick("learner.lock_wait", t)
                 for g in self.opt.param_groups:
@@ -688,12 +693,10 @@ class Trainer:
                 self.model.train()
                 self.opt.zero_grad(set_to_none=True)
                 pls, vls, diagnostics = [], [], []
-                for i in range(0, b["b"], micro):
-                    sl = slice(i, i + micro)
-                    frac = (min(i + micro, b["b"]) - i) / b["b"]
-                    T = int(lengths[host_order[sl][-1]])
+                for sl, inputs in b["chunks"]:
+                    frac = (sl.stop - sl.start) / b["b"]
                     with torch.autocast(self.dev_learn.type, dtype=torch.bfloat16, enabled=self.dev_learn.type == "cuda"):
-                        logits, value = self.model_c(b["toks"][sl][:, :T], b["pos"][sl][:, :T], b["ntok"][sl], b["mask"][sl])
+                        logits, value = self.model_c(*inputs)
                     loss, pl, vl, _ = losses(logits, value, b["policy"][sl], b["value"][sl])
                     (loss * frac).backward()
                     pls.append(pl * frac)
@@ -887,10 +890,10 @@ class Trainer:
             t = self.tick("actor.advance", t)
             if n:
                 self.actor_phase = ("building observations", now())
-                pend = self.sp.pending(self.max_tok)
+                pend = self.sp.pending(self.max_tok, self.inference_width(n))
                 t = self.tick("actor.pending", t)
                 nt = np.frombuffer(pend[3], np.int32)[:n]
-                self.batch_shape["actor"] = {"n": n, "longest": int(nt.max()), "mean_tokens": round(float(nt.mean()), 1)}
+                self.batch_shape["actor"] = self.packed_shape(pend, nt)
                 self.actor_phase = ("waiting for inference", now())
                 with self.infer_lock:
                     t = self.tick("actor.lock", t)
@@ -928,7 +931,7 @@ class Trainer:
             n = msp.advance()
             t = self.tick("macro.advance", t)
             if n:
-                pend = msp.pending(self.max_tok)
+                pend = msp.pending(self.max_tok, self.inference_width(n))
                 t = self.tick("macro.pending", t)
                 with self.infer_lock:
                     t = self.tick("macro.lock", t)
@@ -1260,7 +1263,7 @@ class Trainer:
                     n = sp.advance()
                     if n:
                         self.rates["test_evals"].add(n)
-                        logits, values = self.infer(model, self.dev_inf, sp.pending(self.max_tok))
+                        logits, values = self.infer(model, self.dev_inf, sp.pending(self.max_tok, self.inference_width(n)))
                         sp.feed(logits.tobytes(), values.tobytes())
                         rounds += 1
                         if rounds % 16:
@@ -1319,7 +1322,7 @@ class Trainer:
             n = sp.advance()
             if n:
                 self.rates["exam_evals"].add(n)
-                logits, values = self.infer(self.eval_fast, self.dev_inf, sp.pending(self.max_tok))
+                logits, values = self.infer(self.eval_fast, self.dev_inf, sp.pending(self.max_tok, self.inference_width(n)))
                 sp.feed(logits.tobytes(), values.tobytes())
                 rounds += 1
                 if rounds % 16:
@@ -1564,6 +1567,7 @@ class Trainer:
             self.recent.clear()
             self.episodes.clear()
             self.search_lengths.clear()
+            self.batch_shape.clear()
             for q in self.durations.values():
                 q.clear()
             self.restart_seen = ans.get("restart_requested")
@@ -1691,6 +1695,7 @@ class Trainer:
         queued = self.baseline_due or self.eval_due
         status = {"actor_phase": phase, "actor_seconds": round(age), "learner": self.learner_state, "macro_budget": self.macro_budget(), "seconds": duration,
                   "reuse": round(self.rates["ordinary_draws"].rate() / fresh, 2) if fresh else None}
+        status["batch"] = self.batch_shape.copy()
         recent = list(self.search_lengths)
         status["shortened"] = sum(x for x, _ in recent) / max(1, sum(n for _, n in recent))
         working = self.status == "running" and not self.restarting
@@ -1791,7 +1796,7 @@ def main(argv=None):
     p.add_argument("--leaderboard-json", default=None, help="default: <repo>/src/leaderboard.json")
     p.add_argument("--results", default=None, help="opus-lab-results.json from the server (classical solutions)")
     p.add_argument("--factory-backfill", action=argparse.BooleanOptionalAction, default=None,
-                   help="try orbit@6 on generated teacher misses (default on for 2x4090)")
+                   help="try orbit@7 on generated teacher misses (default on for 2x4090)")
     p.add_argument("--teacher", default="orbit@4", help="classical demonstration runner")
     p.add_argument("--teacher-ms", type=int, help="milliseconds per training puzzle, 0 disables (2x4090 default 50)")
     p.add_argument("--expert-share", type=float, help="known layout fraction within eligible program families")

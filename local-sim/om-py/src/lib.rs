@@ -20,6 +20,47 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 fn err<E: std::fmt::Display>(e: E) -> PyErr { PyValueError::new_err(e.to_string()) }
+/// Pack only observations, keeping labels, masks and lengths in original order.
+/// The returned permutation maps each packed row to its original slot. Each
+/// contiguous group uses its own longest length, including a partial last group.
+fn pack_observations(b: &mut Batch, width: usize, inference: bool) -> Vec<i32> {
+    let mut order: Vec<i32> = (0..b.b as i32).collect();
+    if !inference || width < b.b { order.sort_by_key(|&i| b.ntok[i as usize]); }
+    let stride = |group: &[i32]| group.iter().map(|&i| b.ntok[i as usize] as usize).max().unwrap_or(0);
+    let total: usize = order.chunks(width).map(|g| g.len() * stride(g)).sum();
+    let mut toks = Vec::with_capacity(total * N_SLOTS);
+    let mut pos = Vec::with_capacity(total * 2);
+    for group in order.chunks(width) {
+        let n = stride(group);
+        for &i in group {
+            let at = i as usize * b.max_tok;
+            toks.extend_from_slice(&b.toks[at * N_SLOTS..(at + n) * N_SLOTS]);
+            pos.extend_from_slice(&b.pos[at * 2..(at + n) * 2]);
+        }
+    }
+    b.toks = toks;
+    b.pos = pos;
+    order
+}
+
+fn batch_tuple<'py>(py: Python<'py>, b: &Batch, order: Option<Vec<i32>>, targets: bool)
+    -> PyResult<Bound<'py, pyo3::types::PyTuple>>
+{
+    let mut fields = vec![b.b.into_pyobject(py)?.into_any()];
+    let mut push = |data: &[u8]| fields.push(PyBytes::new(py, data).into_any());
+    push(&b.toks);
+    push(bytes_of(&b.pos));
+    push(bytes_of(&b.ntok));
+    push(bytes_of(&b.mask));
+    if targets {
+        push(bytes_of(&b.policy));
+        push(bytes_of(&b.value));
+        push(&b.source);
+    }
+    if let Some(idx) = order { push(bytes_of(&idx)); }
+    pyo3::types::PyTuple::new(py, fields)
+}
+
 fn f32s(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() }
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) } }
 
@@ -281,7 +322,7 @@ impl Library {
             let start = std::time::Instant::now();
             let budget = std::time::Duration::from_secs_f64(ms.max(0.) / 1000.);
             let end = start + budget;
-            let mut joint = om_core::solvers::orbit6::Refinement::default();
+            let mut joint = om_core::solvers::orbit6::Refinement::extended();
             let (mut sol, mut score) = (sol, score);
             while let Some(next) = joint.run(&p, &sol, score, start + budget / 5) {
                 (sol, score) = next;
@@ -585,14 +626,18 @@ impl Replay {
 
     /// A training batch: (b, toks u8[b,T,S], pos i16[b,T,2], ntok i32[b], mask u8[b,A],
     /// policy f32[b,A], value f32[b], source u8[b]) as bytes.
-    #[pyo3(signature = (batch, max_tok, seed, augment=true, threads=4, source_weights=None, success_priority=0.0))]
-    fn sample<'py>(&self, py: Python<'py>, batch: usize, max_tok: usize, seed: u32, augment: bool, threads: usize, source_weights: Option<Vec<f32>>, success_priority: f64) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+    /// With bucket > 0, tokens and positions use per-bucket padding and the
+    /// tuple ends with the packed-to-original row order as i32 bytes.
+    #[pyo3(signature = (batch, max_tok, seed, augment=true, threads=4, source_weights=None, success_priority=0.0, bucket=0))]
+    fn sample<'py>(&self, py: Python<'py>, batch: usize, max_tok: usize, seed: u32, augment: bool, threads: usize, source_weights: Option<Vec<f32>>, success_priority: f64, bucket: usize) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
         let w = source_weights.map(|v| { let mut a = [1.0f32; N_KINDS]; for (i, x) in v.iter().take(N_KINDS).enumerate() { a[i] = *x; } a });
         let picks = self.inner.lock().unwrap().pick_mixed(batch, seed, augment, w, success_priority);
-        let b = py.allow_threads(|| build_batch(&picks, max_tok, threads));
-        let mask: Vec<u8> = b.mask.iter().map(|&m| m as u8).collect();
-        (b.b, PyBytes::new(py, &b.toks), PyBytes::new(py, bytes_of(&b.pos)), PyBytes::new(py, bytes_of(&b.ntok)), PyBytes::new(py, &mask),
-         PyBytes::new(py, bytes_of(&b.policy)), PyBytes::new(py, bytes_of(&b.value)), PyBytes::new(py, &b.source)).into_pyobject(py)
+        let (b, order) = py.allow_threads(|| {
+            let mut b = build_batch(&picks, max_tok, threads);
+            let order = (bucket > 0).then(|| pack_observations(&mut b, bucket, false));
+            (b, order)
+        });
+        batch_tuple(py, &b, order, true)
     }
 }
 
@@ -615,16 +660,18 @@ impl SelfPlay {
     /// Run every search until it waits for the network; returns the number of waiting leaves.
     fn advance(&self, py: Python<'_>) -> usize { py.allow_threads(|| self.inner.lock().unwrap().advance()) }
     /// (n, toks, pos, ntok, mask) of the waiting leaves, as bytes.
-    fn pending<'py>(&self, py: Python<'py>, max_tok: usize) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
-        let (n, b, mask) = py.allow_threads(|| {
+    /// With bucket > 0, append the same permutation as packed Replay.sample.
+    #[pyo3(signature = (max_tok, bucket=0))]
+    fn pending<'py>(&self, py: Python<'py>, max_tok: usize, bucket: usize) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        let (b, order) = py.allow_threads(|| {
             let g = self.inner.lock().unwrap();
-            let n = g.pending_len();
-            let mut b = Batch::new(n, max_tok);
+            let mut b = Batch::new(g.pending_len(), max_tok);
             g.fill_pending(&mut b);
-            let mask: Vec<u8> = b.mask.iter().map(|&m| m as u8).collect();
-            (n, b, mask)
+            drop(g);
+            let order = (bucket > 0).then(|| pack_observations(&mut b, bucket, true));
+            (b, order)
         });
-        (n, PyBytes::new(py, &b.toks), PyBytes::new(py, bytes_of(&b.pos)), PyBytes::new(py, bytes_of(&b.ntok)), PyBytes::new(py, &mask)).into_pyobject(py)
+        batch_tuple(py, &b, order, false)
     }
     /// Network answers for the pending leaves: logits f32[n, A] and values f32[n], as bytes.
     fn feed(&self, py: Python<'_>, logits: &[u8], values: &[u8]) {
@@ -696,7 +743,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 3, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 4, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 
