@@ -54,6 +54,7 @@ const HELP = {
 const TP_HELP = {
   selfplay_evals_per_s: 'Positions judged for instruction and layout searches.',
   macro_evals_per_s: 'Positions judged for macro searches.',
+  test_evals_per_s: 'Positions judged for tests you requested. These share the inference GPU with self-play.',
   exam_evals_per_s: 'Positions judged for automatic held-out exams.',
   selfplay_attempts_per_s: 'Finished instruction and layout attempts.',
   macro_attempts_per_s: 'Finished macro attempts.',
@@ -76,7 +77,7 @@ const METRICS = {
 };
 const METRIC_FALLBACK = { what: 'A training detail, useful for finding bugs.', read: 'Not a measure of how good the network is.' };
 const GROUP_LABEL = { imitation: 'Imitation', selfplay: 'Self-play', common: 'Both stages' };
-const TP_LABEL = { selfplay_evals_per_s: 'Program evals/s', macro_evals_per_s: 'Macro evals/s', exam_evals_per_s: 'Exam evals/s', selfplay_attempts_per_s: 'Program attempts/s', macro_attempts_per_s: 'Macro attempts/s', evals_per_s: 'Self-play evals/s', attempts_per_s: 'Self-play attempts/s', train_steps_per_s: 'Training steps/s', samples_produced_per_s: 'Samples produced/s', samples_consumed_per_s: 'Samples consumed/s', hindsight_per_s: 'Hindsight examples/s' };
+const TP_LABEL = { selfplay_evals_per_s: 'Program evals/s', macro_evals_per_s: 'Macro evals/s', exam_evals_per_s: 'Exam evals/s', test_evals_per_s: 'Manual test evals/s', selfplay_attempts_per_s: 'Program attempts/s', macro_attempts_per_s: 'Macro attempts/s', evals_per_s: 'Self-play evals/s', attempts_per_s: 'Self-play attempts/s', train_steps_per_s: 'Training steps/s', samples_produced_per_s: 'Samples produced/s', samples_consumed_per_s: 'Samples consumed/s', hindsight_per_s: 'Hindsight examples/s' };
 
 const fmtN = (x, d = 0) => x == null || Number.isNaN(x) ? '–' : Math.abs(x) >= 1e9 ? (x / 1e9).toFixed(1) + 'G' : Math.abs(x) >= 1e6 ? (x / 1e6).toFixed(1) + 'M' : Math.abs(x) >= 1e4 ? (x / 1e3).toFixed(0) + 'k' : Math.abs(x) >= 1e3 ? (x / 1e3).toFixed(1) + 'k' : (+x).toFixed(d);
 const pct = (x, d = 0) => x == null ? '–' : (100 * x).toFixed(d) + '%';
@@ -164,14 +165,20 @@ function batchShares(run) {
 const SOURCES = [['leaderboard', 'Expert records', '--c-planner-3'], ['solver', 'Classical machines', '--c-evolution-2'], ['hindsight', 'Hindsight', '--c-nrpa-1'], ['selfplay', 'Own attempts', '--accent'], ['macro', 'Macro moves', '--c-planner-2']];
 function evalLine(run) {
   const e = run.jobs && run.jobs.eval, sch = schedule(run);
-  if (!run.settings.jobs.eval_job) return 'Off. No exam runs.';
+
   if (e && e.state === 'running') {
     const pc = e.total ? Math.round(100 * e.done / e.total) : 0;
     return `<span class="j-live">● Running now</span> on ${esc(ckName(run.id, e.checkpoint))}: part ${e.pass_no || 1} of ${e.passes || 5}, ${esc(e.pass || '')}, ${pc}% · ${untilText(T.st.now - e.started)} so far. Runs alongside training.`;
   }
+  if (!run.settings.jobs.eval_job) return 'Automatic exams are off.';
+  if (e?.state === 'failed') return 'Exam failed. See the change log.';
+  const queued = run.jobs?.queued_exam;
+  const manual = (run.tests || []).find(t => t.status === 'running');
+  if (queued) return `Exam for ${esc(ckName(run.id, queued))} queued${manual ? ' behind ' + esc(manual.id) : ''}.`;
+  if (manual) return `Manual test ${esc(manual.id)} is using the exam worker. The next automatic exam will wait for it.`;
   const ev = chainCheckpoints(run).filter((c) => c.eval && c.eval.puzzles).pop();
   const last = ev ? (() => { const x = evalStats(ev); return `Last: <b>${x.solved}/${x.total}</b>, ${ago(ev.t)}.`; })() : 'No exam yet.';
-  return `${last} Next in about ${untilText(sch.secEval)}.`;
+  return sch.secEval == null ? `${last} Waiting for training steps.` : `${last} Next request in about ${untilText(sch.secEval)}.`;
 }
 function renderPipeline(run) {
   const stages = T.st.stages; const cur = stages.indexOf(run.stage);
@@ -196,21 +203,22 @@ function renderPipeline(run) {
   // self-play: what it is doing, what comes next
   const v = run.throughput || {}, running = run.status === 'running' && cur === 1;
   const toEval = sch.every ? Math.max(0, 1 - sch.toEval / (sch.every * (sp.eval_every || 1))) : 0;
-  const pl = jobs.plateau, plLeft = pl && sp.auto_pause !== false ? Math.max(0, (pl.since || 0) + (sp.plateau_steps || 20000) - run.step) : null;
+  const pl = jobs.plateau, plLeft = pl?.since > 0 && sp.auto_pause !== false ? Math.max(0, (pl.since || 0) + (sp.plateau_steps || 20000) - run.step) : null;
   const row = (name, frac, right, tip) => `<div class="st-row" data-tip="${esc(tip)}"><span>${name}</span><div class="bar"><i style="width:${(100 * frac).toFixed(1)}%"></i></div><span class="mono">${right}</span></div>`;
   const self = `<div class="stage" data-g-c="selfplay" aria-current="${cur === 1}">
     <div class="st-head"><span class="st-name">2 · ${STAGE.selfplay.label} <span class="qm" data-tip="It has no end date. It runs until you stop it, or until the exam stays flat for too long and it pauses itself.">?</span></span>${badge(stateOf('selfplay', 1))}</div>
     <span class="st-note">${running ? `Now: <b>${fmtN(jobs.n_envs || 1024)}</b> attempts at once, <b>${jobs.lookaheads ?? sp.lookaheads}</b> look-aheads per move, up to <b>${fmtN(jobs.episode_limit)}</b> cycles.` : STAGE.selfplay.sub}</span>
-    ${running && jobs.flow ? `<span class="st-note">Learner · ${esc(jobs.flow.learner)} · macro look-aheads ${jobs.flow.macro_budget} · replay reuse ${fmtN(jobs.flow.reuse, 1)}×</span>` : ''}
+    ${running && jobs.flow ? `<span class="st-note">Learner · ${esc(jobs.flow.learner)} · macro look-aheads ${jobs.flow.macro_budget} · ${jobs.flow.reuse == null ? 'waiting for a reuse measurement' : 'replay reuse ' + fmtN(jobs.flow.reuse, 1) + '×'}</span>` : ''}
+    ${running && jobs.flow?.actor_seconds >= 20 ? `<span class="st-note">Program worker · ${esc(jobs.flow.actor_phase)} for ${untilText(jobs.flow.actor_seconds)}${jobs.flow.actor_seconds >= 60 ? ' · see trainer.log' : ''}</span>` : ''}
     <div class="st-rows">${row('Next checkpoint', 1 - sch.toCk / sch.every, 'in ' + untilText(sch.secCk), 'A saved copy of the network, every ' + fmtN(sch.every) + ' steps.')}
-    ${row('Next exam', toEval, 'in ' + untilText(sch.secEval), 'The held-out exam runs on every ' + (sp.eval_every || 1) + '. checkpoint.')}
+    ${row('Exam request', toEval, jobs.queued_exam ? 'queued' : sch.secEval == null ? 'waiting' : 'in ' + untilText(sch.secEval), 'The held-out exam runs on every ' + (sp.eval_every || 1) + '. checkpoint.')}
     ${plLeft != null ? row('Pauses if flat', Math.min(1, 1 - plLeft / (sp.plateau_steps || 20000)), untilText(v.train_steps_per_s ? plLeft / v.train_steps_per_s : null), 'The run pauses itself if the exam does not improve for ' + fmtN(sp.plateau_steps || 20000) + ' steps. Each real gain resets this.') : ''}</div>
     <div class="st-kv"><span data-tip="Finished attempts per second.">attempts/s <b>${fmtN(v.attempts_per_s, 1)}</b></span><span data-tip="Share of recent practice attempts that worked.">solved <b>${pct(last(run, 'selfplay_solved'))}</b></span><span data-tip="Hardest old generated puzzles now played.">difficulty ≤ <b>${(d.curriculum || [])[1] ?? '–'}</b></span></div>
     <div class="st-btns">${btn('selfplay')}${cur === 1 ? '<button class="chip ghost" data-act="restart_stage" data-tip="Applies settings marked on restart. Keeps the network.">Restart stage</button>' : ''}</div></div>`;
   const hs = run.settings.jobs.hindsight_job, rate = v.hindsight_per_s || 0;
   const js = `<div class="stage jobs" data-g-c="jobs"><div class="st-head"><span class="st-name">Background jobs</span></div>
     <label class="job"><span>Exam on held-out puzzles <span class="qm" data-tip="Called Evaluation elsewhere. A fixed test on puzzles the network never trained on: the only fair way to see real progress. Details are in the Tests box.">?</span></span><input type="checkbox" data-act="job" data-k="eval_job" ${run.settings.jobs.eval_job ? 'checked' : ''}><span class="j-st">${evalLine(run)}</span></label>
-    <label class="job"><span>Hindsight data <span class="qm" data-tip="Builds random machines, sees what they happen to make, and stores them as a solved example of that. Cheap extra practice data. It was switched off on 4 Nov, because 2.3 M examples are already loaded at each start.">?</span></span><input type="checkbox" data-act="job" data-k="hindsight_job" ${hs ? 'checked' : ''}><span class="j-st">${hs ? `On · ${fmtN(rate, 1)} new examples/s` : 'Off'} · ${fmtN(d.hindsight)} in memory.</span></label>
+    <label class="job"><span>Hindsight data <span class="qm" data-tip="Builds random machines, sees what they happen to make, and stores them as a solved example of that. Cheap extra practice data. Switching this off stops the background generator. Existing examples stay in training. New examples do not count towards the self-play reuse limit.">?</span></span><input type="checkbox" data-act="job" data-k="hindsight_job" ${hs ? 'checked' : ''}><span class="j-st">${hs ? `On · ${fmtN(rate, 1)} new examples/s` : 'Off'} · ${fmtN(d.hindsight)} in memory · ${pct(shares.hindsight)} of training.</span></label>
     <div class="st-btns"><button class="chip grp" data-g-c="common" data-act="group" data-g="common" aria-pressed="${T.group === 'common'}">Both stages: model and GPUs</button></div></div>`;
   setHTML($('t-pipeline'), imit + self + js);
 }
@@ -278,7 +286,7 @@ function lineChart(series, markers, yFmt, opts) {
   for (const s of series) for (const [x, y] of s.pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
   for (const r of o.refs || []) { y0 = Math.min(y0, r.y); y1 = Math.max(y1, r.y); }
   for (const [x, lo, hi] of o.band || []) { x1 = Math.max(x1, x); y0 = Math.min(y0, lo); y1 = Math.max(y1, hi); }
-  if (!(x1 > x0)) { x1 = x0 + 1; }
+  if (!(x1 > x0)) { x1 = Math.max(1, x0); x0 = 0; }
   if (!(y1 > y0)) { y1 = y0 + 1; }
   const pad = (y1 - y0) * 0.08; y0 = o.floor != null ? Math.max(o.floor, y0 - pad) : y0 - pad; y1 += pad;
   const X = (x) => L + (x - x0) / (x1 - x0) * (W - L - R), Y = (y) => Tp + (1 - (y - y0) / (y1 - y0)) * (H - Tp - B);
@@ -456,9 +464,25 @@ function trend(ev) {
   return { slope, icpt, noise, gain, n: pts.length, real: Math.abs(gain) > 2 * noise };
 }
 const dur = (s) => s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' days';
+function examProgress(run) {
+  const e = run.jobs?.eval;
+  if (e?.state !== 'running') return evalLine(run);
+  const score = e.puzzles_total ? `<b>${e.puzzles_solved || 0} / ${e.puzzles_total}</b> unique puzzles solved${e.score_ready ? ' · score recorded' : ' so far'}` : 'Preparing the fixed exam';
+  const attempts = e.total ? ` · ${e.done || 0}/${e.total} attempts` : '';
+  return `<b>${esc(ckName(run.id, e.checkpoint))}</b> · ${score} · ${esc(e.pass || 'preparing')}${attempts}`;
+}
+
 function renderProgress(run) {
   const ev = chainCheckpoints(run).filter((c) => c.eval && c.eval.puzzles && c.eval.puzzles.length).map((c) => ({ ...evalStats(c), name: ckName(c.run, c.id) }));
-  if (!ev.length) { setHTML($('t-curves'), '<div class="t-empty">No evaluation in this run or its ancestors yet.</div>'); setHTML($('t-legend'), ''); return; }
+  if (!ev.length) {
+    const e = run.jobs?.eval;
+    const manual = (run.tests || []).slice().reverse().find(t => t.puzzles === 'heldout' && (t.total || t.status === 'running'));
+    const bar = e?.total && e.state === 'running' ? `<div class="t-prog"><i style="width:${100 * e.done / e.total}%"></i></div>` : '';
+    const separate = manual ? `<p>Manual test ${esc(manual.id)} · ${esc(manual.status)} · ${(manual.results || []).filter(r => r.neural != null).length} solved among ${manual.done || 0} checked. Manual tests have separate results under Tests.</p>` : '';
+    setHTML($('t-curves'), `<div class="t-empty">${examProgress(run)}${bar}${separate}</div>`);
+    setHTML($('t-legend'), 'The first point appears after the automatic layout searches finish. Extra tests continue separately.');
+    return;
+  }
   const cur = ev[ev.length - 1], top = ev.reduce((a, b) => (b.solved >= a.solved ? b : a));
   const tr = trend(ev), speed = (run.throughput && run.throughput.train_steps_per_s) || 0, ahead = 20000;
   let verdict, cls = '', proj = '–';
@@ -473,7 +497,7 @@ function renderProgress(run) {
       cls = cls || 'good';
     } else { verdict = verdict || `<b>Falling:</b> <span>about ${(tr.slope * 10000).toFixed(1)} puzzles per 10k steps over the last ${tr.n} evaluations.</span>`; cls = 'bad'; }
   } else verdict = verdict || `<span>${ev.length} evaluation${ev.length > 1 ? 's' : ''} so far; a projection needs at least 4.</span>`;
-  setHTML($('t-legend'), `<span>Solved <b>${cur.solved} / ${cur.total}</b></span><span>Classical <b>${cur.classical}</b></span><span>Best <b>${top.solved}</b> at step ${fmtN(top.step)}</span><span>Equal or better Sum <b>${cur.beat}</b></span>${cur.attempts ? `<span>Attempts <b>${cur.attemptsSolved} / ${cur.attempts}</b></span>` : ''}${cur.scoredAttempts ? `<span>Scored <b>${cur.scoredSolved} / ${cur.scoredAttempts}</b></span>` : ''}<span>In ${fmtN(ahead)} steps${speed ? ' (' + dur(ahead / speed) + ')' : ''} <b>${proj}</b></span><span class="${cls}">${verdict}</span>`);
+  setHTML($('t-legend'), `${run.jobs?.eval?.state === 'running' || run.jobs?.queued_exam ? '<span>' + examProgress(run) + '</span>' : ''}<span>Solved <b>${cur.solved} / ${cur.total}</b></span><span>Classical <b>${cur.classical}</b></span><span>Best <b>${top.solved}</b> at step ${fmtN(top.step)}</span><span>Equal or better Sum <b>${cur.beat}</b></span>${cur.attempts ? `<span>Attempts <b>${cur.attemptsSolved} / ${cur.attempts}</b></span>` : ''}${cur.scoredAttempts ? `<span>Scored <b>${cur.scoredSolved} / ${cur.scoredAttempts}</b></span>` : ''}<span>In ${fmtN(ahead)} steps${speed ? ' (' + dur(ahead / speed) + ')' : ''} <b>${proj}</b></span><span class="${cls}">${verdict}</span>`);
   const info = (e) => [`${e.name} · ${e.stage}`, ...(e.rich != null ? [`rich test ${e.rich}/${e.richT} · polymers ${e.poly}/${e.polyT} · own layouts ${e.own}/${e.total}`] : []), `generated ${e.gen}/${e.genT} · leaderboard ${e.lb}/${e.lbT}`, e.onSolver != null ? `${e.sampled} solved on sampled layouts · ${e.onSolver} on solver layouts · ${e.attemptsSolved}/${e.attempts} attempts` : `${e.sampled} won on sampled layouts`, ...(e.scoredAttempts ? [`${e.onScored} solved on scored layouts · ${e.scoredSolved}/${e.scoredAttempts} attempts`] : []), `median Sum vs classical ${signedPct(e.gap)}`, ...(e.look ? [`${e.look} look-aheads`] : [])];
   const accent = css('--accent'), brass = css('--brass'), series = [
     { color: accent, name: 'Solved', dots: true, area: true, showDelta: true, pts: ev.map((e) => [e.step, e.solved, { t: e.t, info: info(e) }]) },
@@ -511,7 +535,7 @@ function renderResults(run) {
     let head = '';
     if (c.run !== lastRun) { lastRun = c.run; const r = runById(c.run); head = `<tr class="runrow"><td colspan="8"><b>R${runNo(r.id)} · ${esc(r.name)}</b>${r.reason ? ' · ' + esc(r.reason) : ''}</td></tr>`; }
     const b = `data-r="${esc(c.run)}" data-id="${esc(c.id)}"`;
-    return head + `<tr class="${st && st.solved === bestSolved ? 'current' : ''}" aria-selected="${open}"><td class="mono">${ckName(c.run, c.id)}${st && st.solved === bestSolved ? ' <span class="tag live">best</span>' : ''}${c.promoted ? ' <span class="tag live">exported</span>' : ''}</td><td class="num">${fmtN(c.step)}</td>
+    return head + `<tr class="${st && st.solved === bestSolved ? 'current' : ''}" aria-selected="${open}"><td class="mono">${ckName(c.run, c.id)}${e.extras_pending ? ' <span class="tag">extras pending</span>' : ''}${st && st.solved === bestSolved ? ' <span class="tag live">best</span>' : ''}${c.promoted ? ' <span class="tag live">exported</span>' : ''}</td><td class="num">${fmtN(c.step)}</td>
       <td class="num solved">${st ? `<b>${st.solved}</b> <span class="sub">/ ${st.total}</span>${dl ? `<span class="delta ${dl > 0 ? 'up' : 'dn'}">${dl > 0 ? '+' : ''}${dl}</span>` : ''}` : '–'}</td><td class="num">${st ? `${st.gen}<span class="sub"> gen</span> ${st.lb}<span class="sub"> lb</span>` : '–'}</td><td class="num">${st && st.rich != null ? `${st.rich}<span class="sub"> / ${st.richT}</span>` : '–'}</td><td class="num">${st ? st.beat : '–'}</td><td class="num ${e.median_gap_classical == null ? '' : e.median_gap_classical <= 0 ? 'up' : 'dn'}">${signedPct(e.median_gap_classical)}</td>
       <td><span class="t-btns"><button data-act="ckpt" ${b} ${st ? '' : 'disabled'} data-tip="Show the exam, puzzle by puzzle, right here below the table.">${open ? 'Hide' : 'Puzzles'}</button><button data-act="test-open" ${b} data-tip="Run this checkpoint on puzzles you choose. Opens a form, nothing starts yet.">Test</button><button data-act="branch" ${b} data-tip="Start a new run from here. Asks first.">Branch…</button><button data-act="promote" ${b} ${c.promoted ? 'disabled' : ''} data-tip="Save this network as a file. Asks first.">Export…</button></span></td></tr>`;
   }).join('') + (list.length > 10 ? `<tr><td colspan="8"><button data-act="${T.allCkpts ? 'ckpts-less' : 'ckpts-all'}">${T.allCkpts ? 'Show only the newest 10' : `Show all ${list.length}`}</button></td></tr>` : '');
@@ -627,13 +651,13 @@ function renderTests(run) {
     const pc = e.total ? 100 * e.done / e.total : 0;
     bar = `<span class="j-live">● Exam running</span><span>${esc(ckName(run.id, e.checkpoint))}: part ${e.pass_no || 1} of ${e.passes || 5}, ${esc(e.pass || '')}, ${e.done || 0} of ${e.total || '?'} attempts</span><span class="note">${untilText(T.st.now - e.started)} so far${e.seconds ? `, the last one took ${untilText(e.seconds)}` : ''}</span><div class="t-prog"><i style="width:${pc.toFixed(1)}%"></i></div>`;
   } else if (!run.settings.jobs.eval_job) bar = '<span class="note">The automatic exam is switched off in Background jobs.</span>';
-  else bar = `<span><b>Next exam</b> in about ${untilText(sch.secEval)}</span>${e && e.seconds ? `<span class="note">the last one took ${untilText(e.seconds)}</span>` : ''}`;
+  else bar = `<span>${evalLine(run)}</span>${e && e.seconds ? `<span class="note">the last one took ${untilText(e.seconds)}</span>` : ''}`;
   const past = evs.length ? `<div class="t-table-wrap"><table class="t-table"><thead><tr><th>Automatic exams</th><th>When</th><th class="num">Solved</th><th class="num">Rich</th><th class="num">Polymers</th><th class="num">Own layouts</th></tr></thead><tbody>${evs.map((c) => { const s = evalStats(c); return `<tr><td class="mono">${ckName(c.run, c.id)}</td><td>${ago(c.t)}</td><td class="num solved"><b>${s.solved}</b> <span class="sub">/ ${s.total}</span></td><td class="num">${s.rich != null ? `${s.rich} <span class="sub">/ ${s.richT}</span>` : '–'}</td><td class="num">${s.poly != null ? `${s.poly} <span class="sub">/ ${s.polyT}</span>` : '–'}</td><td class="num">${s.own != null ? s.own : '–'}</td></tr>`; }).join('')}</tbody></table></div>` : '';
   setHTML($('t-nextbar'), `<div class="t-banner">${bar}</div>${past}`);
   const f = T.testFor;
   setHTML($('t-testform'), !f ? '' : `<div class="t-testform">
     <label>Checkpoint<b style="font-size:13px;text-transform:none;letter-spacing:0;color:var(--ink)">${esc(ckName(T.testRun || run.id, f))}</b></label>
-    <label>Puzzles<select id="tt-set"><option value="heldout">held-out puzzles (as in the exam)</option><option value="generated">generated set (Race tab)</option><option value="leaderboard">all leaderboard puzzles</option><option value="one">one puzzle…</option></select></label>
+    <label>Puzzles<select id="tt-set"><option value="heldout">all held-out puzzles (manual test)</option><option value="generated">generated set (Race tab)</option><option value="leaderboard">all leaderboard puzzles</option><option value="one">one puzzle…</option></select></label>
     <label class="grow" id="tt-one-wrap" hidden>Puzzle<select id="tt-one">${puzzleOptions()}</select></label>
     <label data-tip="Futures tried per move: more finds better answers, slower.">Look-aheads<input id="tt-la" type="number" min="1" max="1024" value="${Math.max(32, run.settings.selfplay.lookaheads * 2)}"></label>
     <label data-tip="Part layouts tried per puzzle.">Layouts / puzzle<input id="tt-lay" type="number" min="1" max="256" value="8"></label>

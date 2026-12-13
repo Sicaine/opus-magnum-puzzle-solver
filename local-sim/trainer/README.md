@@ -135,7 +135,9 @@ held-out puzzles within 3 minutes.
 - **Test button** (Results table, every checkpoint). Runs that checkpoint on puzzles you pick: the
   held-out set, the generated set, all leaderboard puzzles, or one puzzle. You choose the look-aheads and
   the number of layouts per puzzle.
-  - The trainer runs tests before its automatic evaluation and reports progress. **Stop** ends a test early.
+  - Manual tests share the exam worker. The trainer resumes completed groups of 16 puzzles when the
+    requested settings and puzzle order still match. **Stop** ends a test early. Manual results stay in
+    Tests because the puzzle list, layouts and search budget can differ from the automatic exam.
   - Each solved puzzle gets **Replay** (on the board, with cost, cycles and area) and a **.solution**
     download that the game can load.
   - More look-aheads and more layouts give better results, but take proportionally longer.
@@ -163,8 +165,20 @@ weights and replay. Optimizer moments and the learning-rate warmup restart as be
   include successes. `macro_lookaheads` caps training searches for construction moves at
   eight by default. Both settings apply live.
 - Automatic exams include an imitation baseline. While an exam runs the latest periodic
-  request replaces older queued requests. The trainer retries an interrupted exam from the
-  beginning if the server still reports it as running. Exam search budgets stay fixed.
+  request replaces older queued requests. When restarting a self-play run with no results,
+  the trainer requests a score for its latest checkpoint unless there is already an exam to resume.
+  The live count deduplicates puzzles across sampled, classical and learned layout searches.
+  After these finish the chart gets its point. Own layouts, rich puzzles and macro moves fill in
+  extra columns on that same checkpoint. Only the completed exam drives the plateau rule.
+- The trainer keeps one `exam-progress.json` per run beside the checkpoints. It reuses whole
+  sections of an interrupted exam when the checkpoint, settings and ordered layouts match.
+  The interrupted section starts again. Older builds did not save sections.
+- Program and macro attempts share GPU time with automatic exams and manual tests. If the
+  program worker stays in one phase for 60 seconds the trainer writes thread stacks to
+  `local-sim/logs/trainer.log` under the launcher. Optional solution polishing has its own
+  bounded queue. Excess polish requests are skipped so search can continue.
+- The hindsight switch only controls extra generation. Existing hindsight examples remain
+  eligible for sampling and do not earn ordinary self-play replay credit.
 - Auto-pause counts steps at the evaluated checkpoints. Optional `rollback` branches from an
   earlier, better self-play checkpoint with matching exam settings and attempt count. The
   parent stays paused. The child uses the latest saved replay and has rollback disabled.
