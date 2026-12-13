@@ -39,8 +39,10 @@ pub fn version(rid: &str) -> u32 { rid.split('@').nth(1).and_then(|v| v.parse().
 pub fn default_lineup() -> Vec<String> {
     let mut best: BTreeMap<&str, &str> = BTreeMap::new();
     for (rid, _) in RUNNERS { let f = family(rid); if best.get(f).map_or(true, |b| version(b) < version(rid)) { best.insert(f, rid); } }
-    let order = ["planner", "evolution", "hybrid", "nrpa", "width", "pipeline", "foundry", "repair"];
-    order.iter().filter_map(|f| best.get(f).map(|s| s.to_string())).collect()
+    let order = ["planner", "evolution", "hybrid", "nrpa", "width", "pipeline", "foundry", "repair", "orbit"];
+    // Families missing from `order` follow at the end, so a new solver shows up without an edit here.
+    let rest: Vec<&str> = best.keys().copied().filter(|f| !order.contains(f)).collect();
+    order.iter().copied().chain(rest).filter_map(|f| best.get(f).map(|s| s.to_string())).collect()
 }
 pub fn family_lineup(fam: &str) -> Vec<String> {
     let mut v: Vec<String> = RUNNERS.iter().map(|r| r.0.to_string()).filter(|r| family(r) == fam).collect();
