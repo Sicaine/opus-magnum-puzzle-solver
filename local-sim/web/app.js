@@ -6,7 +6,7 @@ const OM = window.OM;
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const store = { get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* ignore */ } } };
-const FAM_NAMES = { planner: 'Planner', evolution: 'Evolution', hybrid: 'Hybrid', nrpa: 'Monte Carlo' };
+const FAM_NAMES = { orbit: 'Orbit', planner: 'Planner', evolution: 'Evolution', hybrid: 'Hybrid', nrpa: 'Monte Carlo' };
 let RUNNERS = {}, FAMILIES = [];
 const S = {
   tab: 'race', info: null, sets: {}, set: 'lb', sel: store.get('opuslab.local.sel', null), full: {}, results: {}, stats: {}, listSums: {},

@@ -122,6 +122,9 @@ class Trainer:
         self.stage = a.stage
         self.status = "running" if not a.server else "idle"
         self.settings = copy.deepcopy(DEFAULT_SETTINGS)
+        for g, key, pk in (("imitation", "batch", "batch"), ("imitation", "max_steps", "max_steps"), ("selfplay", "checkpoint_every", "checkpoint_every"), ("selfplay", "lookaheads", "sims")):
+            if prof.get(pk):
+                self.settings[g][key] = prof[pk]
         for kv in a.set or []:
             k, v = kv.split("=", 1)
             g, key = k.split(".", 1)
@@ -130,9 +133,6 @@ class Trainer:
             except ValueError:
                 val = v
             self.settings.setdefault(g, {})[key] = val
-        for g, key, pk in (("imitation", "batch", "batch"), ("imitation", "max_steps", "max_steps"), ("selfplay", "checkpoint_every", "checkpoint_every"), ("selfplay", "lookaheads", "sims")):
-            if prof.get(pk):
-                self.settings[g][key] = prof[pk]
         self.settings_version = -1
         self.restart_seen = None
         self.restart_done_for = None
@@ -225,6 +225,12 @@ class Trainer:
         self.hs_seed = 10_000
         # self-play tasks: expert layouts + sampled layouts for training puzzles
         t = now()
+        from .curriculum import training_tasks
+        if a.teacher_ms > 0:
+            sums = json.loads(self.replay.add_solver_runs(
+                lib, self.train_gen, a.teacher, a.teacher_ms, self.threads,
+                min(a.max_len, a.selfplay_max_len)))
+            self.log(f"teacher {a.teacher}: {len(sums)}/{len(self.train_gen)} generated training puzzles")
         names = lib.task_names("lbdemo:") + lib.task_names("solver:") + lib.task_names("result:")
         per = a.layouts_per_puzzle
         for i, pid in enumerate(self.train_gen):
@@ -232,8 +238,9 @@ class Trainer:
         for i, pid in enumerate(self.train_lb):
             if self.puzzles[pid]["supported"]:
                 names += lib.make_layouts(pid, per, 50_000 + i)
-        self.sp_tasks = sorted(set(names))
-        self.task_pid = {n: json.loads(lib.task_json(n))["puzzle"] for n in self.sp_tasks}
+        registry = {n: json.loads(lib.task_json(n))["puzzle"] for n in sorted(set(names))}
+        self.task_pid = training_tasks(registry, self.train_gen, self.train_lb)
+        self.sp_tasks = sorted(self.task_pid)
         self.log(f"self-play tasks: {len(self.sp_tasks)} layouts in {now() - t:.0f}s")
         self.eval_tasks = None
         self.classical = {}
@@ -278,14 +285,14 @@ class Trainer:
         p = self.ckpt_path(self.run, cid)
         p.parent.mkdir(parents=True, exist_ok=True)
         with self.lock:
-            sd = {k: v.detach().cpu() for k, v in self.model.state_dict().items()}
+            sd = {k: v.detach().to("cpu", copy=True) for k, v in self.model.state_dict().items()}
         torch.save({"model": sd, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok}, p)
         metrics = {k: round(v, 5) for k, v in self.metrics().items()}
         self.outbox["checkpoint"] = {"id": cid, "step": self.step, "stage": self.stage, "metrics": metrics}
         self.log(f"checkpoint {cid} at step {self.step}")
         every = int(self.settings["selfplay"].get("eval_every", 1))
         if self.settings["jobs"].get("eval_job", True) and self.ckpt_n % max(1, every) == 0:
-            self.eval_due = cid
+            self.eval_due = (self.run, cid)
         return cid
 
     def load_checkpoint(self, run, cid):
@@ -464,17 +471,8 @@ class Trainer:
         if sp.get("auto_curriculum", True):
             hi = self.curriculum_ceiling()
         share = float(sp["leaderboard_share"])
-        is_lb = [self.task_pid[n].startswith("lb:") for n in self.sp_tasks]
-        n_lb = max(1, sum(is_lb))
-        n_gen = max(1, len(is_lb) - sum(is_lb))
-        w = []
-        for n, lb in zip(self.sp_tasks, is_lb):
-            if lb:
-                w.append(share / n_lb)
-            else:
-                d = self.puzzles[self.task_pid[n]].get("difficulty") or 0
-                w.append((1 - share) / n_gen if lo <= d <= hi else 1e-6)
-        return w
+        from .curriculum import weights
+        return weights(self.sp_tasks, self.task_pid, self.puzzles, lo, hi, share, self.a.expert_share)
 
     def build_selfplay(self):
         sp = self.settings["selfplay"]
@@ -692,17 +690,23 @@ class Trainer:
     def build_eval(self):
         prof = self.prof
         ids = self.eval_gen + [i for i in self.holdout_lb if self.puzzles[i]["supported"]][: self.a.eval_lb]
-        cache = self.out / "classical.json"
-        self.classical = json.loads(cache.read_text()) if cache.exists() else {}
-        todo = [i for i in ids if i not in self.classical]
+        # Scores alone cannot restore the teacher's evaluation layouts on restart.
+        ms = self.a.classical_ms or prof.get("classical_ms", 2000)
+        cache = self.out / f"hybrid-v1-{ms}-{self.a.max_len}-layouts.json"
+        records = json.loads(cache.read_text()) if cache.exists() else {}
+        for pid in ids:
+            if pid in records and records[pid]:
+                self.lib.add_task(f"solver:{pid}", pid, json.dumps(records[pid]["layout"]))
+        todo = [i for i in ids if i not in records]
         if todo:
-            ms = self.a.classical_ms or prof.get("classical_ms", 2000)
             self.log(f"evaluation: classical baseline (hybrid@1, {ms} ms each) on {len(todo)} puzzles…")
             tmp = om.Replay(10_000)
-            self.classical.update(json.loads(tmp.add_solver_runs(self.lib, todo, "hybrid@1", float(ms), self.threads, self.a.max_len)))
-            for i in todo:
-                self.classical.setdefault(i, None)
-            cache.write_text(json.dumps(self.classical))
+            sums = json.loads(tmp.add_solver_runs(self.lib, todo, "hybrid@1", float(ms), self.threads, self.a.max_len))
+            for pid in todo:
+                records[pid] = ({"sum": sums[pid], "layout": json.loads(self.lib.task_json(f"solver:{pid}"))["layout"]}
+                                if pid in sums else None)
+            cache.write_text(json.dumps(records))
+        self.classical = {pid: row["sum"] if row else None for pid, row in records.items()}
         tasks = []
         per = self.a.eval_layouts or prof.get("eval_layouts", 3)
         for k, pid in enumerate(ids):
@@ -735,7 +739,7 @@ class Trainer:
             cid = self.eval_due
             if cid:
                 self.eval_due = False
-                self.run_eval(cid)
+                self.run_eval(*cid)
 
     # ------------------------------------------------------------------ test jobs (Test button)
     def test_puzzles(self, spec):
@@ -816,11 +820,14 @@ class Trainer:
             self._solver_tasks_n = len(self._solver_tasks)
         return self._solver_tasks
 
-    def run_eval(self, cid):
+    def run_eval(self, run, cid):
         if self.eval_tasks is None:
             self.build_eval()
-        with self.lock:
-            self.eval_model.load_state_dict(self.model.state_dict())
+        if self.quit or run != self.run:
+            return
+        checkpoint = torch.load(self.ckpt_path(run, cid), map_location="cpu", weights_only=True)
+        self.eval_model.load_state_dict(checkpoint["model"])
+        del checkpoint
         t0 = now()
         sims = self.lookaheads()
         sp = om.SelfPlay(self.lib, self.eval_tasks, min(256, len(self.eval_tasks)), sims=sims, max_len=self.a.selfplay_max_len, threads=max(1, self.threads // 2), one_pass=True)
@@ -835,6 +842,8 @@ class Trainer:
                     best[f["task"]] = f
             if n == 0 and json.loads(sp.stats())["active"] == 0:
                 break
+        if self.quit or run != self.run:
+            return
         rows, gaps_c, gaps_r = [], [], []
         for pid in self.eval_ids:
             neural = best[pid]["outcome"]["sum"] if pid in best else None
@@ -1075,7 +1084,12 @@ def main(argv=None):
     p.add_argument("--sync-every", type=float, default=10.0, help="seconds between weight copies to the inference model")
     p.add_argument("--report-every", type=float, default=2.0)
     p.add_argument("--duration", type=float, default=0, help="stop after this many seconds (0 = run until interrupted)")
+    p.add_argument("--teacher-ms", type=float, default=0, help="classical demonstration budget per generated training puzzle")
+    p.add_argument("--teacher", default="planner@3")
+    p.add_argument("--expert-share", type=float, default=0.75, help="share of known layouts within each eligible group when both sources exist")
     a = p.parse_args(argv)
+    if not 0 <= a.expert_share <= 1:
+        p.error("--expert-share must be between 0 and 1")
     if a.profile == "cpu-smoke":
         a.cpu = True
         torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))

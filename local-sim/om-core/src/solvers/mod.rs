@@ -7,6 +7,7 @@ pub mod planner;
 pub mod evo;
 pub mod nrpa;
 pub mod hybrid;
+pub mod orbit;
 
 use crate::chem::*;
 use crate::sim::*;
@@ -86,6 +87,8 @@ macro_rules! slice_loop {
 
 /// Solver registry: keys like the web page ("planner@3", "evolution@2", "hybrid@1", "nrpa@1").
 pub const RUNNERS: &[(&str, &str)] = &[
+    ("orbit@1", "Orbit: pickup macros and symmetry-aware cycle closure"),
+    ("orbit@2", "Orbit v2: shorter probes, replay pruning and gripper substitution"),
     ("planner@1", "Planner v1: uniform random hub layouts + A* over cyclic programs"),
     ("planner@2", "Planner v2: learned hub layouts + A*"),
     ("planner@3", "Planner v3: v2 + tracks (up to three rings of stations), deeper search"),
@@ -96,6 +99,8 @@ pub const RUNNERS: &[(&str, &str)] = &[
 ];
 pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> {
     Some(match key {
+        "orbit@1" => Box::new(orbit::Orbit::new(p, seed)),
+        "orbit@2" => Box::new(orbit::Orbit::optimized(p, seed)),
         "planner@1" => Box::new(planner::Planner::new(p, seed, planner::Version::V1)),
         "planner@2" => Box::new(planner::Planner::new(p, seed, planner::Version::V2)),
         "planner@3" | "planner" => Box::new(planner::Planner::new(p, seed, planner::Version::V3)),
