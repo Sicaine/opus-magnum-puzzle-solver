@@ -39,6 +39,14 @@ pub struct Assembly {
 }
 impl Assembly {
     pub fn new(b: &Base, seed: u32) -> Option<Self> {
+        Self::plans(b, seed, false)
+    }
+
+    pub fn extended(b: &Base, seed: u32) -> Option<Self> {
+        Self::plans(b, seed, true)
+    }
+
+    fn plans(b: &Base, seed: u32, extended: bool) -> Option<Self> {
         let p = &b.p;
         if p.products.len() != 1 || !b.an.arm_types.contains(&ArmType::Arm1) {
             return None;
@@ -55,8 +63,27 @@ impl Assembly {
                 verified: 0,
             });
         }
+        if extended
+            && n == 1
+            && is_metal(m.atoms[0].el)
+            && b.an.allowed(GlyphType::Proj)
+            && p.reagents
+                .iter()
+                .any(|m| m.atoms.len() == 1 && m.atoms[0].el == QS)
+        {
+            return Some(Self {
+                plans: vec![Plan {
+                    root: 0,
+                    edges: vec![],
+                }],
+                bends,
+                rng: Rng::new(seed),
+                attempts: 0,
+                verified: 0,
+            });
+        }
         if !(2..=13).contains(&n)
-            || m.bonds.len() != n - 1
+            || !(m.bonds.len() == n - 1 || (extended && m.bonds.len() == n))
             || m.bonds.iter().any(|e| e.triplex)
             || !b.an.allowed(GlyphType::Bonder)
         {
@@ -323,6 +350,19 @@ fn construct(p: &Puzzle, an: &Analysis, plan: &Plan, rng: &mut Rng) -> Option<So
     let root = &m.atoms[plan.root];
     let mut sol = Solution::default();
     let carrier = route(p, an, &mut sol, rng, root.el, (0, 0), true)?;
+    if plan.edges.is_empty() {
+        deliver(&mut sol, &carrier, 0);
+        let tape = &mut sol.arms[carrier.arm].tape;
+        tape.push('r');
+        tape.push_str(&turns(-carrier.swing));
+        sol.outputs.push(IoPart {
+            idx: 0,
+            u: -root.u,
+            v: -root.v,
+            rot: 0,
+        });
+        return Some(sol);
+    }
     sol.glyphs.push(GlyphPart {
         kind: GlyphType::Bonder,
         u: 0,
@@ -383,6 +423,30 @@ fn construct(p: &Puzzle, an: &Analysis, plan: &Plan, rng: &mut Rng) -> Option<So
     // A feeder can release during the carrier's next motion. Return every
     // arm to its input before the shared period repeats.
     let exit = if rng.chance(0.5) { -1 } else { 1 } * rng.range(1, 3);
+    // A non-tree bond can close on a separate socket during the exit arc.
+    // The full simulator rejects any earlier accidental activation.
+    for bond in &m.bonds {
+        if plan.edges.iter().any(|e| {
+            (e.parent, e.child) == (bond.i, bond.j) || (e.parent, e.child) == (bond.j, bond.i)
+        }) {
+            continue;
+        }
+        if exit.abs() < 2 {
+            return None;
+        }
+        let k = exit.signum();
+        let arm = &sol.arms[carrier.arm];
+        let (x, y) = shift((arm.u, arm.v), arm.rot + carrier.swing + k, arm.len);
+        let (a, b) = (&m.atoms[bond.i], &m.atoms[bond.j]);
+        let rot = mod6(angle? + k);
+        let (u, v) = rot_hex(a.u - root.u, a.v - root.v, rot);
+        sol.glyphs.push(GlyphPart {
+            kind: GlyphType::Bonder,
+            u: x + u,
+            v: y + v,
+            rot: mod6(rot + dir_of(b.u - a.u, b.v - a.v)? as i32),
+        });
+    }
     main.push_str(&turns(exit));
     main.push('r');
     main.push_str(&turns(shortest(-exit - carrier.swing)));

@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let out = PathBuf::from(args.next().ok_or("supply a new output directory")?);
     let ms: u64 = args.next().unwrap_or("500".into()).parse()?;
-    let solver = args.next().unwrap_or("orbit@4".into());
+    let solver = args.next().unwrap_or("orbit@5".into());
     let filter = args.collect::<Vec<_>>();
     fs::create_dir(&out)?;
     let puzzles = leaderboard_puzzles(include_str!("../../../src/leaderboard.json"));
@@ -21,10 +21,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !filter.is_empty() && !filter.contains(&p.name) {
             continue;
         }
-        if !analyze_cached(&p).supported {
+        if solver != "orbit@5" && !analyze_cached(&p).supported {
             continue;
         }
         let mut sv = make_solver(&solver, &p, 12345).ok_or("unknown solver")?;
+        if !sv.base().an.supported {
+            continue;
+        }
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(ms) {
             sv.iterate(50.0);
@@ -32,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let Some(b) = &sv.base().best else { continue };
         let bytes = write_solution(&p, &b.sol, &solver, Some(&b.score));
         let (decoded, _) = to_solution(&p, &parse_solution(&bytes)?)?;
-        let score = evaluate(&p, &decoded, EvalOpts::default())
+        let score = evaluate(&p, &decoded, EvalOpts::stored())
             .score
             .ok_or("export failed replay")?;
         assert_eq!(

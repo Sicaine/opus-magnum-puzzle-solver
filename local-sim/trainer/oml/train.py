@@ -307,8 +307,15 @@ class Trainer:
             t = now()
             before = len(self.replay)
             sums = json.loads(self.replay.add_solver_runs(lib, ids, a.teacher, a.teacher_ms, self.threads, a.max_len))
+            # Preserve compact program labels. Only backfill generated misses
+            # with the heavier factory runner, whose tapes can exceed max_len.
+            if a.factory_backfill and a.teacher != "orbit@5":
+                missing = sorted(set(self.train_gen) - sums.keys())
+                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@5", a.teacher_ms, self.threads, a.max_len))
+                self.log(f"orbit@5 backfill: {len(extra)}/{len(missing)} replayable programs")
+                sums.update(extra)
             multi = sum(json.loads(lib.task_json("solver:" + pid))["arms"] > 1 for pid in sums)
-            self.log(f"{a.teacher} teacher: {len(sums)}/{len(ids)} programs ({multi} multi-arm), "
+            self.log(f"programs including {a.teacher} teacher: {len(sums)}/{len(ids)} programs ({multi} multi-arm), "
                      f"{len(self.replay)-before} decisions in {now()-t:.1f}s")
         n0 = a.hindsight_init if a.hindsight_init is not None else prof.get("hindsight_init", 20000)
         if n0:
@@ -1569,6 +1576,8 @@ def main(argv=None):
     p.add_argument("--leaderboard-repo", default=None, help="clone of github.com/zachtronics-leaderboards/om-leaderboard")
     p.add_argument("--leaderboard-json", default=None, help="default: <repo>/src/leaderboard.json")
     p.add_argument("--results", default=None, help="opus-lab-results.json from the server (classical solutions)")
+    p.add_argument("--factory-backfill", action=argparse.BooleanOptionalAction, default=None,
+                   help="try orbit@5 on generated teacher misses (default on for 2x4090)")
     p.add_argument("--teacher", default="orbit@4", help="classical demonstration runner")
     p.add_argument("--teacher-ms", type=int, help="milliseconds per training puzzle, 0 disables (2x4090 default 50)")
     p.add_argument("--expert-share", type=float, help="known layout fraction within eligible program families")
@@ -1596,6 +1605,8 @@ def main(argv=None):
     p.add_argument("--report-every", type=float, default=2.0)
     p.add_argument("--duration", type=float, default=0, help="stop after this many seconds (0 = run until interrupted)")
     a = p.parse_args(argv)
+    if a.factory_backfill is None:
+        a.factory_backfill = a.profile == "2x4090"
     if a.teacher_ms is None:
         a.teacher_ms = 50 if a.profile == "2x4090" else 0
     if a.teacher_ms < 0 or (a.expert_share is not None and not 0 <= a.expert_share <= 1):

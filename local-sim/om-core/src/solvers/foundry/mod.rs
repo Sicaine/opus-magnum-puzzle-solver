@@ -88,6 +88,19 @@ impl Foundry {
         Foundry { base, build, evo, queue: vec![], seen: FxHashSet::default(), given: [u32::MAX; 2], gain: [1.0; 3], spent: [1.0; 3], topo_seen: FxHashSet::default(), topo: (0, 0, 0), compact: (0, 0, 0), total_ms: [0.0; 4], build_ms0: 0.0, evo_ms0: 0.0, retimed: 0, improved: 0, rejected: 0, forbidden: 0, skips: BTreeMap::new(), last: None, held: vec![] }
     }
 
+    pub(super) fn guide_orbit(&mut self) {
+        self.build.guide = true;
+    }
+
+    /// Compact solutions are local simulator winners. Feed them immediately,
+    /// even while external construction seeds would still be held.
+    pub(super) fn compact_seed(&mut self, best: &Best) {
+        if !retime::permitted(&self.base.p, &best.sol) { return; }
+        self.base.record(&best.sol, best.score, &format!("Orbit v5 compact: {}", best.how));
+        self.evo.seed(&best.sol);
+        self.enqueue(best.sol.clone(), best.score.sum, "compact");
+    }
+
     /// Keep a machine if the puzzle allows its parts and instructions and it beats the best.
     fn offer(&mut self, sol: &Solution, score: Score, how: &str) -> bool {
         if !retime::permitted(&self.base.p, sol) { self.forbidden += 1; return false; }

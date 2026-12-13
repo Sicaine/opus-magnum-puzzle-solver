@@ -79,6 +79,7 @@ function renderRunBar() {
 }
 // One short explanation per solver family, and what each version adds.
 const STRATEGY = {
+  orbit: ['Build around a pickup', 'Starts arms at their inputs and searches for repeatable programs. Later versions coordinate feeders and build track-based factories.'],
   planner: ['Plan first, then search', 'Picks where the parts go, then looks for the shortest list of moves, the way a sat-nav finds a route. Good at small clean machines, runs out of breath on long ones.'],
   evolution: ['Breed working machines', 'Keeps a zoo of machines that work, mixes and mutates them, and keeps the better children. Slow to start, very good at squeezing a machine that already works.'],
   hybrid: ['Plan, then polish', 'Lets the Planner find a machine, then makes many small changes and keeps each one that helps.'],
@@ -89,6 +90,8 @@ const STRATEGY = {
   repair: ['Break one piece, mend it', 'Builds nothing itself. It takes machines that already work, such as the leaderboard\'s on the seeded puzzles, changes one piece, and when that breaks the machine it repairs the spot where the simulator reported the failure. Keeps count of which kind of change pays per second.'],
 };
 const VERSION_NOTE = {
+  'orbit@4': 'Synchronises a carrier with feeder arms.',
+  'orbit@5': 'Two trained networks choose how much time to spend on compact assembly and rank factory layouts. The simulator verifies every machine after scheduling.',
   'planner@1': 'Random layouts.', 'planner@2': 'Adds layouts learned from good results.', 'planner@3': 'Adds tracks and a deeper search.', 'planner@4': 'Adds search in stages, for long programs.',
   'evolution@1': 'The plain version, from scratch.', 'evolution@2': 'Adds separate groups, tracks and a score for partial progress.', 'evolution@3': 'Keeps many different machines, and copies arms to work in parallel.', 'evolution@4': 'Swaps an arm for one with more grippers to save empty walks.', 'evolution@5': 'Starts from machines of every other solver.', 'evolution@6': 'Removes hand-offs and pointless walks.',
   'nrpa@1': 'Starts from a Planner result.', 'nrpa@2': 'Longer attempts, with tracks.',

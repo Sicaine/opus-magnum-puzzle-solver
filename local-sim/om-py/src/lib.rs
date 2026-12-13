@@ -141,13 +141,38 @@ impl Library {
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
         let made = py.allow_threads(|| {
             let b = om_core::solvers::Base::new(&p, seed);
-            let Some(mut generator) = om_core::solvers::assembly::Assembly::new(&b, seed) else { return vec![] };
+            let Some(mut generator) = om_core::solvers::assembly::Assembly::extended(&b, seed) else { return vec![] };
             (0..n.saturating_mul(128)).filter_map(|_| {
                 Task::new(&p.id, p.clone(), generator.candidate(&b)?).ok()
             }).take(n).collect()
         });
         Ok(add_layouts(&mut self.inner.write().unwrap(), puzzle_id, made))
     }
+    /// Score blank macro boards using the same two networks as orbit@5.
+    fn factory_scores(&self, puzzle_id: &str, names: Vec<String>) -> PyResult<(f32, Vec<f32>)> {
+        use om_core::solvers::{guide, pipeline};
+        let g = self.inner.read().unwrap();
+        let p = g.puzzles.get(puzzle_id).ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let an = pipeline::analysis(p);
+        let mut scores = Vec::new();
+        for name in names {
+            let t = g.tasks.get(&name).ok_or_else(|| PyKeyError::new_err(name.clone()))?;
+            if t.key != puzzle_id || t.macro_seed == 0 || t.layout.outputs.is_empty() {
+                return Err(err("expected a macro board for this puzzle"));
+            }
+            scores.push(guide::rank(p, &an, &guide::geometry(&t.layout, 0)));
+        }
+        Ok((guide::compact(p, &an), scores))
+    }
+
+    /// The native scheduler replays candidates before returning an improvement.
+    fn retime_best(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str) -> PyResult<Option<String>> {
+        let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
+        Ok(py.allow_threads(|| om_core::solvers::foundry::retimed_full(&p, &sol)
+            .map(|(s, score)| json!({"sum": score.sum, "solution": s}).to_string())))
+    }
+
     /// Tasks whose episodes design their own layout, `per` seeds for each puzzle that has a recipe.
     fn add_design_tasks(&self, puzzle_ids: Vec<String>, per: u32, seed: u32) -> PyResult<Vec<String>> {
         let mut g = self.inner.write().unwrap();
