@@ -89,6 +89,7 @@ macro_rules! slice_loop {
 pub const RUNNERS: &[(&str, &str)] = &[
     ("orbit@1", "Orbit: pickup macros and symmetry-aware cycle closure"),
     ("orbit@2", "Orbit v2: shorter probes, replay pruning and gripper substitution"),
+    ("orbit@3", "Orbit v3: place the final output at a completed molecule and replay"),
     ("planner@1", "Planner v1: uniform random hub layouts + A* over cyclic programs"),
     ("planner@2", "Planner v2: learned hub layouts + A*"),
     ("planner@3", "Planner v3: v2 + tracks (up to three rings of stations), deeper search"),
@@ -101,6 +102,7 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
     Some(match key {
         "orbit@1" => Box::new(orbit::Orbit::new(p, seed)),
         "orbit@2" => Box::new(orbit::Orbit::optimized(p, seed)),
+        "orbit@3" => Box::new(orbit::Orbit::adaptive(p, seed)),
         "planner@1" => Box::new(planner::Planner::new(p, seed, planner::Version::V1)),
         "planner@2" => Box::new(planner::Planner::new(p, seed, planner::Version::V2)),
         "planner@3" | "planner" => Box::new(planner::Planner::new(p, seed, planner::Version::V3)),
