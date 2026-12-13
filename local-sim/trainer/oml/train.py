@@ -46,7 +46,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
-    "selfplay": {"lookaheads": 16, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 1000, "reuse_limit": 8, "success_priority": 0.0, "macro_lookaheads": 8, "rollback": False, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True, "layout_scorer": True},
+    "selfplay": {"lookaheads": 16, "adaptive_search": False, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 1000, "reuse_limit": 8, "success_priority": 0.0, "macro_lookaheads": 8, "rollback": False, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True, "layout_scorer": True},
     "common": {"model": "small (7M)", "teacher": False, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 14000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
@@ -208,6 +208,7 @@ class Trainer:
         self.baseline_due = None
         self.reuse = flow.Reuse()
         self.recovering = False
+        self.search_lengths = collections.deque(maxlen=512)
         self.durations = {k: collections.deque(maxlen=512) for k in ("selfplay", "macro")}
         self.last_counts = None
         self.weights_version = 0
@@ -321,10 +322,10 @@ class Trainer:
             sums = json.loads(self.replay.add_solver_runs(lib, ids, a.teacher, a.teacher_ms, self.threads, a.max_len))
             # Preserve compact program labels. Only backfill generated misses
             # with the heavier factory runner, whose tapes can exceed max_len.
-            if a.factory_backfill and a.teacher != "orbit@5":
+            if a.factory_backfill and a.teacher != "orbit@6":
                 missing = sorted(set(self.train_gen) - sums.keys())
-                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@5", a.teacher_ms, self.threads, a.max_len))
-                self.log(f"orbit@5 backfill: {len(extra)}/{len(missing)} replayable programs")
+                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@6", a.teacher_ms, self.threads, a.max_len))
+                self.log(f"orbit@6 backfill: {len(extra)}/{len(missing)} replayable programs")
                 sums.update(extra)
             multi = sum(json.loads(lib.task_json("solver:" + pid))["arms"] > 1 for pid in sums)
             self.log(f"programs including {a.teacher} teacher: {len(sums)}/{len(ids)} programs ({multi} multi-arm), "
@@ -540,6 +541,11 @@ class Trainer:
     def infer(self, model, dev, pend):
         n, toks, pos, ntok, mask = pend
         t, p, nt, m = obs_tensors(n, toks, pos, ntok, mask, self.max_tok, self.S, self.A, dev)
+        # obs_tensors already trimmed to the longest row. One bucket has
+        # no padding to save by sorting, gathering and scattering again.
+        if n < 2 * BUCKET_SIZE:
+            logits, value = model(t, p, nt, m)
+            return logits.float().cpu().numpy(), value.float().cpu().numpy()
         logits, value = torch.empty(n, self.A, device=dev), torch.empty(n, device=dev)
         # Lengths are already on the host. Reading CUDA scalars here synchronised every bucket.
         lengths = np.frombuffer(ntok, np.int32)[:n]
@@ -667,16 +673,13 @@ class Trainer:
                 self.learner_state = f"empty sample (source weights {[round(x, 3) for x in w]})"
                 time.sleep(0.2)
                 continue
-            b = batch_tensors(s, self.max_tok, self.S, self.A, self.dev_learn)
-            lengths = np.frombuffer(s[3], np.int32)[:b["b"]]
+            lengths = np.frombuffer(s[3], np.int32)[:s[0]]
+            host_order = np.argsort(lengths, kind="stable")
+            b = batch_tensors(s, self.max_tok, self.S, self.A, self.dev_learn, host_order)
             self.batch_shape["learner"] = {"n": b["b"], "longest": b["toks"].shape[1], "mean_tokens": round(float(lengths.mean()), 1)}
             t = self.tick("learner.to_gpu", t)
             self.learner_state = "training"
             # micro-batches of similar length, each padded only to its own longest
-            host_order = np.argsort(lengths, kind="stable")
-            order = torch.from_numpy(host_order).to(self.dev_learn, non_blocking=True)
-            for k in ("toks", "pos", "ntok", "mask", "policy", "value"):
-                b[k] = b[k][order]
             micro = min(self.micro or math.ceil(b["b"] / LENGTH_BUCKETS), b["b"])
             with self.lock:
                 t = self.tick("learner.lock_wait", t)
@@ -712,7 +715,7 @@ class Trainer:
                 self.weights_version += 1
                 self.last_step_t = now()
             hit, end, verr = torch.cat(diagnostics, dim=1).cpu().numpy()
-            src = b["source"][host_order]
+            src = b["source"]
             is_sp = src == 3
             is_end = (end != 0) & ~is_sp
             hit_demo, n_demo = float(hit[~is_sp].sum()), int((~is_sp).sum())
@@ -855,6 +858,7 @@ class Trainer:
             return
         sp = self.settings["selfplay"]
         self.sp.set_sims(self.lookaheads())
+        self.sp.set_adaptive(bool(sp.get("adaptive_search", False)))
         self.sp.set_alpha(float(sp["reward_percentile"]))
         self.sp.set_objective(float(sp["w_cost"]), float(sp["w_cycles"]), float(sp["w_area"]))
         self.sp.set_weights(self.task_weights())
@@ -904,7 +908,7 @@ class Trainer:
                 last_drain = now()
                 self.actor_phase = ("processing attempts", now())
                 self.handle_finished(json.loads(self.sp.drain(self.replay, True)), "selfplay")
-                self.relabelled = json.loads(self.sp.stats())["relabelled"]
+                self.relabelled = self.sp.relabelled()
                 self.tick("actor.drain", t)
 
     def macro_actor(self):
@@ -1017,6 +1021,7 @@ class Trainer:
 
     def handle_finished(self, fin, where):
         if where == "selfplay":
+            self.search_lengths.extend((f["shortened"], f["decisions"]) for f in fin)
             self.adapt_curriculum(fin)
             self.adapt_lookaheads(fin)
             self.adapt_length(fin)
@@ -1558,6 +1563,7 @@ class Trainer:
             self.la_window, self.la_step, self.cur_window, self.len_window = [], None, [], []
             self.recent.clear()
             self.episodes.clear()
+            self.search_lengths.clear()
             for q in self.durations.values():
                 q.clear()
             self.restart_seen = ans.get("restart_requested")
@@ -1685,6 +1691,8 @@ class Trainer:
         queued = self.baseline_due or self.eval_due
         status = {"actor_phase": phase, "actor_seconds": round(age), "learner": self.learner_state, "macro_budget": self.macro_budget(), "seconds": duration,
                   "reuse": round(self.rates["ordinary_draws"].rate() / fresh, 2) if fresh else None}
+        recent = list(self.search_lengths)
+        status["shortened"] = sum(x for x, _ in recent) / max(1, sum(n for _, n in recent))
         working = self.status == "running" and not self.restarting
         rep = {
             "run": self.run, "stage": self.stage, "status": "running" if working else (self.status if self.status in ("paused", "stopped") else "idle"),
@@ -1783,7 +1791,7 @@ def main(argv=None):
     p.add_argument("--leaderboard-json", default=None, help="default: <repo>/src/leaderboard.json")
     p.add_argument("--results", default=None, help="opus-lab-results.json from the server (classical solutions)")
     p.add_argument("--factory-backfill", action=argparse.BooleanOptionalAction, default=None,
-                   help="try orbit@5 on generated teacher misses (default on for 2x4090)")
+                   help="try orbit@6 on generated teacher misses (default on for 2x4090)")
     p.add_argument("--teacher", default="orbit@4", help="classical demonstration runner")
     p.add_argument("--teacher-ms", type=int, help="milliseconds per training puzzle, 0 disables (2x4090 default 50)")
     p.add_argument("--expert-share", type=float, help="known layout fraction within eligible program families")

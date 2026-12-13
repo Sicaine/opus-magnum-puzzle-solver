@@ -108,7 +108,7 @@ See `compactPrior`, `compactMs`, `compact`, `construction`, `evolution` and `ret
 
 ### Training and sampling
 
-On the configured dual-GPU box, use `./start.sh --detach` from the repository root. Start a fresh imitation run in Training for a clean comparison. The 2x4090 profile preserves short v4 demonstrations and automatically tries v5 on missed generated puzzles. Long factory programs can exceed the imitation length cap. The log reports the number of replayable additions. Use `--no-factory-backfill` for a v4 comparison, or `--teacher orbit@5` to replace the first pass. The latter can take much longer on leaderboard puzzles.
+On the configured dual-GPU box, use `./start.sh --detach` from the repository root. Start a fresh imitation run in Training for a clean comparison. The 2x4090 profile preserves short v4 demonstrations and automatically tries v6 on missed generated puzzles. Long factory programs can exceed the imitation length cap. The log reports the number of replayable additions. Use `--no-factory-backfill` for a v4 comparison, or `--teacher orbit@5` to replace the first pass. The latter can take much longer on leaderboard puzzles.
 
 To use a trained action checkpoint, activate the environment and set PYTHONPATH as above. From the repository root, run
 
@@ -116,7 +116,7 @@ To use a trained action checkpoint, activate the environment and set PYTHONPATH 
 python -m oml.sample "$CHECKPOINT" --orbit --seed 71 --layouts 4 --samples 4 --out local-sim/.cache/orbit/actions
 ```
 
-Use a checkpoint trained with macro demonstrations for this mode. The router divides layout slots between blank compact boards and ranked factory boards. The policy writes low-level instructions on compact layouts and selects construction moves on factory layouts. The simulator checks the result and the scheduler tries to improve it. Optional `--refine-ms 200` hands each successful solution to the native v5 solver as a seed. It cannot turn a failed policy attempt into a reported solve. The scores file keeps the original `sampled_sum`. Macro searches can be CPU intensive, so start small.
+Use a checkpoint trained with macro demonstrations for this mode. The router divides layout slots between blank compact boards and ranked factory boards. The policy writes low-level instructions on compact layouts and selects construction moves on factory layouts. The simulator checks the result and the scheduler tries to improve it. Optional `--refine-ms 200` hands each successful solution to the native v6 solver as a seed. It cannot turn a failed policy attempt into a reported solve. The scores file keeps the original `sampled_sum`. Macro searches can be CPU intensive, so start small.
 
 ### Refit the native networks
 
@@ -131,3 +131,22 @@ PYTHONPATH=trainer python -m oml.factory .cache/orbit/trials.jsonl .cache/orbit/
 The arguments are generated seed count and worker count. Each puzzle gets a timed v4 trial and up to 12 independent factory layouts. Exact chemistry from generated seeds 7, 37, 83, 71, 10007 and 20007 is excluded. A stable puzzle-ID split holds out whole puzzles. The route label is one if the compact trial wins or ties the best successful factory. A successful layout scores best factory Sum divided by its own Sum. Failed builds score zero. Empty layout proposals are skipped. The validation report compares the predicted first choice with the expected score of a uniform draw on puzzles with multiple proposals and at least one success.
 
 The included weights used the first 300 completed puzzle rows from an 18-seed, five-worker run. Parallel completion order and timed search vary. Keep the JSONL to reproduce an exact fit. To deploy a replacement, copy the candidate JSON to `om-core/src/solvers/factory.json`, rebuild the server and Python extension, and repeat the paired benchmarks.
+
+## Orbit v6
+
+Select `orbit@6` in Race. It runs the v5 planner and tries to shorten several arms together. For example, when two arms both turn through 180 degrees after dropping their atoms, replacing only one return leaves the other arm setting the period. V6 tries a common period and chooses allowed grippers for all the arms. It also tests shifts of downstream arms, coordinated wait removal and redundant parts. The local simulator must confirm a lower Sum before the solver accepts an edit. The joint search resumes across slices and restarts on a better incumbent.
+
+From local-sim, compare fresh solves and then test polishing on the same saved v5 machines across builds. The second command requires the native Python module. Keep the corpus file when switching builds. The scores depend on wall time, so repeat comparisons on an idle machine.
+
+```bash
+python scripts/compare-orbit.py .cache/orbit/v6 200 orbit@6 orbit@5
+python scripts/bench-polish.py .cache/orbit/v5-seeds.json --ms 50
+```
+
+### Continuing a training run
+
+Use `./start.sh --detach` from the repository root after switching branches. This restarts the services and rebuilds the native module when required. Save a checkpoint first. Existing model and replay formats are unchanged. Replay workers now write directly into the final batch, the learner groups rows before transferring them to the GPU, and single-bucket inference avoids sorting. Background polishing spends up to a fifth of its time budget trying joint edits before the usual local search. New teacher backfills and optional sample refinement use v6.
+
+**Finish high-confidence program moves at half budget** is a live self-play experiment, off by default. It requires at least 16 look-aheads. At halfway, every shortlisted action must have a visit. The selected non-END move needs at least 98% network probability and 95% improved policy probability. Greedy exams, design and macro decisions keep their original budgets. The learner status reports the share of moves shortened over the last 512 completed program attempts when nonzero.
+
+For a comparison, branch from the same checkpoint and change only this switch. Compare fresh decisions per second, replay reuse and fixed held-out solves at equal wall time. A confident model can still be wrong, so check several exams before keeping the change.

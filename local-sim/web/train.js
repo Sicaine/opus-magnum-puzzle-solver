@@ -14,7 +14,7 @@ const STAGE = {
   imitation: { label: 'Imitation', sub: 'Copies known working machines, so that the network does not start from nothing.' },
   selfplay: { label: 'Self-play', sub: 'Solves puzzles alone. A search finds better moves than the network, and the network learns from them.' },
 };
-const DEFAULTS = { reuse_limit: 8, macro_lookaheads: 8, success_priority: 0, rollback: false, lookaheads_max: 64, layout_scorer: true, auto_lookaheads: true, auto_curriculum: true, auto_pause: true, fresh_layouts: true, plateau_steps: 20000, teacher: false };
+const DEFAULTS = { adaptive_search: false, reuse_limit: 8, macro_lookaheads: 8, success_priority: 0, rollback: false, lookaheads_max: 64, layout_scorer: true, auto_lookaheads: true, auto_curriculum: true, auto_pause: true, fresh_layouts: true, plateau_steps: 20000, teacher: false };
 const HELP = {
   mix_leaderboard: 'Share of known-machine data taken from public record solutions. These are the best examples we have.',
   mix_solver: 'Share taken from machines our classical solvers built. Includes Pipeline, so it covers long machines and polymers.',
@@ -25,6 +25,7 @@ const HELP = {
   target_accuracy: 'Imitation stops once the network copies this share of expert moves correctly.',
   auto_advance: 'Move on to self-play by itself when imitation finishes.',
   lookaheads: 'How many futures the search tries before each move. More finds better moves, but each one costs a network call.',
+  adaptive_search: 'At 16+ look-aheads, allow early completion when the network and search strongly agree. This can change learning targets. Exams and macro searches always keep their budget.',
   auto_lookaheads: 'Raises the look-aheads by itself when progress stalls.',
   macro_lookaheads: 'Macro moves run their own arm search. Caps their look-aheads at this value or the ordinary budget, whichever is smaller. Exams keep their fixed budget.',
   reuse_limit: 'Average ordinary self-play draws allowed per new decision. Short bursts are allowed. Set to zero to disable pacing.',
@@ -208,7 +209,7 @@ function renderPipeline(run) {
   const self = `<div class="stage" data-g-c="selfplay" aria-current="${cur === 1}">
     <div class="st-head"><span class="st-name">2 · ${STAGE.selfplay.label} <span class="qm" data-tip="It has no end date. It runs until you stop it, or until the exam stays flat for too long and it pauses itself.">?</span></span>${badge(stateOf('selfplay', 1))}</div>
     <span class="st-note">${running ? `Now: <b>${fmtN(jobs.n_envs || 1024)}</b> attempts at once, <b>${jobs.lookaheads ?? sp.lookaheads}</b> look-aheads per move, up to <b>${fmtN(jobs.episode_limit)}</b> cycles.` : STAGE.selfplay.sub}</span>
-    ${running && jobs.flow ? `<span class="st-note">Learner · ${esc(jobs.flow.learner)} · macro look-aheads ${jobs.flow.macro_budget} · ${jobs.flow.reuse == null ? 'waiting for a reuse measurement' : 'replay reuse ' + fmtN(jobs.flow.reuse, 1) + '×'}</span>` : ''}
+    ${running && jobs.flow ? `<span class="st-note">Learner · ${esc(jobs.flow.learner)} · macro look-aheads ${jobs.flow.macro_budget}${jobs.flow.shortened ? " · " + (100 * jobs.flow.shortened).toFixed(1) + "% of recent program moves shortened" : ""} · ${jobs.flow.reuse == null ? 'waiting for a reuse measurement' : 'replay reuse ' + fmtN(jobs.flow.reuse, 1) + '×'}</span>` : ''}
     ${running && jobs.flow?.actor_seconds >= 20 ? `<span class="st-note">Program worker · ${esc(jobs.flow.actor_phase)} for ${untilText(jobs.flow.actor_seconds)}${jobs.flow.actor_seconds >= 60 ? ' · see trainer.log' : ''}</span>` : ''}
     <div class="st-rows">${row('Next checkpoint', 1 - sch.toCk / sch.every, 'in ' + untilText(sch.secCk), 'A saved copy of the network, every ' + fmtN(sch.every) + ' steps.')}
     ${row('Exam request', toEval, jobs.queued_exam ? 'queued' : sch.secEval == null ? 'waiting' : 'in ' + untilText(sch.secEval), 'The held-out exam runs on every ' + (sp.eval_every || 1) + '. checkpoint.')}

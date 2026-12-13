@@ -410,38 +410,49 @@ pub fn build_batch(picks: &[(Arc<Episode>, usize, i32)], max_tok: usize, threads
     if b == 0 { return batch; }
     let threads = threads.max(1).min(b);
     let chunk = b.div_ceil(threads);
-    let parts: Vec<Batch> = std::thread::scope(|sc| {
-        let hs: Vec<_> = picks.chunks(chunk).map(|ps| sc.spawn(move || {
-            let mut out = Batch::new(ps.len(), max_tok);
-            for (i, (ep, j, rot)) in ps.iter().enumerate() {
-                let (j, rot) = (*j, *rot);
-                let env = replay_to(ep, j);
-                let m = out.fill(i, &env, rot);
-                // a demonstrated action is always allowed (a later arm in the same cycle may have
-                // made it legal)
-                for &(a, p) in ep.policy.entries(j) {
-                    if !m[a as usize] { out.mask[i * N_ACT + a as usize] = true; }
-                    out.policy[i * N_ACT + a as usize] = p;
-                }
-                out.value[i] = ep.value;
-                out.source[i] = ep.source;
-            }
-            out
-        })).collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let mut off = 0;
-    for p in parts {
-        let n = p.b;
-        batch.toks[off * max_tok * N_SLOTS..(off + n) * max_tok * N_SLOTS].copy_from_slice(&p.toks);
-        batch.pos[off * max_tok * 2..(off + n) * max_tok * 2].copy_from_slice(&p.pos);
-        batch.ntok[off..off + n].copy_from_slice(&p.ntok);
-        batch.mask[off * N_ACT..(off + n) * N_ACT].copy_from_slice(&p.mask);
-        batch.policy[off * N_ACT..(off + n) * N_ACT].copy_from_slice(&p.policy);
-        batch.value[off..off + n].copy_from_slice(&p.value);
-        batch.source[off..off + n].copy_from_slice(&p.source);
-        off += n;
+    // Give each worker exclusive output rows. No per-worker Batch allocation
+    // or serial merge pass, and the pick order is independent of scheduling.
+    fn rows<'a, T>(buf: &mut &'a mut [T], count: usize) -> &'a mut [T] {
+        let (head, tail) = std::mem::take(buf).split_at_mut(count);
+        *buf = tail;
+        head
     }
+    let mut toks = batch.toks.as_mut_slice();
+    let mut pos = batch.pos.as_mut_slice();
+    let mut ntok = batch.ntok.as_mut_slice();
+    let mut mask = batch.mask.as_mut_slice();
+    let mut policy = batch.policy.as_mut_slice();
+    let mut value = batch.value.as_mut_slice();
+    let mut source = batch.source.as_mut_slice();
+    std::thread::scope(|sc| {
+        for ps in picks.chunks(chunk) {
+            let n = ps.len();
+            let stride = max_tok * N_SLOTS;
+            let toks = rows(&mut toks, n * stride);
+            let pos = rows(&mut pos, n * max_tok * 2);
+            let ntok = rows(&mut ntok, n);
+            let mask = rows(&mut mask, n * N_ACT);
+            let policy = rows(&mut policy, n * N_ACT);
+            let value = rows(&mut value, n);
+            let source = rows(&mut source, n);
+            sc.spawn(move || {
+                for (i, (ep, j, rot)) in ps.iter().enumerate() {
+                    let env = replay_to(ep, *j);
+                    ntok[i] = env.observe(*rot, &mut toks[i * stride..(i + 1) * stride],
+                        &mut pos[i * max_tok * 2..(i + 1) * max_tok * 2], max_tok) as i32;
+                    let mut legal = env.legal_mask();
+                    // A later arm in this cycle can make the demonstrated action legal.
+                    for &(a, p) in ep.policy.entries(*j) {
+                        legal[a as usize] = true;
+                        policy[i * N_ACT + a as usize] = p;
+                    }
+                    mask[i * N_ACT..(i + 1) * N_ACT].copy_from_slice(&legal);
+                    value[i] = ep.value;
+                    source[i] = ep.source;
+                }
+            });
+        }
+    });
     batch
 }
 

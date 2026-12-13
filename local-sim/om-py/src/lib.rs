@@ -278,12 +278,19 @@ impl Library {
         Ok(py.allow_threads(|| {
             let score = evaluate(&p, &sol, EvalOpts::stored()).score?;
             let an = om_core::analyze_cached(&p);
+            let start = std::time::Instant::now();
+            let budget = std::time::Duration::from_secs_f64(ms.max(0.) / 1000.);
+            let end = start + budget;
+            let mut joint = om_core::solvers::orbit6::Refinement::default();
+            let (mut sol, mut score) = (sol, score);
+            while let Some(next) = joint.run(&p, &sol, score, start + budget / 5) {
+                (sol, score) = next;
+            }
             let mut po = om_core::solvers::evo::Polisher::new();
             po.reset(&p, &an, &sol, score);
-            let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(ms / 1000.0);
             while !po.done && std::time::Instant::now() < end { po.run(&p, &an, end); }
             let (s, sc) = po.cur.as_ref()?;
-            Some(json!({ "sum": sc.sum, "evals": po.evals, "improvements": po.improvements, "solution": s }).to_string())
+            Some(json!({ "sum": sc.sum, "evals": po.evals + joint.tried, "improvements": po.improvements + joint.gains, "joint_improvements": joint.gains, "solution": s }).to_string())
         }))
     }
     /// Foundry's exact retimer on a working solution: the shortest period that keeps every hex, glyph, input and output
@@ -655,6 +662,7 @@ impl SelfPlay {
         }
         Ok(())
     }
+    fn set_adaptive(&self, enabled: bool) { self.inner.lock().unwrap().cfg.adaptive = enabled; }
     fn set_sims(&self, sims: u32) { self.inner.lock().unwrap().cfg.sims = sims.max(1); }
     /// Longest episode from now on, for new attempts.
     fn set_max_len(&self, max_len: u32) { self.inner.lock().unwrap().max_len = max_len.max(1); }
@@ -667,6 +675,7 @@ impl SelfPlay {
         g.set_sampling_weights(w);
         Ok(())
     }
+    fn relabelled(&self) -> u64 { self.inner.lock().unwrap().relabelled }
     fn stats(&self) -> String {
         let g = self.inner.lock().unwrap();
         let best: serde_json::Map<String, Value> = g.best.iter().map(|(k, (s, _))| (k.clone(), json!(s))).collect();
@@ -687,7 +696,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 2, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 3, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 
