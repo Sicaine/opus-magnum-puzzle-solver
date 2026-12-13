@@ -25,3 +25,20 @@ def weights(names, ids, puzzles, lo, hi, share, expert):
                 for i in subset:
                     result[i] = mass * (ratio if known and unknown else 1.) / len(subset)
     return result
+
+
+def balance_programs(names, groups, mass, expert):
+    """Redistribute eligible program weight within each family, leaving design tasks alone."""
+    buckets = {}
+    for i, (name, group) in enumerate(zip(names, groups)):
+        if group is None or name.startswith("design:"):
+            continue
+        known = name.startswith(("solver:", "result:", "lbdemo:"))
+        buckets.setdefault(group, ([], []))[known].append(i)
+    for sampled, known in buckets.values():
+        if not sampled or not known:
+            continue
+        total = sum(mass[i] for i in sampled + known)
+        for indices, fraction in ((known, expert), (sampled, 1 - expert)):
+            for i in indices:
+                mass[i] = total * fraction / len(indices)

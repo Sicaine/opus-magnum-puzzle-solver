@@ -1,4 +1,5 @@
 """Run after rebuilding the om extension."""
+import json
 import unittest
 import om
 import torch
@@ -12,6 +13,16 @@ class LayoutRankTest(unittest.TestCase):
         self.lib.add_generated(7, 24)
         self.names = pickup_layouts(self.lib, "g7-1", 8, 77)
         self.assertGreater(len(self.names), 1)
+
+    def test_blank_assembly_boards(self):
+        names = [name for i in range(1, 25) for name in self.lib.assembly_layouts(f"g7-{i}", 4, 17)]
+        self.assertTrue(names)
+        for name in names:
+            arms = json.loads(self.lib.task_json(name))["layout"]["arms"]
+            self.assertGreater(len(arms), 1)
+            for arm in arms:
+                self.assertFalse(arm.get("tape"))
+                self.assertFalse(arm.get("start"))
 
     def test_features_preserve_batch_order(self):
         x = features(self.lib, self.names)

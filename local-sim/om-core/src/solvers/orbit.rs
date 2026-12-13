@@ -12,6 +12,7 @@ pub struct Orbit {
     v2: bool,
     products: Vec<Vec<Vec<Cell>>>,
     relocated: u64,
+    assembly: Option<assembly::Assembly>,
 }
 
 fn turn(delta: i32, period: i32) -> String {
@@ -32,6 +33,7 @@ impl Orbit {
             v2: false,
             products: vec![],
             relocated: 0,
+            assembly: None,
         }
     }
 
@@ -54,7 +56,20 @@ impl Orbit {
         }
     }
 
+    pub fn multi(p: &Puzzle, seed: u32) -> Self {
+        let mut s = Self::adaptive(p, seed);
+        s.assembly = assembly::Assembly::new(&s.base, seed);
+        s
+    }
+
     fn work(&mut self) {
+        if let Some(a) = &mut self.assembly {
+            if a.attempts < 12000 {
+                for _ in 0..32 {
+                    a.probe(&mut self.base);
+                }
+            }
+        }
         self.layouts += 1;
         let b = &mut self.base;
         let k = self.layouts % 10;
@@ -309,7 +324,7 @@ impl Solver for Orbit {
         &mut self.base
     }
     fn progress(&self) -> serde_json::Value {
-        serde_json::json!({"layouts":self.layouts,"expansions":self.expanded,"evals":self.base.evals,"relocated":self.relocated})
+        serde_json::json!({"layouts":self.layouts,"expansions":self.expanded,"evals":self.base.evals,"relocated":self.relocated,"multiAttempts":self.assembly.as_ref().map_or(0,|a|a.attempts),"multiVerified":self.assembly.as_ref().map_or(0,|a|a.verified)})
     }
 }
 

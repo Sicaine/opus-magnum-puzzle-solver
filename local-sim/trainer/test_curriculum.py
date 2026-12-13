@@ -1,5 +1,5 @@
 import unittest
-from oml.curriculum import training_tasks, weights
+from oml.curriculum import balance_programs, training_tasks, weights
 
 
 class CurriculumTest(unittest.TestCase):
@@ -7,6 +7,12 @@ class CurriculumTest(unittest.TestCase):
         registry = {"lbdemo:x": "lb:x", "lbdemo:y": "lb:y", "solver:7": "g7-1", "layout:1": "g1-1"}
         self.assertEqual(training_tasks(registry, ["g1-1"], ["lb:x"]),
                          {"lbdemo:x": "lb:x", "layout:1": "g1-1"})
+
+    def test_mixed_programs(self):
+        names = ["solver:g", "layout:g", "design:g", "layout:r", "result:x", "lbdemo:y", "layout:y"]
+        mass = [2., 2., 3., 1., 0., 1., 1.]
+        balance_programs(names, ["gen", "gen", "gen", "rich", None, "lb", "lb"], mass, .75)
+        self.assertEqual(mass, [3., 1., 3., 1., 0., 1.5, .5])
 
     def test_mass(self):
         ids = {"lbdemo:x": "lb:x", "solver:1": "g1", "layout:1": "g1", "layout:2": "g2"}
