@@ -144,7 +144,7 @@ impl Pool {
         let on: Vec<String> = cfg.lineup.iter().filter(|r| *cfg.enabled.get(*r).unwrap_or(&true)).cloned().collect();
         let mut keys: Vec<JobKey> = vec![];
         // polymers are for the Pipeline runner alone
-        let supported = |rid: &str, pid: &str| ps.get(pid).map_or(false, |p| if rid.starts_with("pipeline") { om_core::solvers::pipeline::analysis(p).supported } else if rid == "orbit@5" || rid.starts_with("foundry") || rid.starts_with("repair") { om_core::solvers::pipeline::analysis(p).supported || om_core::solvers::pipeline::analysis_finite(p).supported } else { om_core::analyze_cached(p).supported });
+        let supported = |rid: &str, pid: &str| ps.get(pid).map_or(false, |p| if rid.starts_with("pipeline") { om_core::solvers::pipeline::analysis(p).supported } else if matches!(rid, "orbit@5" | "orbit@6") || rid.starts_with("foundry") || rid.starts_with("repair") { om_core::solvers::pipeline::analysis(p).supported || om_core::solvers::pipeline::analysis_finite(p).supported } else { om_core::analyze_cached(p).supported });
         match cfg.mode {
             Mode::Focus => {
                 let on: Vec<&String> = on.iter().filter(|r| supported(r, &cfg.focus)).collect();

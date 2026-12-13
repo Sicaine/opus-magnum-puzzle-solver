@@ -26,6 +26,7 @@ pub fn settings_schema() -> Value {
       { "group": "imitation", "key": "target_accuracy", "label": "Finish at instruction accuracy", "type": "number", "min": 0.1, "max": 0.99, "step": 0.01, "live": true },
       { "group": "imitation", "key": "auto_advance", "label": "Advance to self-play when finished", "type": "bool", "live": true },
       { "group": "selfplay", "key": "lookaheads", "label": "Look-aheads per move", "type": "integer", "min": 4, "max": 256, "step": 4, "live": true },
+      { "group": "selfplay", "key": "adaptive_search", "label": "Finish high-confidence program moves at half budget (experimental)", "type": "bool", "live": true },
       { "group": "selfplay", "key": "auto_lookaheads", "label": "Auto look-aheads: raise them when progress stalls", "type": "bool", "live": true },
       { "group": "selfplay", "key": "lookaheads_max", "label": "Auto look-aheads: maximum", "type": "integer", "min": 4, "max": 256, "step": 4, "live": true },
       { "group": "selfplay", "key": "macro_lookaheads", "label": "Macro look-ahead limit", "type": "integer", "min": 4, "max": 256, "step": 4, "live": true },
@@ -59,7 +60,7 @@ pub fn settings_schema() -> Value {
 pub fn default_settings() -> Value {
     json!({
       "imitation": { "mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": true },
-      "selfplay": { "lookaheads": 16, "auto_lookaheads": true, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 1000, "reuse_limit": 8, "success_priority": 0.0, "macro_lookaheads": 8, "rollback": false, "eval_every": 3, "auto_pause": true, "plateau_steps": 20000, "fresh_layouts": true, "layout_scorer": true },
+      "selfplay": { "lookaheads": 16, "adaptive_search": false, "auto_lookaheads": true, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": true, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 1000, "reuse_limit": 8, "success_priority": 0.0, "macro_lookaheads": 8, "rollback": false, "eval_every": 3, "auto_pause": true, "plateau_steps": 20000, "fresh_layouts": true, "layout_scorer": true },
       "common": { "model": "small (7M)", "teacher": false, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 6000000 },
       "jobs": { "hindsight_job": true, "eval_job": true }
     })

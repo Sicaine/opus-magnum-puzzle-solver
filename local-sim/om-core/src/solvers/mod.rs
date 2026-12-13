@@ -15,6 +15,7 @@ pub mod foundry;
 pub mod repair;
 pub mod orbit;
 pub mod orbit5;
+pub mod orbit6;
 pub mod guide;
 pub mod assembly;
 
@@ -104,6 +105,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("orbit@3", "Orbit v3: place the final output at a completed molecule and replay"),
     ("orbit@4", "Orbit v4: parallel assembly with a carrier and feeder arms"),
     ("orbit@5", "Orbit v5: learned compact and factory planning with exact retiming"),
+    ("orbit@6", "Orbit v6: joint gripper selection, return paths and handoff timing"),
     ("planner@1", "Planner v1: uniform random hub layouts + A* over cyclic programs"),
     ("planner@2", "Planner v2: learned hub layouts + A*"),
     ("planner@3", "Planner v3: v2 + tracks (up to three rings of stations), deeper search"),
@@ -127,6 +129,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
 ];
 pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> {
     Some(match key {
+        "orbit@6" => Box::new(orbit6::Orbit6::new(p, seed)),
         "orbit@5" => Box::new(orbit5::Orbit5::new(p, seed)),
         "orbit@1" => Box::new(orbit::Orbit::new(p, seed)),
         "orbit@2" => Box::new(orbit::Orbit::optimized(p, seed)),

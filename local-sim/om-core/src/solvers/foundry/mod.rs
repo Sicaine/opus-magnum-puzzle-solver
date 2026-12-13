@@ -95,10 +95,14 @@ impl Foundry {
     /// Compact solutions are local simulator winners. Feed them immediately,
     /// even while external construction seeds would still be held.
     pub(super) fn compact_seed(&mut self, best: &Best) {
-        if !retime::permitted(&self.base.p, &best.sol) { return; }
-        self.base.record(&best.sol, best.score, &format!("Orbit v5 compact: {}", best.how));
-        self.evo.seed(&best.sol);
-        self.enqueue(best.sol.clone(), best.score.sum, "compact");
+        self.orbit_seed(&best.sol, best.score, &format!("Orbit v5 compact: {}", best.how));
+    }
+
+    pub(super) fn orbit_seed(&mut self, sol: &Solution, score: Score, how: &str) {
+        if !retime::permitted(&self.base.p, sol) { return; }
+        self.base.record(sol, score, how);
+        self.evo.seed(sol);
+        self.enqueue(sol.clone(), score.sum, "compact");
     }
 
     /// Keep a machine if the puzzle allows its parts and instructions and it beats the best.

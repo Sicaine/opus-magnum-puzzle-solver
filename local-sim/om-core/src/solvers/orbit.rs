@@ -15,7 +15,7 @@ pub struct Orbit {
     assembly: Option<assembly::Assembly>,
 }
 
-fn turn(delta: i32, period: i32) -> String {
+pub(super) fn turn(delta: i32, period: i32) -> String {
     let n = delta.rem_euclid(period);
     if n * 2 <= period {
         "a".repeat(n as usize)

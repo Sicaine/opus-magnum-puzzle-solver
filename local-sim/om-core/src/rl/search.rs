@@ -20,10 +20,12 @@ pub struct SearchCfg {
     pub c_scale: f32,
     /// greedy evaluation: no Gumbel noise
     pub greedy: bool,
+    /// Allow a confident instruction search to finish at half budget.
+    pub adaptive: bool,
     /// objective weights (cost, cycles, area)
     pub obj: [f32; 3],
 }
-impl Default for SearchCfg { fn default() -> Self { SearchCfg { sims: 32, max_k: 8, c_visit: 50.0, c_scale: 1.0, greedy: false, obj: [1.0; 3] } } }
+impl Default for SearchCfg { fn default() -> Self { SearchCfg { sims: 32, max_k: 8, c_visit: 50.0, c_scale: 1.0, greedy: false, adaptive: false, obj: [1.0; 3] } } }
 
 const NONE: u32 = u32::MAX;
 
@@ -93,6 +95,7 @@ struct Tree {
     /// path of (node, action) to the leaf awaiting evaluation (empty path = root)
     waiting: Option<(Vec<(u32, usize)>, u32)>,
     finished: bool,
+    shortened: bool,
 }
 
 pub struct Decision { pub action: usize, pub policy: [f32; N_ACT], pub root_value: f32 }
@@ -103,7 +106,7 @@ impl Tree {
         // a forced move (at most one legal action) needs no search and no network call
         let forced = root.mask.iter().filter(|&&m| m).count() <= 1;
         Tree { nodes: vec![root], thr, w, g: [0.0; N_ACT], remaining: vec![], queue: VecDeque::new(), per_phase: 0, sims_done: 0,
-               waiting: if forced { None } else { Some((vec![], 0)) }, finished: forced }
+               waiting: if forced { None } else { Some((vec![], 0)) }, finished: forced, shortened: false }
     }
     fn leaf_env(&self) -> Option<&Env> { self.waiting.as_ref().map(|(_, n)| &self.nodes[*n as usize].env) }
     fn leaf_mask(&self) -> Option<[bool; N_ACT]> { self.waiting.as_ref().map(|(_, n)| self.nodes[*n as usize].mask) }
@@ -149,10 +152,28 @@ impl Tree {
         self.sims_done += 1;
     }
 
+    // Require agreement between the raw network, the improved target and
+    // the noisy winner. Never shorten an exam, layout decision or END.
+    fn settled(&self, cfg: &SearchCfg) -> bool {
+        let r = &self.nodes[0];
+        if cfg.greedy || r.env.macros.is_some() || r.env.design.is_some() || r.v <= RESIGN_VALUE
+            || self.remaining.iter().any(|&a| r.n[a] == 0) { return false; }
+        let prior = softmax_masked(&r.logits, &r.mask);
+        let Some(a) = prior.iter().position(|&x| x >= 0.98) else { return false };
+        if a == END { return false; }
+        let d = self.decision(cfg);
+        d.action == a && d.policy[a] >= 0.95
+    }
+
     /// Run simulations until a leaf needs the network or the search is over.
     fn advance(&mut self, cfg: &SearchCfg) {
         while !self.finished && self.waiting.is_none() {
             if self.sims_done >= cfg.sims { self.finished = true; break; }
+            if cfg.adaptive && cfg.sims >= 16 && self.sims_done == cfg.sims.div_ceil(2) && self.settled(cfg) {
+                self.shortened = true;
+                self.finished = true;
+                break;
+            }
             if self.queue.is_empty() {
                 // halve
                 let mut rem = self.remaining.clone();
@@ -212,6 +233,7 @@ impl Tree {
 // ---------------------------------------------------------------- self-play driver
 
 pub struct Slot {
+    shortened: usize,
     started: std::time::Instant,
     env: Env,
     // The catalog can refresh mid-game, and design moves can change env.task.
@@ -235,6 +257,7 @@ const NEVER_RESIGN: f64 = 0.1;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Finished {
+    pub shortened: usize,
     pub elapsed_ms: f64,
     pub task: String, pub outcome: Outcome, pub reward: f32, pub decisions: usize, pub threshold: f32,
     pub solution: Option<crate::sim::Solution>,
@@ -320,7 +343,7 @@ impl SelfPlay {
             self.cumulative.partition_point(|&p| p <= x).min(self.tasks.len() - 1)
         };
         let may_resign = !self.one_pass && !self.rng.chance(NEVER_RESIGN);
-        Some(Slot { started: std::time::Instant::now(), env: Env::new(self.tasks[task].clone(), self.max_len), initial: self.tasks[task].clone(), tree: None, exec: vec![], policy: Targets::default(), vals: vec![], rng: Rng::new(seed.max(1)), low: 0, may_resign, resign_at: 0 })
+        Some(Slot { shortened: 0, started: std::time::Instant::now(), env: Env::new(self.tasks[task].clone(), self.max_len), initial: self.tasks[task].clone(), tree: None, exec: vec![], policy: Targets::default(), vals: vec![], rng: Rng::new(seed.max(1)), low: 0, may_resign, resign_at: 0 })
     }
     pub fn threshold(&self, key: &str) -> f32 {
         match self.history.get(key) {
@@ -359,6 +382,7 @@ impl SelfPlay {
                     tr.advance(&cfg);
                     if !tr.finished { break; }
                     let d = tr.decision(&cfg);
+                    if tr.shortened { s.shortened += 1; }
                     s.tree = None;
                     // a macro episode keeps the action itself
                     s.exec.push(if s.env.macros.is_some() { d.action as u8 } else if d.action == END { b'!' } else { ACTIONS[d.action] });
@@ -420,7 +444,7 @@ impl SelfPlay {
                 sol = Some(s);
             }
             let root = (!self.one_pass).then(|| super::feat::root_obs(&ep.task, self.max_len));
-            self.finished.push(Finished { elapsed_ms: self.slots[si].started.elapsed().as_secs_f64() * 1000., task: key, reward: ep.value, decisions: ep.exec.len(), threshold: thr_k, outcome: o, solution: sol, top, values: vals, n_arms, root });
+            self.finished.push(Finished { shortened: self.slots[si].shortened, elapsed_ms: self.slots[si].started.elapsed().as_secs_f64() * 1000., task: key, reward: ep.value, decisions: ep.exec.len(), threshold: thr_k, outcome: o, solution: sol, top, values: vals, n_arms, root });
             self.episodes.push(ep);
             restart.push(si);
         }
