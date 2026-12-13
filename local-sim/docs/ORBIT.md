@@ -83,3 +83,51 @@ python -m oml.sample local-sim/.cache/orbit/pilot4.pt --assembly --pickup --seed
 ```
 
 The exam is selected by v4 by default, so results are conditional on what it solves and can replay within 32 cycles. The separate sampler draws new boards. With `--assembly`, the geometry comes from the assembly constructor without checking the candidate program. Task creation clears all tapes and offsets before the policy sees it. The sampler fills remaining slots using its regular layout options. Seed 71 can overlap training chemistry. Use the fixed exam for the stricter split.
+
+## Orbit v5
+
+Choose `orbit@5` in Race. The native solver includes two trained neural networks and needs no GPU or Python process. From local-sim, run
+
+```bash
+mkdir -p .cache/orbit
+cargo build --release -p om-server -p om-core --bin opus-lab --example export_orbit
+python scripts/compare-orbit.py .cache/orbit/v5 200 orbit@5 orbit@4 foundry@1 pipeline@3
+target/release/examples/export_orbit .cache/orbit/exports 250 orbit@5 'Alcohol Separation' 'Invisible Ink' 'Armor Filament'
+python scripts/verify-orbit.py .cache/orbit/exports --omsim /path/to/omsim
+```
+
+The benchmark uses a common supported set. Use the export command for polymers too. Pick a new export directory for each run. A 200 ms target is a soft budget. A factory attempt can finish well after its slice, especially for polymers. Compare wall time alongside solves and Sum.
+
+### How it works
+
+1. A small network estimates when a compact loop is likely to beat a factory. It sees reagent and product counts, sizes, bonds, cycles and required glyphs. Both routes get time on ordinary puzzles. The compact route gains a dedicated quicksilver feeder for single-metal projection. On a single ring it can reserve a bond for a second socket on the exit arc.
+2. Foundry and Pipeline handle balanced recipes, finite waste, disassembly, intermediate reactions, cyclic products, multiple outputs and polymers. A second network scores station layouts before expensive motion planning. The proposals vary piston spacing, relay handoffs, board geometry and the first product. Every fourth attempt keeps a single draw for exploration.
+3. Verified compact machines enter Foundry’s evolution archive and retiming queue immediately. Evolution tries structural changes including multi-grippers. The scheduler minimises period subject to a fixed resource and instruction order, with size caps. Replay and part permissions gate acceptance. No global optimum is guaranteed.
+
+See `compactPrior`, `compactMs`, `compact`, `construction`, `evolution` and `retime` in the runner's progress. The two neural models guide construction. The larger PyTorch action policy runs separately in training and sampling.
+
+### Training and sampling
+
+On the configured dual-GPU box, use `./start.sh --detach` from the repository root. Start a fresh imitation run in Training for a clean comparison. The 2x4090 profile preserves short v4 demonstrations and automatically tries v5 on missed generated puzzles. Long factory programs can exceed the imitation length cap. The log reports the number of replayable additions. Use `--no-factory-backfill` for a v4 comparison, or `--teacher orbit@5` to replace the first pass. The latter can take much longer on leaderboard puzzles.
+
+To use a trained action checkpoint, activate the environment and set PYTHONPATH as above. From the repository root, run
+
+```bash
+python -m oml.sample "$CHECKPOINT" --orbit --seed 71 --layouts 4 --samples 4 --out local-sim/.cache/orbit/actions
+```
+
+Use a checkpoint trained with macro demonstrations for this mode. The router divides layout slots between blank compact boards and ranked factory boards. The policy writes low-level instructions on compact layouts and selects construction moves on factory layouts. The simulator checks the result and the scheduler tries to improve it. Optional `--refine-ms 200` hands each successful solution to the native v5 solver as a seed. It cannot turn a failed policy attempt into a reported solve. The scores file keeps the original `sampled_sum`. Macro searches can be CPU intensive, so start small.
+
+### Refit the native networks
+
+From local-sim in the project environment, run
+
+```bash
+mkdir -p .cache/orbit
+cargo run --release -p om-core --example orbit_data -- 18 5 > .cache/orbit/trials.jsonl
+PYTHONPATH=trainer python -m oml.factory .cache/orbit/trials.jsonl .cache/orbit/candidate.json
+```
+
+The arguments are generated seed count and worker count. Each puzzle gets a timed v4 trial and up to 12 independent factory layouts. Exact chemistry from generated seeds 7, 37, 83, 71, 10007 and 20007 is excluded. A stable puzzle-ID split holds out whole puzzles. The route label is one if the compact trial wins or ties the best successful factory. A successful layout scores best factory Sum divided by its own Sum. Failed builds score zero. Empty layout proposals are skipped. The validation report compares the predicted first choice with the expected score of a uniform draw on puzzles with multiple proposals and at least one success.
+
+The included weights used the first 300 completed puzzle rows from an 18-seed, five-worker run. Parallel completion order and timed search vary. Keep the JSONL to reproduce an exact fit. To deploy a replacement, copy the candidate JSON to `om-core/src/solvers/factory.json`, rebuild the server and Python extension, and repeat the paired benchmarks.

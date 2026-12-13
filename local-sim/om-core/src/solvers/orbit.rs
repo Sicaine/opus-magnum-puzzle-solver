@@ -62,6 +62,12 @@ impl Orbit {
         s
     }
 
+    pub(super) fn extended(p: &Puzzle, seed: u32) -> Self {
+        let mut s = Self::adaptive(p, seed);
+        s.assembly = assembly::Assembly::extended(&s.base, seed);
+        s
+    }
+
     fn work(&mut self) {
         if let Some(a) = &mut self.assembly {
             if a.attempts < 12000 {

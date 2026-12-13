@@ -1,4 +1,4 @@
-"""Generate and validate complete programs on sampled layouts without a classical solver."""
+"""Sample programs on blank boards, with optional Orbit scheduling and refinement."""
 import argparse
 import json
 from pathlib import Path
@@ -41,6 +41,18 @@ def pickup_layouts(lib, pid, count, seed):
     return names
 
 
+def factory_tasks(lib, pid, count, seed):
+    """Split a fixed board budget between construction macros and raw instructions."""
+    pool = lib.add_macro_tasks([pid], min(32, count * 2), max(1, seed), 1)
+    compact, scores = lib.factory_scores(pid, pool)
+    slots = round((1 - compact) * count)
+    if count > 1:
+        slots = min(count - 1, max(1, slots))
+    ranked = sorted(zip(scores, pool), reverse=True)
+    lib.drop_tasks([name for _, name in ranked[slots:]])
+    return [name for _, name in ranked[:slots]]
+
+
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -50,6 +62,8 @@ def main():
     parser.add_argument("--limit", type=int, default=24)
     parser.add_argument("--samples", type=int, default=32)
     parser.add_argument("--layouts", type=int, default=16)
+    parser.add_argument("--refine-ms", type=int, default=0, help="give orbit@5 each sampled winner as a seed for this many ms")
+    parser.add_argument("--orbit", action="store_true", help="use v5 routing, ranked factory macros, assembly and retiming")
     parser.add_argument("--assembly", action="store_true", help="prefer blank multi-arm assembly proposals, then fill remaining slots normally")
     parser.add_argument("--pickup", action="store_true", help="prefer short fixed arms starting at an input")
     parser.add_argument("--ranker", help="optional layout_rank checkpoint for pickup candidates")
@@ -57,13 +71,18 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
+    if args.refine_ms < 0 or (args.refine_ms and not args.orbit):
+        parser.error("--refine-ms requires --orbit and a nonnegative budget")
+    if args.orbit:
+        args.assembly = args.pickup = True
     torch.set_num_threads(2)
     lib = om.Library()
     if args.leaderboard:
         lib.load_leaderboard(args.leaderboard)
     else:
         lib.add_generated(args.seed, 24)
-    puzzles = [p for p in json.loads(lib.puzzles_json()) if p["supported"]][:args.limit]
+    puzzles = [p for p in json.loads(lib.puzzles_json())
+               if p["supported"] or (args.orbit and "polymer" in p["reason"].lower())][:args.limit]
     c = json.loads(om.constants())
     d = torch.load(args.checkpoint, weights_only=True, map_location="cpu")
     net = Net(c["slot_vocab"], c["n_act"], d["size"]).to(args.device).eval()
@@ -79,9 +98,16 @@ def main():
         ranker = load(args.ranker)
     tasks = []
     for i, p in enumerate(puzzles):
-        proposals = lib.assembly_layouts(p["id"], args.layouts, args.seed + i) if args.assembly else []
+        factories = factory_tasks(lib, p["id"], args.layouts, args.seed + i) if args.orbit else []
+        tasks.extend(factories)
+        if not p["supported"]:
+            continue  # polymers use construction macros only
+        slots = args.layouts - len(factories)
+        if not slots:
+            continue
+        proposals = lib.assembly_layouts(p["id"], slots, args.seed + i) if args.assembly else []
         tasks.extend(proposals)
-        remaining = args.layouts - len(proposals)
+        remaining = slots - len(proposals)
         if not remaining:
             continue
         if args.pickup:
@@ -112,7 +138,19 @@ def main():
     args.out.mkdir(exist_ok=True, parents=True)
     for pid, row in best.items():
         raw = json.dumps(row["solution"])
-        assert json.loads(lib.evaluate(pid, raw))["ok"]
+        if args.orbit:
+            row["sampled_sum"] = row["sum"]
+            timed = lib.retime_best(pid, raw)
+            if timed and (candidate := json.loads(timed))["sum"] < row["sum"]:
+                row.update(candidate)
+                raw = json.dumps(row["solution"])
+            if args.refine_ms:
+                result = lib.solve(pid, "orbit@5", args.refine_ms, args.seed, [raw])
+                if result and (refined := json.loads(result))["sum"] < row["sum"]:
+                    row.update(sum=refined["sum"], solution=refined["solution"], refined_by=refined["how"])
+                    raw = json.dumps(row["solution"])
+        if not json.loads(lib.evaluate(pid, raw))["ok"]:
+            raise RuntimeError(f"replay failed for {pid}")
         name = "".join(ch if ch.isalnum() or ch == "-" else "_" for ch in pid)
         (args.out / (name + ".solution")).write_bytes(lib.solution_file(pid, raw, "Sampled policy"))
     (args.out / "scores.json").write_text(json.dumps(best, indent=2))

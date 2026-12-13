@@ -887,6 +887,9 @@ pub struct Pipeline { /// carries and cycles by purpose, of the last machine rec
     pub tight: bool, /// buffers next to the bonders (`foundry`)
     pub near: bool, /// a second piston for the supply on some attempts (needs `near`), and a retimer for what is built
     pub supply: bool, /// for measuring: 1 every attempt with the low supply arm, 2 with the feeder
+    pub(crate) guide: bool,
+    pub(crate) proposal: Option<Vec<f32>>,
+    pub(crate) collect: bool,
     pub force: u8, pub retime: Option<fn(&Puzzle, &Solution) -> Option<(Solution, Score)>> }
 impl Pipeline {
     /// `zone`: hexes of track per piston, 0 for one piston on the whole track.
@@ -895,8 +898,21 @@ impl Pipeline {
     pub fn with_analysis(p: &Puzzle, seed: u32, zone: i32, an: Analysis) -> Pipeline {
         let mut base = Base::new(p, seed);
         base.an = an;
-        Pipeline { spent: Default::default(), base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0, zone, tight: false, near: false, supply: false, force: 0, retime: None }
+        Pipeline { guide: false, proposal: None, collect: false, spent: Default::default(), base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0, zone, tight: false, near: false, supply: false, force: 0, retime: None }
     }
+    /// One independent supervised example, including failed builds.
+    pub fn label(p: &Puzzle, an: &Analysis, seed: u32, zone: i32, mode: u8) -> Option<(Vec<f32>,Option<Best>)> {
+        let mut pipe = Self::with_analysis(p,seed,zone,an.clone());
+        pipe.collect = true;
+        pipe.near = true;
+        pipe.supply = true;
+        pipe.force = mode;
+        pipe.tight = true;
+        pipe.tries = (seed % 4) as u64;
+        pipe.attempt();
+        Some((pipe.proposal?,pipe.base.best))
+    }
+
     fn attempt(&mut self) {
         self.tries += 1;
         let (p, an) = (self.base.p.clone(), self.base.an.clone());
@@ -910,14 +926,40 @@ impl Pipeline {
         // which supply arms: low, feeder or both, in turn
         let mode: u8 = if !supply { 0 } else if self.force > 0 { self.force } else { [3, 1, 2][((t / 10) % 3) as usize] };
         let feeder = mode >= 2;
-        let Some((mut sol, buffers, fragments, hand)) = lay_out(&p, &an, &mut self.base.rng, self.store, self.zone, if self.tight && t % 2 == 0 { 0 } else { 1 }, near, mode) else { *self.fails.entry("layout").or_default() += 1; return };
+        let gap = if self.tight && t % 2 == 0 { 0 } else { 1 };
+        let mut first_output = 0;
+        self.proposal = None;
+        let layout = if self.collect || self.guide {
+            // Periodic unranked draws keep unusual geometries in the search.
+            let count = if self.guide && t % 4 != 0 { 5 } else { 1 };
+            let mut best = None;
+            let mut high = f32::NEG_INFINITY;
+            for k in 0..count {
+                let zone = if k == 0 { self.zone } else { [0, 8, 16, 24][k-1] };
+                let Some(candidate) = lay_out(&p, &an, &mut self.base.rng, self.store, zone, gap, near, mode) else { continue };
+                if candidate.0.outputs.is_empty() { continue; }
+                let first = self.base.rng.int(candidate.0.outputs.len());
+                let x = super::guide::geometry(&candidate.0, first);
+                let score = super::guide::rank(&p, &an, &x);
+                if score > high {
+                    first_output = first;
+                    high = score;
+                    self.proposal = Some(x);
+                    best = Some(candidate);
+                }
+            }
+            best
+        } else {
+            lay_out(&p, &an, &mut self.base.rng, self.store, self.zone, gap, near, mode)
+        };
+        let Some((mut sol, buffers, fragments, hand)) = layout else { *self.fails.entry("layout").or_default() += 1; return };
         let Some(mut plant) = Plant::new(&p, &an, &sol, buffers, fragments, hand) else { *self.fails.entry("compile").or_default() += 1; return };
         plant.lazy = near && t % 4 < 2;
         // supply arms first, the lowest first; the assembly arm (index 0) last
         if supply { plant.order.reverse(); }
         let (mut rng, target) = (crate::geom::Rng::new(self.base.rng.int(1 << 30) as u32 + 1), self.base.target);
         let wanted = an.recipe.as_ref().map_or(vec![1; p.products.len()], |r| r.product_counts.clone());
-        let order: Vec<usize> = (0..plant.rt.outputs.len()).flat_map(|o| vec![o; wanted.get(plant.rt.outputs[o].idx).copied().unwrap_or(1).max(1) as usize]).collect();
+        let order: Vec<usize> = (first_output..plant.rt.outputs.len()).chain(0..first_output).flat_map(|o| vec![o; wanted.get(plant.rt.outputs[o].idx).copied().unwrap_or(1).max(1) as usize]).collect();
         let finished = |pl: &Plant| pl.st.done || pl.st.out_count.iter().all(|&c| c >= target);
         let start = plant.st.clone();
         let mut first = true;
