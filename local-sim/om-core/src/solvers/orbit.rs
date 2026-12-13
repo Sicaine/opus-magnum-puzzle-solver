@@ -10,6 +10,8 @@ pub struct Orbit {
     layouts: u64,
     expanded: u64,
     v2: bool,
+    products: Vec<Vec<Vec<Cell>>>,
+    relocated: u64,
 }
 
 fn turn(delta: i32, period: i32) -> String {
@@ -28,6 +30,8 @@ impl Orbit {
             layouts: 0,
             expanded: 0,
             v2: false,
+            products: vec![],
+            relocated: 0,
         }
     }
 
@@ -35,6 +39,18 @@ impl Orbit {
         Self {
             v2: true,
             ..Self::new(p, seed)
+        }
+    }
+
+    pub fn adaptive(p: &Puzzle, seed: u32) -> Self {
+        let products = p
+            .products
+            .iter()
+            .map(|m| (0..6).map(|r| place_molecule(m, 0, 0, r)).collect())
+            .collect();
+        Self {
+            products,
+            ..Self::optimized(p, seed)
         }
     }
 
@@ -128,7 +144,21 @@ impl Orbit {
                 if self.v2 && dominated {
                     continue;
                 }
-                if mask == ctx.full && !a.grabbing {
+                // Instead of insisting on the randomly placed last output,
+                // look for an exact, unheld copy after a release. Intermediate
+                // states still use the original layout. Full replay below is
+                // essential because the new output may fire on an earlier cycle.
+                let missing = ctx.full & !mask;
+                let alternate =
+                    if !self.products.is_empty() && seq == "r" && missing.count_ones() == 1 {
+                        let i = missing.trailing_zeros() as usize;
+                        let idx = ctx.rt.outputs[i].idx;
+                        find_output(&next, idx, &self.products[idx], &ctx.rt.footprint)
+                            .map(|o| (i, o))
+                    } else {
+                        None
+                    };
+                if (mask == ctx.full || alternate.is_some()) && !a.grabbing {
                     let mut reset = turn(initial - a.rot, period);
                     for (n, pos, neg) in [
                         (arm.len - a.len, "w", "s"),
@@ -140,15 +170,31 @@ impl Orbit {
                     }
                     sol.arms[0].rot = mod6(initial);
                     sol.arms[0].tape = tape.clone() + &reset;
+                    let original =
+                        alternate.map(|(i, o)| (i, std::mem::replace(&mut sol.outputs[i], o)));
                     if let Some(score) = b.eval(&sol).score {
+                        if original.is_some() {
+                            self.relocated += 1;
+                        }
                         if self.v2 {
-                            if b.record(&sol, score, "orbit v2") {
+                            if b.record(
+                                &sol,
+                                score,
+                                if self.products.is_empty() {
+                                    "orbit v2"
+                                } else {
+                                    "orbit v3"
+                                },
+                            ) {
                                 polish(b, sol);
                             }
                         } else {
                             b.record(&sol, score, "orbit");
                         }
                         return;
+                    }
+                    if let Some((i, o)) = original {
+                        sol.outputs[i] = o;
                     }
                 }
                 if dominated {
@@ -161,6 +207,43 @@ impl Orbit {
             }
         }
     }
+}
+
+// Match all atom labels and oriented bonds, including triplex colours.
+// The footprint excludes occupied stations from consideration. Existing
+// outputs are conservatively reserved too, even the one being replaced.
+fn find_output(
+    st: &State,
+    idx: usize,
+    rotations: &[Vec<Cell>],
+    footprint: &[u32],
+) -> Option<IoPart> {
+    for (rot, cells) in rotations.iter().enumerate() {
+        let first = cells.first()?;
+        for (_, a) in st.alive_atoms() {
+            if a.g != 0 || (a.el, a.b, a.t) != (first.el, first.b, first.t) {
+                continue;
+            }
+            let (u, v) = (a.u - first.u, a.v - first.v);
+            if cells.iter().all(|c| {
+                let (x, y) = (u + c.u, v + c.v);
+                st.at(x, y).is_some_and(|id| {
+                    let atom = st.atoms[id as usize];
+                    atom.g == 0
+                        && (atom.el, atom.b, atom.t) == (c.el, c.b, c.t)
+                        && !footprint.contains(&crate::geom::hex_key(x, y))
+                })
+            }) {
+                return Some(IoPart {
+                    idx,
+                    u,
+                    v,
+                    rot: rot as i32,
+                });
+            }
+        }
+    }
+    None
 }
 
 // While empty, grippers can exchange places. Rewrite each uninterrupted
@@ -226,7 +309,7 @@ impl Solver for Orbit {
         &mut self.base
     }
     fn progress(&self) -> serde_json::Value {
-        serde_json::json!({"layouts":self.layouts,"expansions":self.expanded,"evals":self.base.evals})
+        serde_json::json!({"layouts":self.layouts,"expansions":self.expanded,"evals":self.base.evals,"relocated":self.relocated})
     }
 }
 
@@ -245,6 +328,23 @@ mod tests {
         assert_eq!(compact("faaaraaa", 3), "faaar");
         assert_eq!(compact("fddraafard", 2), "fddrfara");
         assert_eq!(compact("fardd", 6), "fardd");
+    }
+    #[test]
+    fn relocated_outputs_replay() {
+        let p = crate::gen::generate_puzzles(7, 24).remove(0);
+        let mut s = Orbit::adaptive(&p, 12345);
+        for _ in 0..500 {
+            s.work();
+            if s.relocated > 0 {
+                let b = s.base.best.as_ref().unwrap();
+                assert_eq!(
+                    evaluate(&p, &b.sol, EvalOpts::default()).score.unwrap().sum,
+                    b.score.sum
+                );
+                return;
+            }
+        }
+        panic!("no verified relocation");
     }
     #[test]
     fn replays_generated_solution() {

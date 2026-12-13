@@ -281,6 +281,23 @@ impl Library {
         let t = g.tasks.get(name).ok_or_else(|| PyKeyError::new_err(name.to_string()))?;
         Ok(json!({ "puzzle": t.key, "arms": t.rt.arms.len(), "layout": t.layout }).to_string())
     }
+    /// Fixed-budget layout labels. None is a search miss, never a proof of impossibility.
+    fn probe_layouts(&self, py: Python<'_>, names: Vec<String>, budget: u64) -> PyResult<Vec<Option<u32>>> {
+        let tasks = {
+            let g = self.inner.read().unwrap();
+            names.iter().map(|n| g.tasks.get(n).cloned().ok_or_else(|| PyKeyError::new_err(n.clone())))
+                .collect::<PyResult<Vec<_>>>()?
+        };
+        if tasks.iter().any(|t| t.rt.arms.len() != 1) {
+            return Err(err("layout probes require exactly one arm"));
+        }
+        Ok(py.allow_threads(|| tasks.iter().map(|task| {
+            let mut sol = task.layout.clone();
+            let (tape, _) = om_core::solvers::planner::plan_cycle(&task.puzzle, &sol, budget, 1.6, 32);
+            sol.arms[0].tape = tape?;
+            evaluate(&task.puzzle, &sol, EvalOpts::default()).score.map(|s| s.sum)
+        }).collect()))
+    }
     /// Evaluate a solution (JSON) on a puzzle; returns the result as JSON.
     fn evaluate(&self, puzzle_id: &str, solution_json: &str) -> PyResult<String> {
         let g = self.inner.read().unwrap();
