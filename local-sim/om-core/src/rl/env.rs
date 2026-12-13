@@ -151,11 +151,12 @@ impl Env {
         }
     }
 
-    /// Legal-action mask: useful, and the cycle simulates without error given the choices of the
-    /// arms already decided and no-ops for the arms still to decide.
     /// The decision level of a macro episode (0 atom, 1 cell, 2 turn), 0 otherwise.
     pub fn macro_level(&self) -> usize { self.macros.as_ref().map_or(0, |m| m.level as usize) }
 
+    /// Try idle suffixes and simultaneous releases. A carrier can pivot in the
+    /// same cycle that its feeder lets go. Recheck idle after a partial move
+    /// so the feeder cannot ignore a required release.
     pub fn legal_mask(&self) -> [bool; N_ACT] {
         if let Some(d) = &self.design { let mut m = [false; N_ACT]; for x in &mut m[..d.offers.len().min(END)] { *x = true; } return m; }
         if self.macros.is_some() { return self.macro_mask(); }
@@ -165,12 +166,28 @@ impl Env {
         let mut ov = Vec::with_capacity(n);
         for a in 0..N_INS {
             if !self.useful(a) { continue; }
-            if a == END || a == 0 { m[a] = true; continue; }
+            if a == END || (a == 0 && self.k == 0) { m[a] = true; continue; }
             ov.clear(); ov.extend_from_slice(&self.pending); ov.push(ACTIONS[a]); ov.resize(n, b'O');
             let mut s2 = self.st.search_clone();
             s2.step(&self.task.rt, Some(&ov));
             m[a] = s2.err.is_none();
+            if !m[a] {
+                let mut changed = false;
+                for (i, c) in ov.iter_mut().enumerate().skip(self.k + 1) {
+                    if self.st.arms[i].grabbing && !self.task.rt.arms[i].kind.wheel() {
+                        *c = b'r';
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let mut released = self.st.search_clone();
+                    released.step(&self.task.rt, Some(&ov));
+                    m[a] = released.err.is_none();
+                }
+            }
         }
+        // A doomed cycle (e.g. passive collision) must still terminate.
+        if !m.iter().any(|&x| x) { m[0] = true; }
         m
     }
 

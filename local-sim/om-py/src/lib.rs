@@ -135,6 +135,19 @@ impl Library {
         let mut g = self.inner.write().unwrap();
         Ok(add_layouts(&mut g, puzzle_id, made))
     }
+    /// Draw geometric assembly proposals without testing a program. Task::new
+    /// clears every tape and start offset before compiling the board.
+    fn assembly_layouts(&self, py: Python<'_>, puzzle_id: &str, n: usize, seed: u32) -> PyResult<Vec<String>> {
+        let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let made = py.allow_threads(|| {
+            let b = om_core::solvers::Base::new(&p, seed);
+            let Some(mut generator) = om_core::solvers::assembly::Assembly::new(&b, seed) else { return vec![] };
+            (0..n.saturating_mul(128)).filter_map(|_| {
+                Task::new(&p.id, p.clone(), generator.candidate(&b)?).ok()
+            }).take(n).collect()
+        });
+        Ok(add_layouts(&mut self.inner.write().unwrap(), puzzle_id, made))
+    }
     /// Tasks whose episodes design their own layout, `per` seeds for each puzzle that has a recipe.
     fn add_design_tasks(&self, puzzle_ids: Vec<String>, per: u32, seed: u32) -> PyResult<Vec<String>> {
         let mut g = self.inner.write().unwrap();
@@ -640,7 +653,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 

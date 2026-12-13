@@ -35,6 +35,7 @@ import torch.nn.functional as F
 import om
 
 from .client import Client
+from .curriculum import balance_programs
 from .data import batch_tensors, is_holdout_lb, obs_tensors, root_tensors
 from .demos import RUNNERS
 from .model import F_QUERY, SIZES, T_ARM, Net, losses, n_params, padding_error
@@ -253,7 +254,7 @@ class Trainer:
         self.lb_files = {"lb:" + x["id"]: x["file"] for x in json.loads(lb_json.read_text())} if lb_json.exists() else {}
         for s in sorted(set(range(1, (a.gen_seeds or prof.get("gen_seeds", 40)) + 1)) | {EVAL_GEN_SEED}):
             lib.add_generated(s, 24)
-        lib.add_rich(RICH_SEED, RICH_PUZZLES)
+        lib.add_rich(RICH_SEED, 64 if a.profile == "cpu-smoke" else RICH_PUZZLES)
         self.puzzles = {p["id"]: p for p in json.loads(lib.puzzles_json())}
         lb_ids = sorted(i for i in self.puzzles if i.startswith("lb:"))
         self.holdout_lb = [i for i in lb_ids if is_holdout_lb(i)]
@@ -261,12 +262,21 @@ class Trainer:
         eval_gen = [f"g{EVAL_GEN_SEED}-{i}" for i in range(1, 25)][: prof.get("eval_gen", 24)]
         self.eval_gen = [i for i in eval_gen if i in self.puzzles]
         self.holdout_gen = [i for i in self.puzzles if i.startswith(f"g{EVAL_GEN_SEED}-")]
+        # A new generator seed can reproduce the exact race chemistry.
+        def chemistry(pid):
+            puzzle = json.loads(lib.puzzle_json(pid))
+            return json.dumps([puzzle["reagents"], puzzle["products"]], sort_keys=True)
+
+        reserved = {chemistry(pid) for pid in self.holdout_gen}
+        self.holdout_gen = [pid for pid in self.puzzles if pid.startswith("g") and chemistry(pid) in reserved]
         self.train_gen = [i for i, p in self.puzzles.items() if i.startswith("g") and i not in self.holdout_gen and p["supported"]]
         rich = [i for i in self.puzzles if i.startswith(f"r{RICH_SEED}-")]
         self.holdout_rich = [i for i in rich if int(i.rsplit("-", 1)[1]) % RICH_HOLDOUT_EVERY == 0]
         self.train_rich = sorted(set(rich) - set(self.holdout_rich))
         self.log(f"puzzles: {n_lb} leaderboard ({len(self.holdout_lb)} held out), {len(self.train_gen)} generated for training, {len(self.eval_gen)} generated for evaluation, {len(self.train_rich)} rich for training, {len(self.holdout_rich)} held out")
 
+        excluded = self.holdout_gen + self.holdout_lb + self.holdout_rich
+        blocked = set(excluded)
         cap = int(self.settings["common"]["replay_buffer"])
         self.replay = om.Replay(cap)
         self.heldout = om.Replay(400_000)
@@ -280,7 +290,7 @@ class Trainer:
         results = Path(a.results or REPO / "local-sim" / "opus-lab-results.json")
         if results.exists():
             try:
-                keep = [e for e in json.loads(results.read_text()) if e.get("pid") in self.puzzles and e.get("pid") not in self.holdout_gen and e.get("pid") not in self.holdout_lb]
+                keep = [e for e in json.loads(results.read_text()) if e.get("pid") in self.puzzles and e.get("pid") not in blocked]
                 tmp = self.out / "results-train.json"
                 tmp.write_text(json.dumps(keep))
                 self.log(f"solver results: {self.replay.add_results(lib, str(tmp), a.max_len)}")
@@ -288,10 +298,18 @@ class Trainer:
                 self.log(f"could not read {results}: {e}")
         demos = Path(a.solver_demos or self.out / "solver-demos.jsonl")
         if demos.exists():
-            self.log(f"solver demonstrations: {self.replay.add_solver_file(lib, str(demos), self.holdout_lb + self.holdout_gen, a.max_len)}")
+            self.log(f"solver demonstrations: {self.replay.add_solver_file(lib, str(demos), excluded, a.max_len)}")
         rich_demos = demos.with_name("rich-demos.jsonl")
         if rich_demos.exists():
-            self.log(f"rich demonstrations: {self.replay.add_solver_file(lib, str(rich_demos), self.holdout_rich, a.max_len)}")
+            self.log(f"rich demonstrations: {self.replay.add_solver_file(lib, str(rich_demos), excluded, a.max_len)}")
+        if a.teacher_ms:
+            ids = sorted(self.train_gen + [pid for pid in self.train_lb if self.puzzles[pid]["supported"]])
+            t = now()
+            before = len(self.replay)
+            sums = json.loads(self.replay.add_solver_runs(lib, ids, a.teacher, a.teacher_ms, self.threads, a.max_len))
+            multi = sum(json.loads(lib.task_json("solver:" + pid))["arms"] > 1 for pid in sums)
+            self.log(f"{a.teacher} teacher: {len(sums)}/{len(ids)} programs ({multi} multi-arm), "
+                     f"{len(self.replay)-before} decisions in {now()-t:.1f}s")
         n0 = a.hindsight_init if a.hindsight_init is not None else prof.get("hindsight_init", 20000)
         if n0:
             t = now()
@@ -315,7 +333,8 @@ class Trainer:
         t_m = now()
         self.macro_tasks = lib.add_macro_tasks(self.train_rich, MACRO_SEEDS, 1, self.threads)
         # Pipeline's builds as demonstrations: slow to make (every move is searched), so made once and kept
-        demos = self.out / f"macro-demos-{MACRO_DEMO_VERSION}.bin"
+        suffix = "-smoke" if a.profile == "cpu-smoke" else ""
+        demos = self.out / f"macro-demos-{MACRO_DEMO_VERSION}{suffix}.bin"
         if not demos.exists():
             tmp = om.Replay(50_000_000)
             st = json.loads(tmp.add_macro_demos(lib, [n for n in self.macro_tasks if n.endswith(":1")], self.threads))
@@ -739,6 +758,10 @@ class Trainer:
         in_range = [not lb and not self.task_pid[n].startswith("r") and lo <= (self.puzzles[self.task_pid[n]].get("difficulty") or 0) <= hi for n, lb in zip(self.sp_tasks, is_lb)]
         n_gen = max(1, sum(in_range))  # the whole generated share goes to the curriculum's range
         w = [share / n_lb if lb else rich_share / n_rich if r else (1 - share - rich_share) / n_gen if ok else 1e-6 / n_gen for lb, r, ok in zip(is_lb, is_rich, in_range)]
+        if self.a.expert_share is not None:
+            groups = ["lb" if lb else "rich" if r else "gen" if ok else None
+                      for lb, r, ok in zip(is_lb, is_rich, in_range)]
+            balance_programs(self.sp_tasks, groups, w, self.a.expert_share)
         # a share of the attempts design their own layout, within the same curriculum
         design = [n.startswith("design:") for n in self.sp_tasks]
         ds = float(sp.get("design_share", DESIGN_SHARE))
@@ -1546,6 +1569,9 @@ def main(argv=None):
     p.add_argument("--leaderboard-repo", default=None, help="clone of github.com/zachtronics-leaderboards/om-leaderboard")
     p.add_argument("--leaderboard-json", default=None, help="default: <repo>/src/leaderboard.json")
     p.add_argument("--results", default=None, help="opus-lab-results.json from the server (classical solutions)")
+    p.add_argument("--teacher", default="orbit@4", help="classical demonstration runner")
+    p.add_argument("--teacher-ms", type=int, help="milliseconds per training puzzle, 0 disables (2x4090 default 50)")
+    p.add_argument("--expert-share", type=float, help="known layout fraction within eligible program families")
     p.add_argument("--solver-demos", default=None, help="solutions from oml.demos (default: <out>/solver-demos.jsonl when it exists)")
     p.add_argument("--out", default=os.environ.get("OML_RUNS") or str(REPO / "local-sim" / "runs"), help="checkpoints, exports, solutions (default: local-sim/runs)")
     p.add_argument("--stage", default="imitation", choices=["imitation", "selfplay"], help="offline start stage")
@@ -1570,9 +1596,13 @@ def main(argv=None):
     p.add_argument("--report-every", type=float, default=2.0)
     p.add_argument("--duration", type=float, default=0, help="stop after this many seconds (0 = run until interrupted)")
     a = p.parse_args(argv)
+    if a.teacher_ms is None:
+        a.teacher_ms = 50 if a.profile == "2x4090" else 0
+    if a.teacher_ms < 0 or (a.expert_share is not None and not 0 <= a.expert_share <= 1):
+        p.error("teacher-ms must be nonnegative and expert-share must be between 0 and 1")
     if a.profile == "cpu-smoke":
         a.cpu = True
-        torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
+        torch.set_num_threads(a.threads or max(1, (os.cpu_count() or 2) // 2))
     import signal
     sys.setswitchinterval(0.0005)  # at the default 5 ms the learner thread cost a search round 3x its time
     faulthandler.register(signal.SIGUSR1, all_threads=True)  # `kill -USR1 <pid>`: every thread's stack in the log

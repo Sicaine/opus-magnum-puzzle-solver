@@ -50,6 +50,7 @@ def main():
     parser.add_argument("--limit", type=int, default=24)
     parser.add_argument("--samples", type=int, default=32)
     parser.add_argument("--layouts", type=int, default=16)
+    parser.add_argument("--assembly", action="store_true", help="prefer blank multi-arm assembly proposals, then fill remaining slots normally")
     parser.add_argument("--pickup", action="store_true", help="prefer short fixed arms starting at an input")
     parser.add_argument("--ranker", help="optional layout_rank checkpoint for pickup candidates")
     parser.add_argument("--pool", type=int, help="pickup candidates to consider before selection")
@@ -78,13 +79,18 @@ def main():
         ranker = load(args.ranker)
     tasks = []
     for i, p in enumerate(puzzles):
+        proposals = lib.assembly_layouts(p["id"], args.layouts, args.seed + i) if args.assembly else []
+        tasks.extend(proposals)
+        remaining = args.layouts - len(proposals)
+        if not remaining:
+            continue
         if args.pickup:
             names = pickup_layouts(lib, p["id"], pool, args.seed + i)
             if args.ranker:
                 names = rank(lib, names, ranker)
-            tasks.extend(names[:args.layouts])
+            tasks.extend(names[:remaining])
         else:
-            tasks.extend(lib.make_layouts(p["id"], args.layouts, args.seed + i))
+            tasks.extend(lib.make_layouts(p["id"], remaining, args.seed + i))
     if not tasks or args.samples < 1:
         parser.error("Need at least one layout and one sample")
     rng = torch.Generator().manual_seed(args.seed)

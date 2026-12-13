@@ -58,7 +58,8 @@ fn masks_and_observations() {
         let mut rng = om_core::geom::Rng::new(7);
         while !env.done {
             let m = env.legal_mask();
-            assert!(m[0], "no-op must always be legal");
+            assert!(m.iter().any(|&x| x), "must offer at least one action");
+            if env.k == 0 { assert!(m[0]); }
             let n = env.observe(rng.int(6) as i32, &mut toks, &mut pos, 160);
             assert!(n >= 2 && n <= 160);
             for t in 0..n { for (s, &v) in SLOT_VOCAB.iter().enumerate() { assert!((toks[t * N_SLOTS + s] as usize) < v, "slot {s}"); } }
