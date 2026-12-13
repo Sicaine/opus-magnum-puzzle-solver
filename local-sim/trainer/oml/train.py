@@ -19,6 +19,7 @@ import faulthandler
 import json
 import math
 import os
+import queue
 import random
 import statistics
 import sys
@@ -36,7 +37,7 @@ import om
 
 from .client import Client
 from .curriculum import balance_programs
-from . import flow
+from . import exams, flow
 from .data import batch_tensors, is_holdout_lb, obs_tensors, root_tensors
 from .demos import RUNNERS
 from .model import F_QUERY, SIZES, T_ARM, Net, losses, n_params, padding_error
@@ -186,6 +187,9 @@ class Trainer:
         self.restart_done_for = None
         self.promoted = None
         self.eval_state = {"state": "idle"}
+        self.actor_phase = ("idle", now())
+        self.actor_warned = None
+        self.polish_queue = queue.Queue(maxsize=32)
         self.train_gen, self.train_rich, self.train_lb, self.sp_tasks = [], [], [], []
         self.step = 0
         self.stage_step0 = 0
@@ -194,7 +198,7 @@ class Trainer:
         self.messages: list[str] = []
         self.ema = EMA()
         self.rates = {k: Rate() for k in ("train_steps", "polished", "samples_consumed", "evals", "attempts", "samples_produced", "hindsight",
-                                            "selfplay_evals", "macro_evals", "exam_evals", "selfplay_attempts", "macro_attempts", "ordinary_draws", "ordinary_new")}
+                                            "selfplay_evals", "macro_evals", "exam_evals", "test_evals", "selfplay_attempts", "macro_attempts", "ordinary_draws", "ordinary_new")}
         self.sp = None
         self.sp_dirty = True
         self.best_sums: dict[str, int] = {}
@@ -220,6 +224,7 @@ class Trainer:
         self.la_step = None
         self.tests_wanted: dict[str, dict] = {}
         self.tests_started: set[str] = set()
+        self.resume_tests = {}
         self.crashes: dict[str, int] = {}
         self.learner_state = "starting"
         self.last_step_t = now()
@@ -237,9 +242,9 @@ class Trainer:
             run = next((r for r in (st or {}).get("runs", []) if r["id"] == st.get("active")), None)
             if run:
                 self.settings = run["settings"]
-                exam = (run.get("jobs") or {}).get("eval") or {}
-                cid = exam.get("checkpoint")
-                if exam.get("state") == "running" and cid and self.ckpt_path(run["id"], cid).exists():
+                self.resume_tests[run["id"]] = [t for t in run.get("tests", []) if t["status"] == "running"]
+                cid = exams.pending(run)
+                if cid and self.ckpt_path(run["id"], cid).exists():
                     self.baseline_due = (run["id"], cid)
         t0 = now()
         self.build_data()
@@ -861,26 +866,34 @@ class Trainer:
                 time.sleep(0.2)
                 continue
             if self.sp is None or self.sp_dirty:
+                self.actor_phase = ("building searches", now())
                 self.build_selfplay()
             if self.settings["selfplay"].get("fresh_layouts", True) and self.step - self.layouts_at >= FRESH_LAYOUT_STEPS:
                 self.layouts_at = self.step
+                self.actor_phase = ("refreshing layouts", now())
                 self.fresh_layouts()
             t = now()
             if t - last_sync > self.a.sync_every:
+                self.actor_phase = ("syncing weights", now())
                 self.sync_inference()
                 last_sync = now()
                 t = self.tick("actor.sync", t)
+            self.actor_phase = ("advancing searches", now())
             n = self.sp.advance()
             t = self.tick("actor.advance", t)
             if n:
+                self.actor_phase = ("building observations", now())
                 pend = self.sp.pending(self.max_tok)
                 t = self.tick("actor.pending", t)
                 nt = np.frombuffer(pend[3], np.int32)[:n]
                 self.batch_shape["actor"] = {"n": n, "longest": int(nt.max()), "mean_tokens": round(float(nt.mean()), 1)}
+                self.actor_phase = ("waiting for inference", now())
                 with self.infer_lock:
                     t = self.tick("actor.lock", t)
+                    self.actor_phase = ("running inference", now())
                     logits, values = self.infer(self.infer_fast, self.dev_inf, pend)
                 t = self.tick("actor.infer", t)
+                self.actor_phase = ("feeding predictions", now())
                 self.sp.feed(logits.tobytes(), values.tobytes())
                 t = self.tick("actor.feed", t)
                 self.rates["evals"].add(n)
@@ -889,6 +902,7 @@ class Trainer:
                 time.sleep(0.05)
             if now() - last_drain > 0.5:
                 last_drain = now()
+                self.actor_phase = ("processing attempts", now())
                 self.handle_finished(json.loads(self.sp.drain(self.replay, True)), "selfplay")
                 self.relabelled = json.loads(self.sp.stats())["relabelled"]
                 self.tick("actor.drain", t)
@@ -1026,7 +1040,10 @@ class Trainer:
                 self.best_sums[pid] = o["sum"]
                 if where == "selfplay" and polish_left > 0 and pid in self.puzzles and f.get("solution"):
                     polish_left -= 1
-                    self.polish_best(pid, f["solution"])
+                    try:
+                        self.polish_queue.put_nowait((self.run, self.replay, pid, f["solution"]))
+                    except queue.Full:
+                        pass  # Optional improvements must never block the program actor.
                 rec = self.puzzles.get(pid, {}).get("record_sum")
                 if rec and o["sum"] < rec:
                     name = f"{pid.replace(':', '_')}-{o['sum']}"
@@ -1039,11 +1056,20 @@ class Trainer:
             if o["ok"] and f.get("solution") and (pid.startswith("lb:") or pid.startswith(f"g{EVAL_GEN_SEED}-")):
                 self.set_sample(f, where)
 
-    def polish_best(self, pid, solution):
+    def polish_worker(self):
+        while not self.quit:
+            try:
+                run, replay, pid, solution = self.polish_queue.get(timeout=.5)
+            except queue.Empty:
+                continue
+            if run == self.run and replay is self.replay and self.status == "running" and not self.restarting:
+                self.polish_best(run, replay, pid, solution)
+
+    def polish_best(self, run, replay, pid, solution):
         """Search machines get no polish of their own: a better one is worth showing to the network."""
         r = self.lib.polish(pid, json.dumps(solution), POLISH_MS)
-        if r and json.loads(r)["improvements"]:
-            self.replay.add_solution(self.lib, pid, json.dumps(json.loads(r)["solution"]), 1.0, SRC_SOLVER, self.a.max_len)
+        if r and run == self.run and not self.restarting and json.loads(r)["improvements"]:
+            replay.add_solution(self.lib, pid, json.dumps(json.loads(r)["solution"]), 1.0, SRC_SOLVER, self.a.max_len)
             self.rates["polished"].add()
 
     def family(self, pid):
@@ -1133,21 +1159,29 @@ class Trainer:
             time.sleep(0.5)
             if self.restarting:
                 continue
-            # tests someone asked for in the tab go before the automatic evaluation
-            todo = [t for t in self.tests_wanted.values() if t["status"] in ("queued", "running") and t["id"] not in self.tests_started]
+            todo = [t for t in self.tests_wanted.values()
+                    if t["status"] in ("queued", "running", "stopping") and t["id"] not in self.tests_started]
+            enabled = self.run and self.status == "running" and self.settings["jobs"].get("eval_job", True)
+            # Finish an interrupted manual test before a baseline, then accept new requests.
+            if enabled and self.baseline_due and not any(t["status"] != "queued" for t in todo):
+                cid, self.baseline_due = self.baseline_due, None
+                if cid[0] == self.run:
+                    self.run_eval(*cid)
+                continue
             if todo:
-                todo.sort(key=lambda t: int(t["id"].split("-")[-1]) if t["id"].split("-")[-1].isdigit() else 0)
+                todo.sort(key=lambda t: (t["status"] == "queued", int(t["id"].split("-")[-1])))
                 self.tests_started.add(todo[0]["id"])
-                self.run_test(todo[0])
+                if todo[0]["status"] == "stopping":
+                    self.outbox["test"] = {"id": todo[0]["id"], "status": "stopped", "message": "Stopped"}
+                    continue
+                try:
+                    self.run_test(todo[0])
+                except Exception as exc:
+                    self.outbox["test"] = {"id": todo[0]["id"], "status": "failed", "message": str(exc)[:180]}
+                    raise
                 continue
-            if not self.run or not self.settings["jobs"].get("eval_job", True):
-                continue
-            cid = self.baseline_due or self.eval_due
-            if cid:
-                if cid == self.baseline_due:
-                    self.baseline_due = None
-                else:
-                    self.eval_due = None
+            if enabled and self.eval_due:
+                cid, self.eval_due = self.eval_due, None
                 if cid[0] == self.run:
                     self.run_eval(*cid)
 
@@ -1168,9 +1202,16 @@ class Trainer:
         """A checkpoint on any puzzles: greedy search over sampled layouts (+ the classical layout when
         known), best Sum per puzzle, with the solution so the tab can replay and download it."""
         tid, cid = spec["id"], spec["checkpoint"]
+        run = self.run
+        ids = self.test_puzzles(spec)
+        rows = exams.manual_rows(self.resume_tests.get(run, []), spec, ids)
+        self.outbox["test"] = {"id": tid, "status": "running", "done": len(rows), "total": len(ids),
+                               "results": rows.copy(), "message": "Preparing layouts"}
         if self.eval_tasks is None:
             self.build_eval()  # the classical baseline and layouts
-        path = self.ckpt_path(self.run, cid)
+        if self.quit or run != self.run:
+            return
+        path = self.ckpt_path(run, cid)
         if not path.exists():
             self.outbox["test"] = {"id": tid, "status": "failed", "message": f"{cid} is not on this machine ({path})"}
             return
@@ -1178,73 +1219,98 @@ class Trainer:
         model = Net(self.C["slot_vocab"], self.A, d["size"]).to(self.dev_inf).eval()
         model.load_state_dict(d["model"])
         model = model.for_inference() if self.dev_inf.type == "cuda" else model
-        ids = self.test_puzzles(spec)
         sims, per = int(spec.get("lookaheads", 32)), int(spec.get("layouts", 8))
-        rows, t0 = [], now()
+        t0 = now()
+        solver_tasks = set(self.lib.task_names("solver:"))
         self.log(f"{tid}: {cid} on {len(ids)} puzzles ({sims} look-aheads, {per} layouts each)")
         stopped = False
         chunk = 16
-        for c0 in range(0, len(ids), chunk):
-            if self.quit or self.tests_wanted.get(tid, {}).get("status") == "stopping":
+        for c0 in range(len(rows), len(ids), chunk):
+            if self.quit or run != self.run:
+                return
+            if self.tests_wanted.get(tid, {}).get("status") == "stopping":
                 stopped = True
                 break
             part = ids[c0:c0 + chunk]
-            tasks, unsupported = [], []
+            tasks, unsupported, generated = [], [], []
             for k, pid in enumerate(part):
                 if not self.puzzles[pid]["supported"]:
                     unsupported.append(pid)
                     continue
-                tasks += self.lib.make_layouts(pid, per, 700_000 + c0 + k)
-                if f"solver:{pid}" in self.solver_tasks():
+                names = self.lib.make_layouts(pid, per, 700_000 + c0 + k)
+                tasks += names
+                generated += names
+                if f"solver:{pid}" in solver_tasks:
                     tasks.append(f"solver:{pid}")
                 tasks += self.eval_solver_tasks.get(pid, [])
             best: dict[str, dict] = {}
             if tasks:
                 sp = om.SelfPlay(self.lib, tasks, min(EVAL_ENVS, len(tasks)), sims=sims, max_len=EVAL_MAX_LEN, threads=self.threads, one_pass=True)
-                while not self.quit:
+                self.lib.drop_tasks(generated)  # SelfPlay owns the task references now.
+                rounds, completed, update = 0, 0, 0.
+                while not self.quit and run == self.run:
                     if self.tests_wanted.get(tid, {}).get("status") == "stopping":
                         stopped = True
                         break
                     n = sp.advance()
                     if n:
+                        self.rates["test_evals"].add(n)
                         logits, values = self.infer(model, self.dev_inf, sp.pending(self.max_tok))
                         sp.feed(logits.tobytes(), values.tobytes())
+                        rounds += 1
+                        if rounds % 16:
+                            continue
+                    if run != self.run:
+                        return
                     for f in json.loads(sp.drain(None, True)):
+                        completed += 1
                         if f["outcome"]["ok"] and (f["task"] not in best or f["outcome"]["sum"] < best[f["task"]]["outcome"]["sum"]):
                             best[f["task"]] = f
+                    if now() - update >= 2:
+                        update = now()
+                        # Keep a not-yet-acknowledged group in the next report.
+                        previous = self.outbox.get("test", {})
+                        report = dict(previous) if previous.get("id") == tid else {}
+                        report.update(id=tid, status="running", done=len(rows), total=len(ids),
+                                      message=f"Current group · {completed}/{len(tasks)} attempts")
+                        self.outbox["test"] = report
                     if n == 0 and json.loads(sp.stats())["active"] == 0:
                         break
+            if self.quit or run != self.run:
+                return
+            if stopped:
+                break
             for pid in part:
                 f = best.get(pid)
                 rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": f["outcome"]["sum"] if f else None,
                              "classical": self.classical.get(pid), "record": self.puzzles[pid].get("record_sum"),
                              "solution": f["solution"] if f else None, "note": "not simulated" if pid in unsupported else None,
                              "cost": f["outcome"]["cost"] if f else None, "cycles": f["outcome"]["cycles"] if f else None, "area": f["outcome"]["area"] if f else None})
-            self.outbox["test"] = {"id": tid, "status": "running", "done": len(rows), "total": len(ids), "results": rows}
-            if stopped:
-                break
+            self.outbox["test"] = {"id": tid, "status": "running", "done": len(rows), "total": len(ids), "results": rows.copy(), "message": ""}
         solved = sum(1 for r in rows if r["neural"])
         msg = f"solved {solved}/{len(rows)} in {now() - t0:.0f}s" + (" (stopped)" if stopped else "")
         self.outbox["test"] = {"id": tid, "status": "stopped" if stopped else "done", "done": len(rows), "total": len(ids), "results": rows, "message": msg}
         self.log(f"{tid}: {msg}")
 
-    def solver_tasks(self):
-        if getattr(self, "_solver_tasks_n", -1) != len(self.lib.task_names("solver:")):
-            self._solver_tasks = set(self.lib.task_names("solver:"))
-            self._solver_tasks_n = len(self._solver_tasks)
-        return self._solver_tasks
-
     def eval_pass(self, tasks, sims, label="test"):
         """One greedy attempt per layout: the best solution per puzzle, and how many attempts solved it."""
+        if self.quit or self.exam_run != self.run:
+            raise exams.InterruptedExam
         best: dict[str, dict] = {}
         solved = 0
         if not tasks:
             return best, solved
-        self.eval_state.update({"pass": label, "pass_no": self.eval_state.get("pass_no", 0) + 1, "done": 0, "total": len(tasks)})
+        self.eval_state.update({"wins": 0, "pass": label, "pass_no": self.eval_state.get("pass_no", 0) + 1, "done": 0, "total": len(tasks)})
+        digest = self.journal.digest(self.lib.task_json(name) for name in tasks)
+        cached = self.journal.get(label, digest)
+        if cached is not None:
+            self.exam_progress(cached[0], cached[1], len(tasks))
+            self.log(f"Restored exam section · {label}")
+            return cached
         sp = om.SelfPlay(self.lib, tasks, min(EVAL_ENVS, len(tasks)), sims=sims, max_len=EVAL_MAX_LEN, threads=max(1, self.threads // 2), one_pass=True)
         t0, decisions, spared, flagged, flagged_won = now(), 0, 0, 0, 0
         rounds = 0
-        while not self.quit:
+        while not self.quit and self.exam_run == self.run:
             n = sp.advance()
             if n:
                 self.rates["exam_evals"].add(n)
@@ -1264,27 +1330,58 @@ class Trainer:
                 self.eval_state["done"] += 1
                 if o["ok"] and (f["task"] not in best or o["sum"] < best[f["task"]]["outcome"]["sum"]):
                     best[f["task"]] = f
+            self.exam_progress(best, solved, self.eval_state["done"])
             if n == 0 and json.loads(sp.stats())["active"] == 0:
                 break
+        if self.quit or self.exam_run != self.run:
+            raise exams.InterruptedExam
+        if self.eval_state["done"] != len(tasks):
+            raise RuntimeError(f"Incomplete exam section {label}")
+        try:
+            self.journal.save(label, digest, best, solved)
+        except OSError as exc:
+            self.log(f"Could not save exam progress · {exc}")
         dt = now() - t0
         rate = json.loads(sp.stats())["leaf_evals"] / max(dt, 1e-3)
         self.log(f"evaluation pass {label}: {solved}/{len(tasks)} solved in {dt:.0f}s at {rate:,.0f} evals/s; resigning would stop {flagged} attempts, {flagged_won} of them solved, and spare {spared}/{decisions} decisions")
         return best, solved
 
+    def exam_progress(self, best, solved, done):
+        if not self.eval_state.get("score_ready"):
+            self.exam_solved.update(best)
+        self.eval_state.update(done=done, wins=solved, puzzles_solved=len(self.exam_solved))
+
     def run_eval(self, run, cid):
+        self.exam_run = run
+        self.exam_solved = set()
+        self.eval_state = {"state": "running", "checkpoint": cid, "started": time.time(), "pass": "preparing layouts",
+                           "seconds": self.eval_state.get("seconds")}
+        try:
+            self.evaluate_checkpoint(run, cid)
+        except exams.InterruptedExam:
+            if not self.quit:
+                self.eval_state = {"state": "idle"}
+        except BaseException:
+            if self.run == run:
+                self.eval_state = {"state": "failed", "checkpoint": cid}
+            raise
+        finally:
+            self.journal = None
+
+    def evaluate_checkpoint(self, run, cid):
         if self.eval_tasks is None:
             self.build_eval()
         if self.quit or run != self.run:
-            return
+            raise exams.InterruptedExam
         checkpoint = torch.load(self.ckpt_path(run, cid), map_location="cpu", weights_only=False)
         self.eval_model.load_state_dict(checkpoint["model"])
         exam_step, exam_stage = checkpoint["step"], checkpoint["stage"]
         del checkpoint
         t0 = now()
-        last = self.eval_state.get("seconds")
-        self.eval_state = {"state": "running", "checkpoint": cid, "started": time.time(), "seconds": last}
+        self.eval_state.update(puzzles_total=len(self.eval_ids), puzzles_solved=0)
         # a fixed test: the same layouts and look-aheads every time, so two evaluations can be compared
         sims = self.a.eval_lookaheads or self.prof.get("eval_lookaheads", 64)
+        self.journal = exams.PassJournal(self.ckpt_path(run, cid), [sims, EVAL_MAX_LEN, self.max_tok, self.settings["common"].get("teacher", False)])
         by_solver = [t for ts in self.eval_solver_tasks.values() for t in ts]
         score_layouts = self.scorer_ready(self.eval_model)
         self.eval_state["passes"] = (int(bool(self.eval_tasks)) + int(bool(by_solver)) + int(score_layouts)
@@ -1300,6 +1397,36 @@ class Trainer:
             n_scored = len(scored)
             on_scored, won_scored = self.eval_pass(scored, sims, "scored layouts")
             self.lib.drop_tasks([n for v in pool.values() for n in v])
+        sum_of = lambda d, pid: d[pid]["outcome"]["sum"] if pid in d else None
+        passes = (on_sampled, on_solver, on_scored)
+        best = {pid: min((d[pid] for d in passes if pid in d), key=lambda f: f["outcome"]["sum"]) for pid in {k for d in passes for k in d}}
+        rows, gaps_c, gaps_r = [], [], []
+        for pid in self.eval_ids:
+            neural = best[pid]["outcome"]["sum"] if pid in best else None
+            classical = self.classical.get(pid)
+            record = self.puzzles[pid].get("record_sum")
+            rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": neural, "classical": classical, "record": record,
+                         "sampled": sum_of(on_sampled, pid), "solver_layout": sum_of(on_solver, pid), "scored": sum_of(on_scored, pid)})
+            if neural and classical:
+                gaps_c.append((neural - classical) / classical)
+            if neural and record:
+                gaps_r.append((neural - record) / record)
+        solved = sum(1 for r in rows if r["neural"])
+        ev = {"checkpoint": cid, "solve_rate": round(solved / max(1, len(rows)), 4),
+              "median_gap_classical": round(statistics.median(gaps_c), 4) if gaps_c else None,
+              "median_gap_record": round(statistics.median(gaps_r), 4) if gaps_r else None, "puzzles": rows,
+              "lookaheads": sims, "layouts_per_puzzle": self.a.eval_layouts or self.prof.get("eval_layouts", 3),
+              "solved_sampled": len(on_sampled), "solved_solver_layouts": len(on_solver),
+              "attempts": len(self.eval_tasks) + len(by_solver), "attempts_solved": won_sampled + won_solver,
+              "solved_scored": len(on_scored), "scored_attempts": n_scored, "scored_attempts_solved": won_scored,
+              "classical_layouts": len(by_solver), "classical_runner": "Best of " + ", ".join(RUNNERS), "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
+        if self.quit or run != self.run:
+            raise exams.InterruptedExam
+        # These are all the passes that contribute to the chart. The remaining
+        # diagnostics enrich this same point without changing the solved count.
+        self.outbox["eval"] = dict(ev, extras_pending=True)
+        self.eval_state.update(score_ready=True, puzzles_solved=solved)
+        self.log(f"Held-out score for {cid} · {solved}/{len(rows)} puzzles · extra tests running")
         # the network's own layouts: reported on their own, so that the fixed test above stays comparable
         design = self.lib.add_design_tasks(self.eval_ids, EVAL_DESIGN_SEEDS, 930_000)
         on_design, won_design = self.eval_pass(design, sims, "own layouts")
@@ -1313,40 +1440,16 @@ class Trainer:
         on_macro, won_macro = self.eval_pass(macro, sims, "rich puzzles, macro moves")
         self.lib.drop_tasks(macro)
         polymers = [i for i in self.holdout_rich if not self.puzzles[i]["supported"]]
-        sum_of = lambda d, pid: d[pid]["outcome"]["sum"] if pid in d else None
-        passes = (on_sampled, on_solver, on_scored)
-        best = {pid: min((d[pid] for d in passes if pid in d), key=lambda f: f["outcome"]["sum"]) for pid in {k for d in passes for k in d}}
-        rows, gaps_c, gaps_r = [], [], []
-        for pid in self.eval_ids:
-            neural = best[pid]["outcome"]["sum"] if pid in best else None
-            classical = self.classical.get(pid)
-            record = self.puzzles[pid].get("record_sum")
-            rows.append({"pid": pid, "name": self.puzzles[pid]["name"], "neural": neural, "classical": classical, "record": record,
-                         "sampled": sum_of(on_sampled, pid), "solver_layout": sum_of(on_solver, pid), "scored": sum_of(on_scored, pid), "designed": sum_of(on_design, pid)})
-            if neural and classical:
-                gaps_c.append((neural - classical) / classical)
-            if neural and record:
-                gaps_r.append((neural - record) / record)
-        solved = sum(1 for r in rows if r["neural"])
-        ev = {"checkpoint": cid, "solve_rate": round(solved / max(1, len(rows)), 4),
-              "median_gap_classical": round(statistics.median(gaps_c), 4) if gaps_c else None,
-              "median_gap_record": round(statistics.median(gaps_r), 4) if gaps_r else None, "puzzles": rows,
-              "lookaheads": sims, "layouts_per_puzzle": self.a.eval_layouts or self.prof.get("eval_layouts", 3),
-              "solved_sampled": len(on_sampled), "solved_solver_layouts": len(on_solver),
-              "attempts": len(self.eval_tasks) + len(by_solver), "attempts_solved": won_sampled + won_solver,
+        if self.quit or run != self.run:
+            raise exams.InterruptedExam
+        ev["puzzles"] = [dict(row, designed=sum_of(on_design, row["pid"])) for row in rows]
+        ev.update({
               "solved_rich": len(on_rich), "rich_puzzles": len(self.holdout_rich), "rich_attempts_solved": won_rich, "rich_attempts": len(rich),
               "solved_polymers": sum(i in on_rich for i in polymers), "polymers": len(polymers),
               "solved_macro": len(on_macro), "macro_attempts": len(macro), "macro_attempts_solved": won_macro, "solved_macro_polymers": sum(i in on_macro for i in polymers),
               "macro_median_sum": statistics.median([f["outcome"]["sum"] for f in on_macro.values()]) if on_macro else None,
               "solved_designed": len(on_design), "designed_attempts": len(design), "designed_attempts_solved": won_design,
-              "solved_scored": len(on_scored), "scored_attempts": n_scored, "scored_attempts_solved": won_scored,
-              "classical_layouts": len(by_solver), "classical_runner": "Best of " + ", ".join(RUNNERS), "classical_ms": self.a.classical_ms or self.prof.get("classical_ms", 2000)}
-        if self.quit:
-            # Leave the checkpoint visible to the next trainer for a full retry.
-            return
-        if run != self.run:
-            self.eval_state = {"state": "idle", "seconds": round(now() - t0)}
-            return
+        })
         self.outbox["eval"] = ev
         self.eval_state = {"state": "idle", "seconds": round(now() - t0)}
         self.ema.v["eval_solve_rate"] = ev["solve_rate"]
@@ -1439,6 +1542,11 @@ class Trainer:
             t = now()
             while not self.learner_state.startswith(("idle", "waiting", "starting")) and now() - t < 60:
                 time.sleep(0.05)
+            self.eval_state = {"state": "idle"}
+            self.tests_started.clear()
+            self.tests_wanted.clear()
+            self.outbox.pop("test", None)
+            self.outbox.pop("eval", None)
             self.run, self.run_name = ans["run"], ans.get("name")
             om.set_teacher(bool((ans.get("settings") or self.settings)["common"].get("teacher", False)))
             self.reuse = flow.Reuse()
@@ -1482,6 +1590,7 @@ class Trainer:
         if ans.get("status") and ans["status"] != self.status:
             self.log(f"status {self.status} -> {ans['status']}")
             self.status = ans["status"]
+            self.actor_phase = ("starting", now())
             self.last_step_t = now()
         if ans.get("settings_version") != self.settings_version:
             self.settings = ans.get("settings") or self.settings
@@ -1559,7 +1668,7 @@ class Trainer:
         tp = {"train_steps_per_s": self.rates["train_steps"].rate(), "samples_consumed_per_s": self.rates["samples_consumed"].rate(),
               "evals_per_s": self.rates["evals"].rate(), "attempts_per_s": self.rates["attempts"].rate(),
               "samples_produced_per_s": self.rates["samples_produced"].rate(), "hindsight_per_s": self.rates["hindsight"].rate()}
-        for name in ("selfplay_evals", "macro_evals", "exam_evals", "selfplay_attempts", "macro_attempts"):
+        for name in ("selfplay_evals", "macro_evals", "exam_evals", "test_evals", "selfplay_attempts", "macro_attempts"):
             tp[name + "_per_s"] = self.rates[name].rate()
         if self.last_counts:
             for name, key in (("ordinary_draws", "sampled"), ("ordinary_new", "produced")):
@@ -1567,7 +1676,14 @@ class Trainer:
         self.last_counts = st
         fresh = self.rates["ordinary_new"].rate()
         duration = {k: np.percentile(list(q), [50, 95, 99]).round(2).tolist() for k, q in self.durations.items() if q}
-        status = {"learner": self.learner_state, "macro_budget": self.macro_budget(), "seconds": duration,
+        phase, since = self.actor_phase
+        age = now() - since if self.status == "running" and self.stage == "selfplay" and not self.restarting else 0
+        if age >= 60 and self.actor_warned != since:
+            self.actor_warned = since
+            self.log(f"Program search has spent {age:.0f}s {phase}. Thread stacks written to trainer.log")
+            faulthandler.dump_traceback()
+        queued = self.baseline_due or self.eval_due
+        status = {"actor_phase": phase, "actor_seconds": round(age), "learner": self.learner_state, "macro_budget": self.macro_budget(), "seconds": duration,
                   "reuse": round(self.rates["ordinary_draws"].rate() / fresh, 2) if fresh else None}
         working = self.status == "running" and not self.restarting
         rep = {
@@ -1575,7 +1691,7 @@ class Trainer:
             "step": self.step,
             "stage_progress": self.imitation_progress() if self.stage == "imitation" else min(1.0, (self.step % int(self.settings["selfplay"]["checkpoint_every"])) / int(self.settings["selfplay"]["checkpoint_every"])),
             "metrics": {k: round(v, 6) for k, v in self.metrics().items()},
-            "jobs": {"flow": status, "eval": self.eval_state, "plateau": {"since": self.plateau_step}, "ckpt_n": self.ckpt_n,
+            "jobs": {"flow": status, "eval": self.eval_state.copy(), "queued_exam": queued[1] if queued and queued[0] == self.run else None, "plateau": {"since": self.plateau_step}, "ckpt_n": self.ckpt_n,
                      "episode_limit": self.sp_len, "n_envs": self.a.n_envs or self.prof.get("n_envs", 256), "lookaheads": self.lookaheads(),
                      "puzzles": {"generated": len(self.train_gen), "rich": len(self.train_rich), "leaderboard": len(self.train_lb), "layouts": len(self.sp_tasks or [])}},
             "diag": self.diag(st),
@@ -1619,7 +1735,7 @@ class Trainer:
     def main(self):
         self.check_inference()
         self.last_step_t = now()
-        workers = [threading.Thread(target=self.guard, args=(f,), daemon=True, name=f.__name__) for f in (self.learner, self.actor, self.macro_actor, self.data_job, self.eval_job)]
+        workers = [threading.Thread(target=self.guard, args=(f,), daemon=True, name=f.__name__) for f in (self.learner, self.actor, self.macro_actor, self.data_job, self.eval_job, self.polish_worker)]
         for w in workers:
             w.start()
         t_end = now() + self.a.duration if self.a.duration else None

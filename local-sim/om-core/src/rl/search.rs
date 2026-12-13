@@ -339,60 +339,71 @@ impl SelfPlay {
         let cfg = self.cfg.clone();
         // only the tasks in play: there can be tens of thousands of tasks and this runs every batch
         let thr: Vec<_> = self.slots.iter().map(|s| self.threshold(&s.initial.key)).collect();
-        let threads = self.threads.min(self.slots.len().max(1));
+        // Near the end of an exam just a few searches remain. Keep small
+        // instruction batches on the caller, but let expensive macro moves fan out.
+        let threads = if self.slots.len() <= 16 && self.slots.iter().all(|s| s.env.macros.is_none()) {
+            1
+        } else { self.threads.min(self.slots.len().max(1)) };
         // advance searches in parallel, each thread taking the next slot: a slow slot (a macro move's arm search
         // can take a second) holds up only its own thread. Finished decisions are applied here too
         let one_pass = self.one_pass;
         let work = std::sync::Mutex::new(self.slots.iter_mut().enumerate());
-        let mut results: Vec<(usize, Vec<f32>, Option<Episode>, Option<Episode>)> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..threads).map(|_| {
-                let cfg = &cfg; let thr = &thr; let work = &work;
-                sc.spawn(move || {
-                    let mut done = vec![];
-                    loop {
-                        let Some((si, s)) = work.lock().unwrap().next() else { break };
-                        loop {
-                            if s.env.done { break; }
-                            if s.tree.is_none() { s.tree = Some(Tree::new(s.env.clone(), thr[si], cfg.obj)); }
-                            let tr = s.tree.as_mut().unwrap();
-                            tr.advance(cfg);
-                            if !tr.finished { break; }
-                            let d = tr.decision(cfg);
-                            s.tree = None;
-                            // a macro episode keeps the action itself
-                            s.exec.push(if s.env.macros.is_some() { d.action as u8 } else if d.action == END { b'!' } else { ACTIONS[d.action] });
-                            s.policy.push(&d.policy);
-                            s.vals.push(d.root_value);
-                            s.env.step(d.action);
-                            s.low = if d.root_value < RESIGN_VALUE { s.low + 1 } else { 0 };
-                            if s.low >= RESIGN_AFTER && s.resign_at == 0 { s.resign_at = s.exec.len() as u32; }
-                            if s.may_resign && s.low >= RESIGN_AFTER && !s.env.done && s.env.design.is_none() { s.env.resign(); }
-                            if s.env.done {
-                                let o = Outcome { resign_at: s.resign_at, ..s.env.outcome.clone().unwrap_or_default() };
-                                let z = reward(&o, thr[si], cfg.obj);
-                                let vals = std::mem::take(&mut s.vals);
-                                let demo = if !o.ok && o.last_closed > 0 && !one_pass && s.env.macros.is_none() { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
-                                done.push((si, vals, Some(Episode { task: s.initial.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default(), mrec: s.env.macros.as_ref().map(|m| Arc::new(m.record(&s.env.grid))) }), demo));
-                                break;
-                            }
-                        }
-                        let _ = &mut s.rng;
+        let worker = || {
+            let mut done = vec![];
+            loop {
+                let Some((si, s)) = work.lock().unwrap().next() else { break };
+                loop {
+                    if s.env.done { break; }
+                    if s.tree.is_none() { s.tree = Some(Tree::new(s.env.clone(), thr[si], cfg.obj)); }
+                    let tr = s.tree.as_mut().unwrap();
+                    tr.advance(&cfg);
+                    if !tr.finished { break; }
+                    let d = tr.decision(&cfg);
+                    s.tree = None;
+                    // a macro episode keeps the action itself
+                    s.exec.push(if s.env.macros.is_some() { d.action as u8 } else if d.action == END { b'!' } else { ACTIONS[d.action] });
+                    s.policy.push(&d.policy);
+                    s.vals.push(d.root_value);
+                    s.env.step(d.action);
+                    s.low = if d.root_value < RESIGN_VALUE { s.low + 1 } else { 0 };
+                    if s.low >= RESIGN_AFTER && s.resign_at == 0 { s.resign_at = s.exec.len() as u32; }
+                    if s.may_resign && s.low >= RESIGN_AFTER && !s.env.done && s.env.design.is_none() { s.env.resign(); }
+                    if s.env.done {
+                        let o = Outcome { resign_at: s.resign_at, ..s.env.outcome.clone().unwrap_or_default() };
+                        let z = reward(&o, thr[si], cfg.obj);
+                        let vals = std::mem::take(&mut s.vals);
+                        let demo = if !o.ok && o.last_closed > 0 && !one_pass && s.env.macros.is_none() { relabelled_demo(&s.env, o.last_closed, &mut s.rng) } else { None };
+                        done.push((si, vals, Some(Episode { task: s.initial.clone(), exec: std::mem::take(&mut s.exec), policy: std::mem::take(&mut s.policy), value: z, max_len: s.env.max_len, source: SRC_SELFPLAY, outcome: Some(o), marks: Default::default(), mrec: s.env.macros.as_ref().map(|m| Arc::new(m.record(&s.env.grid))) }), demo));
+                        break;
                     }
-                    done
-                })
-            }).collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
-        });
+                }
+                let _ = &mut s.rng;
+            }
+            done
+        };
+        let mut results = if threads == 1 { worker() } else {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = (1..threads).map(|_| sc.spawn(worker)).collect();
+                let mut results = worker();
+                for h in hs { results.extend(h.join().unwrap()); }
+                results
+            })
+        };
         // in slot order, whichever thread ran them
         results.sort_by_key(|r| r.0);
         let mut restart = vec![];
         for (si, vals, ep, demo) in results {
             let Some(ep) = ep else { continue };
             if let Some(d) = demo { self.relabelled += 1; self.episodes.push(d); }
-            let top: Vec<Vec<(String, f32)>> = (0..ep.policy.len()).map(|j| ep.policy.row(j)).map(|p| {
-                let mut ix: Vec<usize> = (0..N_ACT).collect();
-                ix.sort_by(|&a, &b| p[b].total_cmp(&p[a]));
-                ix.into_iter().take(3).filter(|&a| p[a] > 0.0).map(|a| (if a == END { "END".to_string() } else if a < N_INS { (ACTIONS[a] as char).to_string() } else { format!("#{}", a - N_INS) }, p[a])).collect()
+            // Sparse entries are already in action order. Preserve that tie-break.
+            let top = (0..ep.policy.len()).map(|j| {
+                let mut actions = ep.policy.entries(j).to_vec();
+                actions.sort_by(|a, b| b.1.total_cmp(&a.1));
+                actions.into_iter().take(3).map(|(a, p)| {
+                    let a = a as usize;
+                    let name = if a == END { "END".to_string() } else if a < N_INS { (ACTIONS[a] as char).to_string() } else { format!("#{}", a - N_INS) };
+                    (name, p)
+                }).collect()
             }).collect();
             let n_arms = ep.task.rt.arms.len();
             self.decisions += ep.exec.len() as u64;
@@ -427,17 +438,19 @@ impl SelfPlay {
     pub fn pending_len(&self) -> usize { self.order.len() }
     pub fn fill_pending(&self, batch: &mut Batch) {
         let (t, n_slots) = (batch.max_tok, super::feat::N_SLOTS);
-        let chunk = self.order.len().div_ceil(self.threads.max(1)).max(1);
+        // Amortise thread creation over at least a few dozen observations.
+        let chunk = self.order.len().div_ceil(self.threads.max(1)).max(32);
         let slots = &self.slots;
         std::thread::scope(|sc| {
             let parts = self.order.chunks(chunk).zip(batch.toks.chunks_mut(chunk * t * n_slots)).zip(batch.pos.chunks_mut(chunk * t * 2)).zip(batch.ntok.chunks_mut(chunk)).zip(batch.mask.chunks_mut(chunk * N_ACT));
             for ((((order, toks), pos), ntok), mask) in parts {
-                sc.spawn(move || for (i, &si) in order.iter().enumerate() {
+                let fill = move || for (i, &si) in order.iter().enumerate() {
                     let tr = slots[si].tree.as_ref().unwrap();
                     let n = tr.leaf_env().unwrap().observe(0, &mut toks[i * t * n_slots..(i + 1) * t * n_slots], &mut pos[i * t * 2..(i + 1) * t * 2], t);
                     ntok[i] = n as i32;
                     mask[i * N_ACT..(i + 1) * N_ACT].copy_from_slice(&tr.leaf_mask().unwrap());
-                });
+                };
+                if self.order.len() <= chunk { let mut fill = fill; fill(); } else { sc.spawn(fill); }
             }
         });
     }

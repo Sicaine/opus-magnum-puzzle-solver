@@ -628,8 +628,16 @@ impl SelfPlay {
     #[pyo3(signature = (replay=None, keep_solutions=true))]
     fn drain(&self, replay: Option<&Replay>, keep_solutions: bool) -> String {
         let mut g = self.inner.lock().unwrap();
-        let eps: Vec<Episode> = g.episodes.drain(..).collect();
-        if let Some(r) = replay { let mut r = r.inner.lock().unwrap(); for e in eps { r.push(e); } }
+        if let Some(r) = replay {
+            let mut r = r.inner.lock().unwrap();
+            for e in g.episodes.drain(..) { r.push(e); }
+        } else { g.episodes.clear(); }
+        if keep_solutions {
+            // Avoid materialising a second tree of JSON values for every decision.
+            let json = serde_json::to_string(&g.finished).unwrap();
+            g.finished.clear();
+            return json;
+        }
         let fin: Vec<Value> = g.finished.drain(..).map(|f| {
             let mut v = serde_json::to_value(&f).unwrap();
             if !keep_solutions { v["solution"] = Value::Null; }
@@ -679,7 +687,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 1, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 2, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 
