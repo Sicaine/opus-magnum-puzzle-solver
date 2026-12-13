@@ -329,3 +329,56 @@ fn refresh_does_not_relabel_in_flight_attempts() {
     assert!(Arc::ptr_eq(&attempts.next().unwrap().task, &original));
     assert!(Arc::ptr_eq(&attempts.next().unwrap().task, &replacement));
 }
+
+#[test]
+fn weighted_fifo_matches_fresh_index_across_eviction_and_reload() {
+    let (p, sol, _) = &valid_cases()[0];
+    let base = demo_from_solution("fixture", p, sol, 400, 0., SRC_SOLVER).unwrap();
+    let mut buffer = Replay::new(220);
+    let mut expected = Vec::<Episode>::new();
+    for i in 0..250 {
+        let mut ep = base.clone();
+        ep.value = i as f32;
+        ep.source = if i < 5 { SRC_SOLVER } else if i % 4 == 2 { SRC_HINDSIGHT } else { SRC_SELFPLAY };
+        if i % 5 == 0 { ep.mrec = Some(Arc::new(om_core::rl::macros::MacroRec::default())); }
+        ep.exec.resize(1 + i % 15, b'O');
+        ep.outcome = Some(Outcome { ok: i % 3 == 0, ..Default::default() });
+        expected.push(ep.clone());
+        buffer.push(ep);
+        while expected.iter().map(|e| e.exec.len()).sum::<usize>() > buffer.capacity {
+            let count: usize = expected.iter().filter(|e| kind(e) == 3).map(|e| e.exec.len()).sum();
+            let src = if count as f64 > buffer.capacity as f64 * buffer.selfplay_share { 3 } else { 2 };
+            let index = expected.iter().position(|e| e.source == src)
+                .or_else(|| expected.iter().position(|e| e.source >= 2)).unwrap();
+            expected.remove(index);
+        }
+        if i == 150 {
+            buffer.drop_source(SRC_SELFPLAY);
+            expected.retain(|e| e.source != SRC_SELFPLAY);
+        }
+        let mut fresh = Replay::new(usize::MAX);
+        for ep in &expected { fresh.push(ep.clone()); }
+        assert_eq!(buffer.counts(), fresh.counts());
+        for weights in [None, Some([1., 2., 3., 4., 5.]), Some([0., 0., 0., 1., 0.])] {
+            let draw = |r: &mut Replay| r.pick_mixed(64, 71, true, weights, 0.5).into_iter()
+                .map(|(e, j, rot)| (e.value as usize, j, rot)).collect::<Vec<_>>();
+            assert_eq!(draw(&mut buffer), draw(&mut fresh));
+        }
+    }
+}
+
+#[test]
+fn balanced_snapshots_replay_each_prefix_including_final_boundary() {
+    let (p, sol, _) = &valid_cases()[0];
+    for len in [63usize, 64, 65, 96, 127, 128, 129, 256] {
+        let mut ep = demo_from_solution("fixture", p, sol, 400, 0., SRC_SOLVER).unwrap();
+        ep.exec = vec![b'O'; len];
+        let mut sequential = Env::new(ep.task.clone(), ep.max_len);
+        for j in 0..=len {
+            let got = replay_to(&ep, j);
+            assert_eq!((got.t, got.k, &got.grid, &got.pending), (sequential.t, sequential.k, &sequential.grid, &sequential.pending));
+            if j < len && !sequential.done { sequential.exec(ep.exec[j]); }
+        }
+        assert!(ep.marks.get().map_or(0, Vec::len) <= len.div_ceil(64));
+    }
+}
