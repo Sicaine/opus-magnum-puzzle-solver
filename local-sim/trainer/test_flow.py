@@ -74,9 +74,14 @@ class TrainerFlowTest(unittest.TestCase):
         lengths = (np.arange(n, dtype=np.int32) * 7) % t.max_tok + 1
         tokens = np.arange(n * t.max_tok, dtype=np.uint8).reshape(n, t.max_tok)
         def model(x, p, nt, m):
+            self.assertFalse(torch.is_grad_enabled())
             self.assertEqual(x.shape[1], int(nt.max()))
             return torch.stack((x[:, 0, 0], nt), 1).float(), nt.float()
-        pend = n, tokens.tobytes(), bytes(n * t.max_tok * 4), lengths.tobytes(), bytes(n * t.A)
+        width = t.inference_width(n)
+        order = np.argsort(lengths, kind="stable").astype(np.int32)
+        parts = [order[i:i + width] for i in range(0, n, width)]
+        buf = b"".join(tokens[idx, :lengths[idx].max()].tobytes() for idx in parts)
+        pend = n, buf, bytes(len(buf) * 4), lengths.tobytes(), bytes(n * t.A), order.tobytes()
         logits, values = t.infer(model, torch.device("cpu"), pend)
         np.testing.assert_array_equal(values, lengths)
         np.testing.assert_array_equal(logits[:, 0], tokens[:, 0])

@@ -108,7 +108,7 @@ See `compactPrior`, `compactMs`, `compact`, `construction`, `evolution` and `ret
 
 ### Training and sampling
 
-On the configured dual-GPU box, use `./start.sh --detach` from the repository root. Start a fresh imitation run in Training for a clean comparison. The 2x4090 profile preserves short v4 demonstrations and automatically tries v6 on missed generated puzzles. Long factory programs can exceed the imitation length cap. The log reports the number of replayable additions. Use `--no-factory-backfill` for a v4 comparison, or `--teacher orbit@5` to replace the first pass. The latter can take much longer on leaderboard puzzles.
+On the configured dual-GPU box, use `./start.sh --detach` from the repository root. Start a fresh imitation run in Training for a clean comparison. The 2x4090 profile preserves short v4 demonstrations and automatically tries v7 on missed generated puzzles. Long factory programs can exceed the imitation length cap. The log reports the number of replayable additions. Use `--no-factory-backfill` for a v4 comparison, or `--teacher orbit@5` to replace the first pass. The latter can take much longer on leaderboard puzzles.
 
 To use a trained action checkpoint, activate the environment and set PYTHONPATH as above. From the repository root, run
 
@@ -116,7 +116,7 @@ To use a trained action checkpoint, activate the environment and set PYTHONPATH 
 python -m oml.sample "$CHECKPOINT" --orbit --seed 71 --layouts 4 --samples 4 --out local-sim/.cache/orbit/actions
 ```
 
-Use a checkpoint trained with macro demonstrations for this mode. The router divides layout slots between blank compact boards and ranked factory boards. The policy writes low-level instructions on compact layouts and selects construction moves on factory layouts. The simulator checks the result and the scheduler tries to improve it. Optional `--refine-ms 200` hands each successful solution to the native v6 solver as a seed. It cannot turn a failed policy attempt into a reported solve. The scores file keeps the original `sampled_sum`. Macro searches can be CPU intensive, so start small.
+Use a checkpoint trained with macro demonstrations for this mode. The router divides layout slots between blank compact boards and ranked factory boards. The policy writes low-level instructions on compact layouts and selects construction moves on factory layouts. The simulator checks the result and the scheduler tries to improve it. Optional `--refine-ms 200` hands each successful solution to the native v7 solver as a seed. It cannot turn a failed policy attempt into a reported solve. The scores file keeps the original `sampled_sum`. Macro searches can be CPU intensive, so start small.
 
 ### Refit the native networks
 
@@ -145,8 +145,28 @@ python scripts/bench-polish.py .cache/orbit/v5-seeds.json --ms 50
 
 ### Continuing a training run
 
-Use `./start.sh --detach` from the repository root after switching branches. This restarts the services and rebuilds the native module when required. Save a checkpoint first. Existing model and replay formats are unchanged. Replay workers now write directly into the final batch, the learner groups rows before transferring them to the GPU, and single-bucket inference avoids sorting. Background polishing spends up to a fifth of its time budget trying joint edits before the usual local search. New teacher backfills and optional sample refinement use v6.
+Use `./start.sh --detach` from the repository root after switching branches. This restarts the services and rebuilds the native module when required. Save a checkpoint first. Existing model and replay formats are unchanged. Replay workers now write directly into the final batch, the learner groups rows before transferring them to the GPU, and single-bucket inference avoids sorting. Background polishing spends up to a fifth of its time budget trying joint edits before the usual local search. New teacher backfills and optional sample refinement use v7.
 
 **Finish high-confidence program moves at half budget** is a live self-play experiment, off by default. It requires at least 16 look-aheads. At halfway, every shortlisted action must have a visit. The selected non-END move needs at least 98% network probability and 95% improved policy probability. Greedy exams, design and macro decisions keep their original budgets. The learner status reports the share of moves shortened over the last 512 completed program attempts when nonzero.
 
 For a comparison, branch from the same checkpoint and change only this switch. Compare fresh decisions per second, replay reuse and fixed held-out solves at equal wall time. A confident model can still be wrong, so check several exams before keeping the change.
+
+## Orbit v7
+
+Choose `orbit@7` in Race. V7 looks for a straight track shared by one or more arms. It removes one, two or four edges at a time, shifts arms and stations along either adjacent hex direction, and deletes the corresponding travel instructions on every crossing in both directions. Each proposal must obey the puzzle's parts restrictions, solve the puzzle in the simulator and lower Sum. The pass iterates on successful edits. It skips bent or independent tracks, tracks outside 3–128 hexes, and tapes containing B or C. The v6 edits remain available. V7 also tries folding exact repetitions of the whole program.
+
+The same optimisation runs in the training polisher. Existing checkpoints and replay files work without conversion. Save a checkpoint and restart with `./start.sh --detach` to rebuild the native module. The fixed exam and the default search budget are unchanged.
+
+### Measuring packed batches
+
+The trainer packs observations by length in Rust, transfers tokens and coordinates once and gives the network a view of each group. Each group uses its own longest row. The original slot order is restored before the actor receives predictions. The Training tab shows the token and position bytes saved in the latest batch compared with padding every observation to the batch maximum. A single inference group saves 0% by this measure. Other tensors and model compute are excluded.
+
+From local-sim with the trainer environment active, set `REPLAY` to a saved selfplay.bin. Use the same file for each measurement. The GPU benchmark synchronises once per sample to measure preparation, including transfer and dtype conversion. It excludes forward and backward passes.
+
+```bash
+python scripts/compare-orbit.py .cache/orbit/v7 200 orbit@7 orbit@6
+python scripts/bench-polish.py .cache/orbit/v5-seeds.json --ms 50
+PYTHONPATH=trainer python scripts/bench-packed.py "$REPLAY" --device cuda:1 --runs 60
+```
+
+The Python extension still returns dense buffers by default. With a positive `bucket` width, `Replay.sample` and `SelfPlay.pending` append the packed-to-original row permutation as int32 bytes. Only token and position buffers change layout. Use `oml.data.packed_tensors` with that same width to align the other fields.

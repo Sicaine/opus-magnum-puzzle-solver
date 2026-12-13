@@ -44,3 +44,35 @@ def batch_tensors(sample, max_tok: int, n_slots: int, n_act: int, device, order=
     value = torch.from_numpy(_pack(np.frombuffer(val, np.float32)[:b], order)).to(device)
     source = _pack(np.frombuffer(src, np.uint8)[:b], order)
     return dict(toks=t, pos=p, ntok=n, mask=m, policy=policy, value=value, source=source, b=b)
+
+
+def packed_tensors(sample, width, n_slots, n_act, device):
+    """Transfer each packed buffer once and expose per-bucket views for the network."""
+    n, toks, pos, ntok, mask, *targets, permutation = sample
+    order = np.frombuffer(permutation, np.int32)
+    lengths = np.frombuffer(ntok, np.int32)[order]
+    def tensor(array):
+        return torch.from_numpy(array).to(device, non_blocking=True)
+
+    tk = tensor(np.frombuffer(toks, np.uint8).copy()).long().view(-1, n_slots)
+    ps = tensor(np.frombuffer(pos, np.int16).copy()).float().view(-1, 2)
+    nt = tensor(lengths).long()
+    mk = tensor(np.frombuffer(mask, np.uint8).reshape(n, n_act)[order]).bool()
+    chunks = []
+    offset = 0
+    for i in range(0, n, width):
+        sl = slice(i, min(i + width, n))
+        count = sl.stop - i
+        size = count * int(lengths[sl].max())
+        rows = slice(offset, offset + size)
+        chunks.append((sl, (tk[rows].view(count, -1, n_slots), ps[rows].view(count, -1, 2), nt[sl], mk[sl])))
+        offset += size
+    if offset != len(tk) or offset != len(ps):
+        raise ValueError("native batch and network bucket sizes disagree")
+    b = dict(b=n, chunks=chunks, order=order)
+    if targets:
+        pol, val, src = targets
+        b.update(policy=tensor(np.frombuffer(pol, np.float32).reshape(n, n_act)[order]),
+                 value=tensor(np.frombuffer(val, np.float32)[order]),
+                 source=np.frombuffer(src, np.uint8)[order])
+    return b

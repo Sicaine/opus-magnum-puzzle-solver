@@ -12,6 +12,8 @@ enum Edit {
     RemoveArm(usize),
     RemoveGlyph(usize),
     Spare,
+    Rail(super::orbit7::Cut),
+    Fold(usize),
 }
 
 fn options(arm: &ArmPart) -> Vec<(ArmType, String)> {
@@ -60,6 +62,7 @@ fn options(arm: &ArmPart) -> Vec<(ArmType, String)> {
 
 #[derive(Default)]
 pub struct Refinement {
+    extended: bool,
     source: Option<u32>,
     edits: VecDeque<Edit>,
     returns: Vec<Vec<(ArmType, String)>>,
@@ -67,6 +70,13 @@ pub struct Refinement {
     pub gains: u64,
 }
 impl Refinement {
+    pub fn extended() -> Self {
+        Self {
+            extended: true,
+            ..Self::default()
+        }
+    }
+
     fn reset(&mut self, p: &Puzzle, sol: &Solution, sum: u32) {
         self.source = Some(sum);
         self.edits.clear();
@@ -81,6 +91,30 @@ impl Refinement {
                 .any(|a| a.tape.len() > 2048 || a.start < 0 || a.start > 30000)
         {
             return;
+        }
+        if self.extended {
+            // A repeated program can sometimes be issued at its primitive period.
+            let period = sol.arms.iter().map(|a| a.tape.len()).max().unwrap_or(0);
+            if period > 1
+                && sol
+                    .arms
+                    .iter()
+                    .all(|a| a.tape.len() == period && !a.tape.contains(['B', 'C', 'X']))
+            {
+                for n in 1..=period / 2 {
+                    if period % n == 0
+                        && sol.arms.iter().all(|a| {
+                            a.tape.is_char_boundary(n)
+                                && a.tape.as_bytes()[n..] == a.tape.as_bytes()[..period - n]
+                        })
+                    {
+                        self.edits.push_back(Edit::Fold(n));
+                        break;
+                    }
+                }
+            }
+            self.edits
+                .extend(super::orbit7::cuts(sol).into_iter().map(Edit::Rail));
         }
         let mut starts: Vec<_> = sol.arms.iter().map(|a| a.start).collect();
         starts.sort_unstable();
@@ -163,6 +197,12 @@ impl Refinement {
     fn edit(&self, sol: &Solution, edit: Edit) -> Option<Solution> {
         let mut alt = sol.clone();
         match edit {
+            Edit::Rail(cut) => cut.apply(&mut alt)?,
+            Edit::Fold(n) => {
+                for arm in &mut alt.arms {
+                    arm.tape.truncate(n);
+                }
+            }
             Edit::Spare => alt.spare_track.clear(),
             Edit::Advance(start, gap) => {
                 for a in &mut alt.arms {
@@ -271,6 +311,12 @@ impl Orbit6 {
         Self {
             inner: Orbit5::new(p, seed),
             refine: Refinement::default(),
+        }
+    }
+    pub fn extended(p: &Puzzle, seed: u32) -> Self {
+        Self {
+            inner: Orbit5::new(p, seed),
+            refine: Refinement::extended(),
         }
     }
     fn improve(&mut self, end: Instant) {
