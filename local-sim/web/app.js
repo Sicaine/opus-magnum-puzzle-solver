@@ -91,6 +91,7 @@ const STRATEGY = {
 };
 const VERSION_NOTE = {
   'orbit@4': 'Synchronises a carrier with feeder arms.',
+  'orbit@8': 'Builds on v7. Starts arms closer to pickup, trims unused track, and tries shorter paths between operations. Every improvement must pass replay.',
   'orbit@7': 'Shortens straight tracks and adjusts every arm journey and station placement together. Replays edits before accepting a lower Sum.',
   'orbit@6': 'Optimises several arms together. It tries cheaper grippers, shorter return paths and earlier handoffs, then replays the complete machine.',
   'orbit@5': 'Two trained networks choose how much time to spend on compact assembly and rank factory layouts. The simulator verifies every machine after scheduling.',

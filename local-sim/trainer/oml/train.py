@@ -46,7 +46,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 DEFAULT_SETTINGS = {
     "imitation": {"mix_leaderboard": 0.4, "mix_solver": 0.3, "mix_hindsight": 0.3, "lr": 0.0003, "batch": 2048, "max_steps": 200000, "target_accuracy": 0.6, "auto_advance": True},
-    "selfplay": {"lookaheads": 16, "adaptive_search": False, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 1000, "reuse_limit": 8, "success_priority": 0.0, "macro_lookaheads": 8, "rollback": False, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True, "layout_scorer": True},
+    "selfplay": {"lookaheads": 16, "macro_programs": True, "adaptive_search": False, "auto_lookaheads": True, "lookaheads_max": 64, "difficulty_min": 2, "difficulty_max": 12, "auto_curriculum": True, "leaderboard_share": 0.2, "reward_percentile": 0.75, "w_cost": 1.0, "w_cycles": 1.0, "w_area": 1.0, "lr": 0.0002, "checkpoint_every": 1000, "reuse_limit": 8, "success_priority": 0.0, "macro_lookaheads": 8, "rollback": False, "eval_every": 3, "auto_pause": True, "plateau_steps": 20000, "fresh_layouts": True, "layout_scorer": True},
     "common": {"model": "small (7M)", "teacher": False, "inference_gpus": "0", "learner_gpus": "1", "replay_buffer": 14000000},
     "jobs": {"hindsight_job": True, "eval_job": True},
 }
@@ -202,6 +202,8 @@ class Trainer:
         self.sp = None
         self.sp_dirty = True
         self.best_sums: dict[str, int] = {}
+        self.taught_sums = {}
+        self.teaching = collections.Counter()
         self.recent = []  # recent self-play outcomes
         self.finished_imitation_sent = False
         self.eval_due = False
@@ -289,6 +291,7 @@ class Trainer:
         self.log(f"puzzles: {n_lb} leaderboard ({len(self.holdout_lb)} held out), {len(self.train_gen)} generated for training, {len(self.eval_gen)} generated for evaluation, {len(self.train_rich)} rich for training, {len(self.holdout_rich)} held out")
 
         excluded = self.holdout_gen + self.holdout_lb + self.holdout_rich
+        self.teaching_ids = set(self.train_gen + self.train_lb + self.train_rich) - set(excluded)
         blocked = set(excluded)
         cap = int(self.settings["common"]["replay_buffer"])
         self.replay = om.Replay(cap)
@@ -322,10 +325,10 @@ class Trainer:
             sums = json.loads(self.replay.add_solver_runs(lib, ids, a.teacher, a.teacher_ms, self.threads, a.max_len))
             # Preserve compact program labels. Only backfill generated misses
             # with the heavier factory runner, whose tapes can exceed max_len.
-            if a.factory_backfill and a.teacher != "orbit@7":
+            if a.factory_backfill and a.teacher != "orbit@8":
                 missing = sorted(set(self.train_gen) - sums.keys())
-                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@7", a.teacher_ms, self.threads, a.max_len))
-                self.log(f"orbit@7 backfill: {len(extra)}/{len(missing)} replayable programs")
+                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@8", a.teacher_ms, self.threads, a.max_len))
+                self.log(f"orbit@8 backfill: {len(extra)}/{len(missing)} replayable programs")
                 sums.update(extra)
             multi = sum(json.loads(lib.task_json("solver:" + pid))["arms"] > 1 for pid in sums)
             self.log(f"programs including {a.teacher} teacher: {len(sums)}/{len(ids)} programs ({multi} multi-arm), "
@@ -1046,10 +1049,11 @@ class Trainer:
                 self.episodes.append((pid.startswith("lb:"), self.puzzles.get(pid, {}).get("difficulty"), o["ok"], o.get("err"), o["period"], f["decisions"], f["reward"], o.get("progress", 0.0), sum(vals) / len(vals) if vals else None, o.get("last_closed", 0), self.family(pid)))
             if o["ok"] and (pid not in self.best_sums or o["sum"] < self.best_sums[pid]):
                 self.best_sums[pid] = o["sum"]
-                if where == "selfplay" and polish_left > 0 and pid in self.puzzles and f.get("solution"):
+                teach = where == "selfplay" or (where == "macro" and self.settings["selfplay"].get("macro_programs", True))
+                if teach and polish_left > 0 and pid in self.teaching_ids and f.get("solution"):
                     polish_left -= 1
                     try:
-                        self.polish_queue.put_nowait((self.run, self.replay, pid, f["solution"]))
+                        self.polish_queue.put_nowait((self.run, self.replay, pid, f["solution"], where, o["sum"]))
                     except queue.Full:
                         pass  # Optional improvements must never block the program actor.
                 rec = self.puzzles.get(pid, {}).get("record_sum")
@@ -1067,18 +1071,45 @@ class Trainer:
     def polish_worker(self):
         while not self.quit:
             try:
-                run, replay, pid, solution = self.polish_queue.get(timeout=.5)
+                run, replay, pid, solution, where, score = self.polish_queue.get(timeout=.5)
             except queue.Empty:
                 continue
             if run == self.run and replay is self.replay and self.status == "running" and not self.restarting:
-                self.polish_best(run, replay, pid, solution)
+                self.polish_best(run, replay, pid, solution, where, score)
 
-    def polish_best(self, run, replay, pid, solution):
-        """Search machines get no polish of their own: a better one is worth showing to the network."""
-        r = self.lib.polish(pid, json.dumps(solution), POLISH_MS)
-        if r and run == self.run and not self.restarting and json.loads(r)["improvements"]:
-            replay.add_solution(self.lib, pid, json.dumps(json.loads(r)["solution"]), 1.0, SRC_SOLVER, self.a.max_len)
-            self.rates["polished"].add()
+    def polish_best(self, run, replay, pid, solution, where, score):
+        """Teach the program policy from verified wins without blocking either actor."""
+        if pid not in self.teaching_ids:
+            return
+        raw = json.dumps(solution)
+        result = self.lib.polish(pid, raw, POLISH_MS)
+        if not result or run != self.run or replay is not self.replay or self.restarting:
+            return
+        best = json.loads(result)
+        previous = self.taught_sums.get(pid, float("inf"))
+        if best["sum"] >= previous:
+            return
+        if where == "macro":
+            if not self.settings["selfplay"].get("macro_programs", True):
+                return
+            # A shorter machine may require an offset loop the policy cannot
+            # express. Fall back to the original exact program in that case.
+            accepted = replay.add_verified_program(self.lib, pid, json.dumps(best["solution"]), best["sum"], self.a.max_len)
+            if not accepted and best["sum"] < score < previous:
+                accepted = replay.add_verified_program(self.lib, pid, raw, score, self.a.max_len)
+                best["sum"] = score
+        else:
+            accepted = best["sum"] < score and replay.add_solution(
+                self.lib, pid, json.dumps(best["solution"]), 1.0, SRC_SOLVER, self.a.max_len)
+        if run != self.run or replay is not self.replay or self.restarting:
+            return
+        if accepted:
+            self.taught_sums[pid] = best["sum"]
+            self.teaching[where] += 1
+            if best["sum"] < score:
+                self.rates["polished"].add()
+        elif where == "macro":
+            self.teaching["skipped"] += 1
 
     def family(self, pid):
         """Puzzle family from a generated puzzle's name, e.g. "Split pair"."""
@@ -1566,6 +1597,9 @@ class Trainer:
             self.la_window, self.la_step, self.cur_window, self.len_window = [], None, [], []
             self.recent.clear()
             self.episodes.clear()
+            self.best_sums.clear()
+            self.taught_sums.clear()
+            self.teaching.clear()
             self.search_lengths.clear()
             self.batch_shape.clear()
             for q in self.durations.values():
@@ -1695,6 +1729,7 @@ class Trainer:
         queued = self.baseline_due or self.eval_due
         status = {"actor_phase": phase, "actor_seconds": round(age), "learner": self.learner_state, "macro_budget": self.macro_budget(), "seconds": duration,
                   "reuse": round(self.rates["ordinary_draws"].rate() / fresh, 2) if fresh else None}
+        status["teaching"] = dict(self.teaching)
         status["batch"] = self.batch_shape.copy()
         recent = list(self.search_lengths)
         status["shortened"] = sum(x for x, _ in recent) / max(1, sum(n for _, n in recent))
@@ -1796,7 +1831,7 @@ def main(argv=None):
     p.add_argument("--leaderboard-json", default=None, help="default: <repo>/src/leaderboard.json")
     p.add_argument("--results", default=None, help="opus-lab-results.json from the server (classical solutions)")
     p.add_argument("--factory-backfill", action=argparse.BooleanOptionalAction, default=None,
-                   help="try orbit@7 on generated teacher misses (default on for 2x4090)")
+                   help="try orbit@8 on generated teacher misses (default on for 2x4090)")
     p.add_argument("--teacher", default="orbit@4", help="classical demonstration runner")
     p.add_argument("--teacher-ms", type=int, help="milliseconds per training puzzle, 0 disables (2x4090 default 50)")
     p.add_argument("--expert-share", type=float, help="known layout fraction within eligible program families")

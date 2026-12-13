@@ -14,6 +14,8 @@ enum Edit {
     Spare,
     Rail(super::orbit7::Cut),
     Fold(usize),
+    Route(super::orbit8::Route),
+    Prefix(usize),
 }
 
 fn options(arm: &ArmPart) -> Vec<(ArmType, String)> {
@@ -63,17 +65,28 @@ fn options(arm: &ArmPart) -> Vec<(ArmType, String)> {
 #[derive(Default)]
 pub struct Refinement {
     extended: bool,
+    routes: bool,
     source: Option<u32>,
     edits: VecDeque<Edit>,
     returns: Vec<Vec<(ArmType, String)>>,
     pub tried: u64,
     pub gains: u64,
+    route_trials: u64,
+    route_gains: u64,
+    last_edit: &'static str,
 }
 impl Refinement {
     pub fn extended() -> Self {
         Self {
             extended: true,
             ..Self::default()
+        }
+    }
+
+    pub fn routed() -> Self {
+        Self {
+            routes: true,
+            ..Self::extended()
         }
     }
 
@@ -192,11 +205,23 @@ impl Refinement {
         for i in 0..sol.glyphs.len().min(64) {
             self.edits.push_back(Edit::RemoveGlyph(i));
         }
+        if self.routes {
+            self.edits
+                .extend(super::orbit8::boundaries(sol).into_iter().map(Edit::Prefix));
+            self.edits
+                .extend(super::orbit8::proposals(sol).into_iter().map(Edit::Route));
+        }
     }
 
     fn edit(&self, sol: &Solution, edit: Edit) -> Option<Solution> {
         let mut alt = sol.clone();
         match edit {
+            Edit::Prefix(end) => {
+                for arm in &mut alt.arms {
+                    arm.tape.truncate(end);
+                }
+            }
+            Edit::Route(route) => route.apply(&mut alt)?,
             Edit::Rail(cut) => cut.apply(&mut alt)?,
             Edit::Fold(n) => {
                 for arm in &mut alt.arms {
@@ -282,6 +307,10 @@ impl Refinement {
                 continue;
             }
             self.tried += 1;
+            let routed = matches!(edit, Edit::Route(_) | Edit::Prefix(_));
+            if routed {
+                self.route_trials += 1;
+            }
             if let Some(sc) = evaluate(
                 p,
                 &candidate,
@@ -294,6 +323,16 @@ impl Refinement {
             {
                 if sc.sum < score.sum {
                     self.gains += 1;
+                    if routed {
+                        self.route_gains += 1;
+                    }
+                    self.last_edit = match edit {
+                        Edit::Route(_) => "Orbit v8 arm routing",
+                        Edit::Prefix(_) => "Orbit v8 shorter loop",
+                        Edit::Rail(_) => "Orbit v7 track compression",
+                        Edit::Fold(_) => "Orbit v7 period folding",
+                        _ => "Orbit v6 joint refinement",
+                    };
                     return Some((candidate, sc));
                 }
             }
@@ -319,6 +358,12 @@ impl Orbit6 {
             refine: Refinement::extended(),
         }
     }
+    pub fn routed(p: &Puzzle, seed: u32) -> Self {
+        Self {
+            inner: Orbit5::new(p, seed),
+            refine: Refinement::routed(),
+        }
+    }
     fn improve(&mut self, end: Instant) {
         while Instant::now() < end {
             let b = self.inner.base();
@@ -326,7 +371,8 @@ impl Orbit6 {
             let Some((sol, score)) = self.refine.run(&b.p, &best.sol, best.score, end) else {
                 break;
             };
-            self.inner.accept_refinement(sol, score);
+            self.inner
+                .accept_refinement(sol, score, self.refine.last_edit);
         }
     }
 }
@@ -373,6 +419,9 @@ impl Solver for Orbit6 {
     fn progress(&self) -> serde_json::Value {
         let mut v = self.inner.progress();
         v["joint"] = serde_json::json!({"tried":self.refine.tried,"improved":self.refine.gains,"pending":self.refine.edits.len()});
+        if self.refine.routes {
+            v["routing"] = serde_json::json!({"tried":self.refine.route_trials,"improved":self.refine.route_gains});
+        }
         v["evals"] = (v["evals"].as_u64().unwrap_or_default() + self.refine.tried).into();
         v
     }

@@ -16,8 +16,8 @@ pub struct Orbit5 {
     total_ms: f64,
 }
 impl Orbit5 {
-    pub(super) fn accept_refinement(&mut self, sol: Solution, score: Score) {
-        self.factory.orbit_seed(&sol, score, "Orbit v6 joint refinement");
+    pub(super) fn accept_refinement(&mut self, sol: Solution, score: Score, how: &str) {
+        self.factory.orbit_seed(&sol, score, how);
     }
     pub fn new(p: &Puzzle, seed: u32) -> Self {
         let mut factory = Foundry::new(p, seed);

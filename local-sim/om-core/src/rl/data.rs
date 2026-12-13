@@ -107,14 +107,22 @@ pub fn replay_to(ep: &Episode, j: usize) -> Env {
     };
     let start = || { let mut e = Env::new(ep.task.clone(), ep.max_len); if let Some(r) = &ep.mrec { e.attach(r.clone()); } e };
     if ep.exec.len() < MARK_EVERY { return run(start(), 0, j); }
+    // Keep the old snapshot count, but spend every slot on a nonzero
+    // prefix. The initial board can be reconstructed directly. Space the
+    // marks evenly, including the final partial interval.
+    let stride = ep.exec.len().div_ceil(ep.exec.len().div_ceil(MARK_EVERY) + 1);
+    if j < stride { return run(start(), 0, j); }
     let marks = ep.marks.get_or_init(|| {
         let mut env = start();
-        let mut out = vec![env.clone()];
-        for k in 1..=(ep.exec.len() - 1) / MARK_EVERY { env = run(env, (k - 1) * MARK_EVERY, k * MARK_EVERY); out.push(env.clone()); }
+        let mut out = vec![];
+        for k in 1..=(ep.exec.len() - 1) / stride {
+            env = run(env, (k - 1) * stride, k * stride);
+            out.push(env.clone());
+        }
         out
     });
-    let k = j / MARK_EVERY;
-    run(marks[k].clone(), k * MARK_EVERY, j)
+    let k = (j / stride).min(marks.len());
+    run(marks[k - 1].clone(), k * stride, j)
 }
 /// Longest self-play episode on a layout with a known machine, in cycles.
 const SELFPLAY_LIMIT: u32 = 256;
@@ -291,16 +299,49 @@ impl Batch {
     }
 }
 
+/// Absolute endpoints keep the remaining weighted draws valid after a FIFO
+/// eviction. Arc handles stay valid when the global checkpoint order shifts.
+#[derive(Default)]
+struct DecisionIndex(std::collections::VecDeque<(usize, Arc<Episode>)>);
+impl DecisionIndex {
+    fn append(&mut self, ep: &Arc<Episode>) {
+        let end = self.0.back().map_or(0, |x| x.0) + ep.exec.len();
+        self.0.push_back((end, ep.clone()));
+    }
+    fn remove(&mut self, ep: &Arc<Episode>) {
+        if self.0.front().is_some_and(|x| Arc::ptr_eq(&x.1, ep)) {
+            self.0.pop_front();
+        } else {
+            // The macro bucket mixes permanent demos and evictable games.
+            let i = self.0.iter().position(|x| Arc::ptr_eq(&x.1, ep)).unwrap();
+            self.0.remove(i);
+            for (end, _) in self.0.range_mut(i..) { *end -= ep.exec.len(); }
+        }
+    }
+    fn draw(&self, rng: &mut Rng) -> (Arc<Episode>, usize) {
+        let (end, first) = self.0.front().unwrap();
+        let base = end - first.exec.len();
+        let x = base + rng.int(self.0.back().unwrap().0 - base);
+        let i = self.0.partition_point(|(end, _)| *end <= x);
+        let (end, ep) = &self.0[i];
+        (ep.clone(), x - (end - ep.exec.len()))
+    }
+}
+
+fn solved_game(ep: &Episode) -> bool {
+    kind(ep) == SRC_SELFPLAY as usize && ep.outcome.as_ref().is_some_and(|o| o.ok)
+}
+
 pub struct Replay {
     pub eps: std::collections::VecDeque<Arc<Episode>>,
     pub capacity: usize,
     pub decisions: usize,
     prefix: Vec<usize>,
-    sources: [Vec<(usize, usize)>; N_KINDS],
-    solved: Vec<(usize, usize)>,
+    sources: [DecisionIndex; N_KINDS],
+    solved: DecisionIndex,
+    oldest: [Option<usize>; 4],
     pub produced: u64,
     pub sampled: u64,
-    dirty: bool,
     pub added: [u64; 4],
     by_src: [usize; N_KINDS],
     /// largest share of the buffer self-play may take before it evicts its own oldest episodes
@@ -309,7 +350,7 @@ pub struct Replay {
 
 impl Replay {
     pub fn new(capacity_decisions: usize) -> Replay {
-        Replay { eps: Default::default(), capacity: capacity_decisions, decisions: 0, prefix: vec![], sources: Default::default(), solved: vec![], produced: 0, sampled: 0, dirty: true, added: [0; 4], by_src: [0; N_KINDS], selfplay_share: 0.7 }
+        Replay { eps: Default::default(), capacity: capacity_decisions, decisions: 0, prefix: vec![], sources: Default::default(), solved: DecisionIndex::default(), oldest: [None; 4], produced: 0, sampled: 0, added: [0; 4], by_src: [0; N_KINDS], selfplay_share: 0.7 }
     }
     pub fn push(&mut self, ep: Episode) {
         if ep.exec.is_empty() { return; }
@@ -317,7 +358,11 @@ impl Replay {
         self.added[ep.source.min(3) as usize] += 1;
         if kind(&ep) == SRC_SELFPLAY as usize { self.produced += ep.exec.len() as u64; }
         self.by_src[kind(&ep)] += ep.exec.len();
-        self.eps.push_back(Arc::new(ep));
+        let ep = Arc::new(ep);
+        self.oldest[ep.source.min(3) as usize].get_or_insert(self.eps.len());
+        self.sources[kind(&ep)].append(&ep);
+        if solved_game(&ep) { self.solved.append(&ep); }
+        self.eps.push_back(ep);
         // When full, evict the oldest self-play episode while self-play holds more than
         // `selfplay_share` of the buffer, otherwise the oldest hindsight episode (or self-play when
         // no hindsight is left). Leaderboard and solver demonstrations are a fixed set that cannot
@@ -325,35 +370,31 @@ impl Replay {
         while self.decisions > self.capacity {
             let sp = self.by_src[SRC_SELFPLAY as usize] as f64;
             let first = if sp > self.selfplay_share * self.capacity as f64 { SRC_SELFPLAY } else { SRC_HINDSIGHT };
-            let Some(idx) = self.eps.iter().position(|e| e.source == first).or_else(|| self.eps.iter().position(|e| e.source >= SRC_HINDSIGHT)) else { break };
-            self.dirty = true;
+            let Some(idx) = self.oldest[first as usize].or_else(|| self.oldest[2..].iter().flatten().copied().min()) else { break };
             let old = self.eps.remove(idx).unwrap();
+            let src = old.source.min(3);
+            for pos in self.oldest.iter_mut().flatten() {
+                if *pos > idx { *pos -= 1; }
+            }
+            self.oldest[src as usize] = self.eps.range(idx..)
+                .position(|e| e.source.min(3) == src).map(|i| idx + i);
+            self.prefix.truncate(idx);
+            self.sources[kind(&old)].remove(&old);
+            if solved_game(&old) { self.solved.remove(&old); }
             self.decisions -= old.exec.len();
             self.by_src[kind(&old)] -= old.exec.len();
         }
     }
     /// Decisions by kind (`N_KINDS`).
     pub fn counts(&self) -> [usize; N_KINDS] { self.by_src }
-    fn rebuild(&mut self) {
-        // Appends extend the indexes. Only removals invalidate old positions.
-        if self.dirty {
-            self.prefix.clear();
-            for index in &mut self.sources { index.clear(); }
-            self.solved.clear();
-        }
+    // Uniform draws alone need the global prefix. Extend from the first
+    // evicted position to preserve exact insertion order and RNG behaviour.
+    fn extend_prefix(&mut self) {
         let mut s = self.prefix.last().copied().unwrap_or(0);
-        for (i, e) in self.eps.iter().enumerate().skip(self.prefix.len()) {
-            let len = e.exec.len();
-            s += len;
+        for e in self.eps.range(self.prefix.len()..) {
+            s += e.exec.len();
             self.prefix.push(s);
-            let k = kind(e);
-            let index = &mut self.sources[k];
-            index.push((index.last().map_or(0, |p| p.0) + len, i));
-            if k == SRC_SELFPLAY as usize && e.outcome.as_ref().is_some_and(|o| o.ok) {
-                self.solved.push((self.solved.last().map_or(0, |p| p.0) + len, i));
-            }
         }
-        self.dirty = false;
     }
 
     pub fn pick(&mut self, b: usize, seed: u32, augment: bool, weights: Option<[f32; N_KINDS]>) -> Vec<(Arc<Episode>, usize, i32)> {
@@ -363,7 +404,7 @@ impl Replay {
     /// Draw a source by total mass, then a decision within it. Rare sources
     /// cannot exhaust a rejection budget. Unweighted draws keep the old RNG sequence.
     pub fn pick_mixed(&mut self, b: usize, seed: u32, augment: bool, weights: Option<[f32; N_KINDS]>, priority: f64) -> Vec<(Arc<Episode>, usize, i32)> {
-        if self.dirty || self.prefix.len() != self.eps.len() { self.rebuild(); }
+        if weights.is_none() { self.extend_prefix(); }
         if self.decisions == 0 { return vec![]; }
         let mut rng = Rng::new(seed.max(1));
         let mut picks = Vec::with_capacity(b);
@@ -377,23 +418,21 @@ impl Replay {
             if total == 0. { return picks; }
         }
         for _ in 0..b {
-            let (ei, j) = if weights.is_some() {
+            let (ep, j) = if weights.is_some() {
                 let target = rng.next_f64() * total;
                 let k = ends.partition_point(|&end| end <= target);
                 let mut index = &self.sources[k];
                 if k == SRC_SELFPLAY as usize {
                     self.sampled += 1;
-                    if priority > 0. && !self.solved.is_empty() && rng.chance(priority) { index = &self.solved; }
+                    if priority > 0. && !self.solved.0.is_empty() && rng.chance(priority) { index = &self.solved; }
                 }
-                let x = rng.int(index.last().unwrap().0);
-                let i = index.partition_point(|&(end, _)| end <= x);
-                (index[i].1, x - if i == 0 { 0 } else { index[i - 1].0 })
+                index.draw(&mut rng)
             } else {
                 let x = rng.int(self.decisions);
                 let i = self.prefix.partition_point(|&p| p <= x);
-                (i, x - if i == 0 { 0 } else { self.prefix[i - 1] })
+                (self.eps[i].clone(), x - if i == 0 { 0 } else { self.prefix[i - 1] })
             };
-            picks.push((self.eps[ei].clone(), j, if augment { rng.int(6) as i32 } else { 0 }));
+            picks.push((ep, j, if augment { rng.int(6) as i32 } else { 0 }));
         }
         picks
     }
@@ -539,8 +578,16 @@ impl Replay {
         self.eps.retain(|e| e.source != src);
         self.decisions = self.eps.iter().map(|e| e.exec.len()).sum();
         self.by_src = [0; N_KINDS];
-        for e in &self.eps { self.by_src[kind(e)] += e.exec.len(); }
-        self.dirty = true;
+        self.prefix.clear();
+        self.oldest = [None; 4];
+        self.sources = Default::default();
+        self.solved = Default::default();
+        for (i, e) in self.eps.iter().enumerate() {
+            self.oldest[e.source.min(3) as usize].get_or_insert(i);
+            self.by_src[kind(e)] += e.exec.len();
+            self.sources[kind(e)].append(e);
+            if solved_game(e) { self.solved.append(e); }
+        }
     }
 }
 

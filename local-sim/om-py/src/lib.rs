@@ -322,7 +322,7 @@ impl Library {
             let start = std::time::Instant::now();
             let budget = std::time::Duration::from_secs_f64(ms.max(0.) / 1000.);
             let end = start + budget;
-            let mut joint = om_core::solvers::orbit6::Refinement::extended();
+            let mut joint = om_core::solvers::orbit6::Refinement::routed();
             let (mut sol, mut score) = (sol, score);
             while let Some(next) = joint.run(&p, &sol, score, start + budget / 5) {
                 (sol, score) = next;
@@ -613,6 +613,25 @@ impl Replay {
         Ok(json!({ "added": added, "skipped": skipped, "with_end": with_end, "puzzles": sums.len() }).to_string())
     }
 
+    /// Turn a solved construction into an instruction demo only when its
+    /// exact END action reproduces the reported Sum on the training layout.
+    fn add_verified_program(&self, py: Python<'_>, lib: &Library, puzzle_id: &str,
+                            solution_json: &str, expected: u32, max_len: u32) -> PyResult<bool> {
+        let p = lib.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
+        let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
+        Ok(py.allow_threads(|| {
+            if !om_core::solvers::foundry::retime::permitted(&p, &sol) { return false; }
+            let Ok(ep) = demo_from_solution(&p.id, &p, &sol, max_len, 1., SRC_SOLVER) else { return false; };
+            if ep.exec.last() != Some(&b'!') { return false; }
+            let mut env = replay_to(&ep, ep.exec.len() - 1);
+            if env.done { return false; }
+            env.step(END);
+            if !env.outcome.is_some_and(|o| o.ok && o.sum == expected) { return false; }
+            self.inner.lock().unwrap().push(ep);
+            true
+        }))
+    }
+
     /// One solution (JSON) as a demonstration with the given value target and source
     /// (0 leaderboard, 1 solver, 2 hindsight, 3 self-play).
     fn add_solution(&self, lib: &Library, puzzle_id: &str, solution_json: &str, value: f32, source: u8, max_len: u32) -> PyResult<bool> {
@@ -743,7 +762,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 4, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 5, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 

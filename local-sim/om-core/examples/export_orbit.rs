@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let out = PathBuf::from(args.next().ok_or("supply a new output directory")?);
     let ms: u64 = args.next().unwrap_or("500".into()).parse()?;
-    let solver = args.next().unwrap_or("orbit@7".into());
+    let solver = args.next().unwrap_or("orbit@8".into());
     let filter = args.collect::<Vec<_>>();
     fs::create_dir(&out)?;
     let puzzles = leaderboard_puzzles(include_str!("../../../src/leaderboard.json"));
@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !filter.is_empty() && !filter.contains(&p.name) {
             continue;
         }
-        if !matches!(solver.as_str(), "orbit@5" | "orbit@6" | "orbit@7") && !analyze_cached(&p).supported {
+        if !matches!(solver.as_str(), "orbit@5" | "orbit@6" | "orbit@7" | "orbit@8") && !analyze_cached(&p).supported {
             continue;
         }
         let mut sv = make_solver(&solver, &p, 12345).ok_or("unknown solver")?;
