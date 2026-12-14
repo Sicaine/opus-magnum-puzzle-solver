@@ -321,7 +321,7 @@ The benchmark uses Pattern Metal and eleven other large cases, alternating runne
 
 Open **Race → Technique discoveries** and try **Sweep** with Orbit 12 or Evolution 7 enabled. The green line counts admissions to the collection, including restored and replacement entries. A retired motion can be counted again if rediscovered. Dots mark new evolved entries. The gold line counts verified first solves and strict improvements over the best sum across the field on another puzzle ID. A transfer can tie a score an independent run achieves later. The graph measures reuse, not a speedup over a control run.
 
-Open History to see the motion, source, receiving puzzle and score change. Hover a motion for the instruction letters. The horizontal axis advances once per event. Restored motions are labelled separately. The last 160 events and up to 512 motions persist in the existing results file. Delete saved results also clears this history. Old files are replayed once to build the initial collection.
+Open History to see the motion, source, receiving puzzle and score change. Hover a motion for the instruction letters. The horizontal axis advances once per event. Restored motions are labelled separately. The last 160 events and up to 4,096 motions persist in the existing results file. Delete saved results also clears this history. Old files are replayed once to build the initial collection.
 
 - All unseeded race runners can contribute. Seeded leaderboard copies neither teach nor receive motions. Standalone benchmarks have no shared state.
 - The extractor inspects at most 2,048 ticks, 32 arms and 32 patterns per solution. It ignores waits, empty returns and reagent wheels, folds reflected swings and pivots together and keeps strokes with 1–16 motion instructions. Different puzzle IDs can have similar chemistry.
@@ -334,6 +334,13 @@ Open **Race → Technique discoveries → Active family lines**. Each row gives 
 
 - **Mutation** deletes, duplicates, swaps or substitutes instructions in a loaded stroke. **Splice** joins a prefix and suffix, avoiding immediate reversals at the join and collapsing a shared boundary instruction. Both operate independently of a particular board.
 - **Pair** coordinates two strokes. The extractor also records up to eight overlapping pairs within its 32-pattern limit. For example, `aa|1|d` means the second arm grabs one tick later. Internal waits and relative handedness matter for pairs. **Retime** changes the pickup delay and **reflect** mirrors the second stroke. Pair replay needs an existing multi-arm solution. It tries replacing two loaded intervals, shortening the tapes or preserving drop positions. The simulator must confirm the new score and both changed pickup sites must carry the proposed motion.
-- Failed proposals never enter the collection. A child that improves a machine can immediately become a parent. Once all 512 slots are filled, admission favours replacing tested, low-win entries with many attempts. A less successful newcomer cannot evict a higher-win motion.
+- Failed proposals never enter the collection. A child that improves a machine can immediately become a parent. Once all 4,096 slots are filled, admission favours replacing tested, low-win entries with many attempts. A less successful newcomer cannot evict a higher-win motion.
 - The last 4,096 rejected experiments are remembered by a hash of the target puzzle, incumbent machine, score and motion. The solver can retry after the incumbent changes or the deadline interrupts a trial. The cache and active families persist with the results or training checkpoint.
 - Race counts strict field improvements and first solves. Training counts individual polishing improvements. Several steps can improve the same candidate before one demonstration is accepted. Neither graph nor count measures generalisation to the held-out exam.
+
+
+### Scaling the collection
+
+Race and Training each have a separate 4,096-entry limit. Selection rotates through the collection and uses small tournaments for successful motions. Crossover scans overlapping windows of 32 entries. This bounds the work of choosing parents while race workers share the collection. Active family lines displays up to 100 rows, sorted by generation and wins.
+
+The trainer keeps its collection in Rust. It sends counts and the latest evolved win back to Python after polishing. Checkpoints retain the previous JSON format and the training split check. To compare the JSON and native interfaces, source `env.sh` in `local-sim` and run `python scripts/bench-techniques.py`. The benchmark uses a zero search budget to isolate call overhead. It does not measure GPU throughput or solve quality.

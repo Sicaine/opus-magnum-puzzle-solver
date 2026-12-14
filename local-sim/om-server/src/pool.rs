@@ -13,6 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+// Keep explicit settings authoritative. With a local trainer, reserve most
+// logical CPUs for replay, search, data loading and GPU submission.
+fn worker_budget(cores:usize, requested:usize, max:usize, training:bool)->usize {
+    if requested>0 { requested.min(max) } else if training { (cores/4).max(1) } else { cores }
+}
+
 pub fn detected_cores() -> usize { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,7 +102,8 @@ pub struct Pool {
     /// machines a puzzle's runners start from (the seeded copies of the leaderboard puzzles)
     pub seeds: RwLock<HashMap<String, Vec<om_core::Solution>>>,
     jobs: Mutex<HashMap<JobKey, Arc<Mutex<Job>>>>,
-    active: RwLock<Vec<Arc<Mutex<Job>>>>,
+    active: RwLock<Arc<[Arc<Mutex<Job>>]>>,
+    training_until: AtomicU64,
     pub techniques: Mutex<Book>,
     // Forget waits for in-flight slices so stale jobs cannot repopulate the book.
     run_guard: RwLock<()>,
@@ -128,12 +135,21 @@ impl Pool {
             cores, max_threads,
             config: RwLock::new(Config { running: false, mode: Mode::Focus, focus: String::new(), threads, enabled, lineup: default_lineup(), compare: None, set: "lb".into(), slice_ms: 50.0 }),
             puzzles: RwLock::new(HashMap::new()), sets: RwLock::new(HashMap::new()), seeds: RwLock::new(HashMap::new()),
-            jobs: Mutex::new(HashMap::new()), active: RwLock::new(vec![]), techniques: Mutex::new(Book::default()), run_guard: RwLock::new(()), cursor: AtomicUsize::new(0),
+            jobs: Mutex::new(HashMap::new()), active: RwLock::new(Arc::from([])), training_until: AtomicU64::new(0), techniques: Mutex::new(Book::default()), run_guard: RwLock::new(()), cursor: AtomicUsize::new(0),
             results: Mutex::new(HashMap::new()), evals_total: AtomicU64::new(0), busy_ns: AtomicU64::new(0), dirty: AtomicBool::new(false),
             data_path, config_path, shutdown: AtomicBool::new(false), started: Instant::now(),
         })
     }
-    pub fn threads_in_use(&self) -> usize { let t = self.config.read().unwrap().threads; if t == 0 { self.cores } else { t.min(self.max_threads) } }
+    pub fn local_training(&self) -> bool {
+        self.started.elapsed().as_millis() < self.training_until.load(Ordering::Relaxed) as u128
+    }
+    pub fn trainer_heartbeat(&self, running: bool) {
+        let until = if running { self.started.elapsed().as_millis() as u64 + 15_000 } else { 0 };
+        self.training_until.store(until, Ordering::Relaxed);
+    }
+    pub fn threads_in_use(&self) -> usize {
+        worker_budget(self.cores,self.config.read().unwrap().threads,self.max_threads,self.local_training())
+    }
 
     pub fn add_puzzles(&self, set: &str, list: Vec<Puzzle>) {
         let mut ps = self.puzzles.write().unwrap();
@@ -155,7 +171,8 @@ impl Pool {
         match cfg.mode {
             Mode::Focus => {
                 let on: Vec<&String> = on.iter().filter(|r| supported(r, &cfg.focus)).collect();
-                let replicas = (self.threads_in_use() / on.len().max(1)).max(1);
+                // Keep replicas available when a paused trainer releases the CPU.
+                let replicas = (worker_budget(self.cores,cfg.threads,self.max_threads,false) / on.len().max(1)).max(1);
                 for r in &on { for k in 0..replicas { keys.push(((*r).clone(), cfg.focus.clone(), k)); } }
             }
             Mode::Sweep => {
@@ -171,7 +188,7 @@ impl Pool {
             let j = jobs.entry(k.clone()).or_insert_with(|| Arc::new(Mutex::new(self.new_job(k)))).clone();
             act.push(j);
         }
-        *self.active.write().unwrap() = act;
+        *self.active.write().unwrap() = act.into();
     }
     fn new_job(&self, (rid, pid, replica): &JobKey) -> Job {
         let p = self.puzzles.read().unwrap().get(pid).cloned().expect("puzzle");
@@ -394,6 +411,18 @@ impl Pool {
 #[cfg(test)]
 mod technique_tests {
     use super::*;
+    #[test]
+    fn manual_and_automatic_worker_budgets() {
+        assert_eq!(worker_budget(24,0,48,true),6);
+        assert_eq!(worker_budget(24,0,48,false),24);
+        assert_eq!(worker_budget(24,12,48,true),12);
+        assert_eq!(worker_budget(1,0,2,true),1);
+        let pool = Pool::new(0,None,None);
+        pool.trainer_heartbeat(true);
+        assert!(pool.local_training());
+        pool.trainer_heartbeat(false);
+        assert_eq!(pool.threads_in_use(),pool.cores);
+    }
     #[test]
     fn share_replay_restore_and_forget() {
         let path = std::env::temp_dir().join(format!("motion-test-{}.json", std::process::id()));

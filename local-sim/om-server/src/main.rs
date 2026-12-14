@@ -129,7 +129,7 @@ async fn serve(args: &[String]) {
     println!("open http://{addr}");
     let p2 = pool.clone();
     let t2 = training.clone();
-    axum::serve(listener, router).with_graceful_shutdown(async move { let _ = tokio::signal::ctrl_c().await; p2.stop(); t2.mark(); t2.save(); println!("saved; bye"); }).await.unwrap();
+    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async move { let _ = tokio::signal::ctrl_c().await; p2.stop(); t2.mark(); t2.save(); println!("saved; bye"); }).await.unwrap();
 }
 
 // ---------------------------------------------------------------- API
@@ -155,7 +155,8 @@ async fn api_puzzle(State(app): State<Arc<App>>, Query(q): Query<IdQ>) -> Respon
 }
 #[derive(Deserialize)] struct StateQ { pid: Option<String> }
 async fn api_techniques(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
-    Json(app.pool.techniques.lock().unwrap().summary())
+    let snapshot = app.pool.techniques.lock().unwrap().clone();
+    Json(snapshot.summary())
 }
 
 async fn api_state(State(app): State<Arc<App>>, Query(q): Query<StateQ>) -> Json<serde_json::Value> {
@@ -175,8 +176,8 @@ async fn api_state(State(app): State<Arc<App>>, Query(q): Query<StateQ>) -> Json
     for ((rid, p), r) in res.iter() { if let Some(b) = &r.best { list.entry(p.clone()).or_insert_with(|| serde_json::json!({})).as_object_mut().unwrap().insert(rid.clone(), b.score.sum.into()); } }
     let uptime = pool.started.elapsed().as_secs_f64();
     let busy = pool.busy_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
-    let book = pool.techniques.lock().unwrap();
-    Json(serde_json::json!({ "motionRevision": book.revision(), "motionTrials": book.trials, "config": cfg, "pid": pid, "cores": pool.cores, "threadsInUse": pool.threads_in_use(), "evalsPerSec": rate, "evalsTotal": total, "uptime": uptime, "busySeconds": busy, "runners": runners, "list": list, "saved": res.values().filter(|r| r.best.is_some()).count() }))
+    let (revision, trials) = { let book = pool.techniques.lock().unwrap(); (book.revision(),book.trials) };
+    Json(serde_json::json!({ "localTraining":pool.local_training(), "motionRevision": revision, "motionTrials": trials, "config": cfg, "pid": pid, "cores": pool.cores, "threadsInUse": pool.threads_in_use(), "evalsPerSec": rate, "evalsTotal": total, "uptime": uptime, "busySeconds": busy, "runners": runners, "list": list, "saved": res.values().filter(|r| r.best.is_some()).count() }))
 }
 #[derive(Deserialize)]
 struct Control {
@@ -274,7 +275,17 @@ async fn api_train_metrics(State(app): State<Arc<App>>, Query(q): Query<MetricsQ
 async fn api_train_control(State(app): State<Arc<App>>, Json(a): Json<serde_json::Value>) -> Response {
     match app.training.control(&a) { Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(), Err(e) => (StatusCode::BAD_REQUEST, e).into_response() }
 }
-async fn api_train_report(State(app): State<Arc<App>>, Json(r): Json<serde_json::Value>) -> Json<serde_json::Value> { Json(app.training.report(&r)) }
+async fn api_train_report(State(app): State<Arc<App>>, axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, Json(r): Json<serde_json::Value>) -> Json<serde_json::Value> {
+    let mut reply = app.training.report(&r);
+    if peer.ip().is_loopback() {
+        app.pool.trainer_heartbeat(r["status"] == "running");
+        let running = app.pool.config.read().unwrap().running;
+        if reply.is_object() {
+            reply["raceWorkers"] = serde_json::json!(if running {app.pool.threads_in_use()} else {0});
+        }
+    }
+    Json(reply)
+}
 
 // ---------------------------------------------------------------- CLI benchmarks
 fn bench(args: &[String]) {

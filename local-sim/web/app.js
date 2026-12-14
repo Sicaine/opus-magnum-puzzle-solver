@@ -64,7 +64,7 @@ function motionEvent(e) {
 }
 function motionFamilies(entries) {
   if (!entries.length) return 'Waiting for a mutation or combination to improve a machine.';
-  return [...entries].sort((a,b) => b.lineage.generation - a.lineage.generation || b.wins - a.wins)
+  return [...entries].sort((a,b) => b.lineage.generation - a.lineage.generation || b.wins - a.wins).slice(0, 100)
     .map(e => `<div><b>G${e.lineage.generation}</b> · ${esc(e.lineage.method)} · ${e.lineage.parents.map(motionGlyph).join(' + ')} → <strong>${motionGlyph(e.moves)}</strong> · ${e.wins} wins</div>`).join('');
 }
 function motionPlot(events) {
@@ -89,7 +89,7 @@ async function refreshMotions(st) {
   try {
     const b = await api('/api/techniques');
     const recent = b.events.slice().reverse();
-    $('motion-count').innerHTML = `<b>${b.count} active</b> · ${b.evolved || 0} evolved · <i>${b.transfers} transfers</i>`;
+    $('motion-count').innerHTML = `<b>${b.count}/${b.limit} active</b> · ${b.evolved || 0} evolved · <i>${b.transfers} transfers</i>`;
     $('motion-families').innerHTML = motionFamilies(b.ancestry || []);
     $('motion-inventory').textContent = (b.paired || 0) + ' two-arm techniques active · ' + (b.replacements || 0) + ' replacements';
     $('motion-plot').innerHTML = motionPlot(b.events);
@@ -108,6 +108,11 @@ async function poll() {
     void refreshMotions(st);
     const c = st.config;
     S.running = c.running; S.mode = c.mode; S.enabled = c.enabled; S.lineupIds = c.lineup; S.compare = c.compare; S.threads = c.threads; S.set = c.set;
+    // A lifetime average divided by today's worker count jumps when Auto resizes.
+    const interval = st.uptime - S.uptime;
+    S.workerBusy = S.running && S.uptime && interval > 0 && S.threadsInUse === st.threadsInUse
+      ? Math.min(100, Math.max(0, 100 * (st.busySeconds - S.busy) / (interval * st.threadsInUse))) : null;
+    S.localTraining = !!st.localTraining;
     S.threadsInUse = st.threadsInUse; S.cores = st.cores; S.rate = st.evalsPerSec; S.busy = st.busySeconds; S.uptime = st.uptime; S.saved = st.saved;
     if (!S.sel) { S.sel = c.focus; }
     S.listSums = st.list || {};
@@ -636,12 +641,12 @@ function renderPanel() {
   const L = lineup();
   const chips = L.map((r) => `<button class="chip" data-r="${r.id}" aria-pressed="${!!S.enabled[r.id]}" title="${esc(r.desc)}"><i class="dot" style="background:${r.color}"></i>${r.name}</button>`).join('');
   const cmp = S.compare ? `<span class="note">Comparing ${FAM_NAMES[S.compare] || S.compare} versions</span><button class="chip" id="cmp-exit">Exit compare</button>` : '';
-  const util = S.uptime > 0 && S.threadsInUse ? Math.min(100, 100 * S.busy / (S.uptime * S.threadsInUse)) : 0;
+  const util = S.workerBusy == null ? '–' : S.workerBusy.toFixed(0) + '%';
   const html = `<div class="chips" role="group" aria-label="Solvers">${chips}<button class="chip ghost" id="all-on">All on</button><button class="chip ghost" id="all-off">All off</button>${cmp}</div>
     <div class="knobs">
       <label class="field" for="threads">Threads <input id="threads" type="number" min="1" max="${S.info ? S.info.maxThreads : 64}" value="${S.threadsInUse}"></label>
       <button class="chip ghost" id="threads-auto" aria-pressed="${!S.threads}">Auto</button>
-      <span class="note mono">${S.running ? S.threadsInUse : 0} workers · ${S.cores} cores · ${Math.round(S.rate).toLocaleString()} sims/s · ${util.toFixed(0)}% busy</span>
+      <span class="note mono">${S.running ? S.threadsInUse : 0} workers · ${S.cores} logical CPUs${S.localTraining && !S.threads ? " · Auto sharing with trainer" : ""} · ${Math.round(S.rate).toLocaleString()} sims/s · ${util} busy</span>
       <span class="note">${S.saved} results saved</span>
       <button class="chip danger" id="forget">🗑 Delete saved results…</button>
     </div>`;
