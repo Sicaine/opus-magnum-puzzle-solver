@@ -18,18 +18,23 @@ class Patterns:
     """
     def __init__(self, examples):
         rows = np.log1p(np.asarray(examples, dtype=np.float64))
-        self.hardware = ridge(rows[:, :36], rows[:, 36:42])
-        # Learn which local arrangements occur in working machines. Timing is
-        # a target, never an input from the answer when ranking a blank board.
-        self.stations = ridge(rows[:, :36], rows[:, 46:52])
-        self.startup = ridge(rows[:, :52], rows[:, 52:53])
-        self.performance = ridge(rows[:, :53], rows[:, 53:56])
+        # Geometry of the product is known even before choosing hardware.
+        chemistry = np.r_[0:36, 52:55]
+        self.chemistry = chemistry
+        self.hardware = ridge(rows[:, chemistry], rows[:, 36:42])
+        self.stations = ridge(rows[:, chemistry], rows[:, np.r_[46:52, 55:60]])
+        # Six process labels and startup are training targets only.
+        self.process = ridge(rows[:, :60], rows[:, 60:67])
+        self.performance = ridge(rows[:, :67], rows[:, 67:70])
 
     def scores(self, lib, names):
-        raw = np.frombuffer(lib.pattern_features(names), np.float32).reshape(-1, 52)
+        raw = np.frombuffer(lib.pattern_features(names), np.float32).reshape(-1, 60)
         x = np.log1p(raw)
-        mismatch = np.abs(self.hardware(x[:, :36]) - x[:, 36:42]).sum(axis=1)
-        mismatch += .5 * np.abs(self.stations(x[:, :36]) - x[:, 46:52]).sum(axis=1)
-        startup = self.startup(x).clip(0, np.log1p(96))
-        period, reuse, total = self.performance(np.column_stack((x, startup))).T
-        return -total - .15 * mismatch - .1 * period + .05 * reuse
+        chemistry = x[:, self.chemistry]
+        mismatch = np.abs(self.hardware(chemistry) - x[:, 36:42]).sum(axis=1)
+        mismatch += .5 * np.abs(self.stations(chemistry) - x[:, np.r_[46:52, 55:60]]).sum(axis=1)
+        process = self.process(x).clip(0, np.log1p(3000))
+        period, reuse, total = self.performance(np.column_stack((x, process))).T
+        parallel, _, _, _, travel, cadence, _ = process.T
+        return (-total - .15 * mismatch - .1 * period + .05 * reuse
+                + .04 * parallel - .04 * travel - .08 * cadence)

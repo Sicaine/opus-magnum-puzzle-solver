@@ -180,10 +180,15 @@ def n_params(m: nn.Module) -> int:
     return sum(p.numel() for p in m.parameters())
 
 
-def losses(logits, value, policy, value_t, value_weight: float = 0.5):
+def losses(logits, value, policy, value_t, value_weight: float = 0.5, assembly=None):
     """Soft-target cross-entropy (search policies or one-hot demonstrations) + value MSE."""
     logp = F.log_softmax(logits, dim=-1)
-    pl = -(policy * logp.clamp_min(-1e4)).sum(-1).mean()
+    per_move = -(policy * logp.clamp_min(-1e4)).sum(-1)
+    # Bounded emphasis for coordinated demonstration moves. No change
+    # to the observation vocabulary, inference or the value target.
+    if assembly is not None:
+        per_move = per_move * (1.0 + .25 * assembly.float())
+    pl = per_move.mean()
     vl = F.mse_loss(value, value_t)
     acc = (logits.argmax(-1) == policy.argmax(-1)).float().mean()
     return pl + value_weight * vl, pl.detach(), vl.detach(), acc.detach()

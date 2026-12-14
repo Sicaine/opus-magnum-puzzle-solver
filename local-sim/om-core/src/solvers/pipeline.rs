@@ -85,6 +85,7 @@ fn embed(reagent: &[Cell], target: &[Cell], used: &[bool]) -> Option<Vec<usize>>
 
 #[derive(Clone, Debug)]
 pub(crate) struct Plant {
+    deadline: Option<Instant>,
     pub(crate) rt: Runtime,
     fragments: Vec<Vec<Fragment>>,
     pub(crate) st: State,
@@ -124,7 +125,7 @@ impl Plant {
         let rec = an.recipe.as_ref()?;
         let allowed = rt.glyphs.iter().map(|g| g.kind).filter(|&g| rec.count(g) > 0).collect();
         let order = (0..sol.arms.iter().filter(|a| a.kind == ArmType::Piston).count()).collect();
-        Some(Plant { order, rt, fragments, st, tape: vec![], arm: 0, reach, hand, buffers, allowed, elements, reserved: FxHashSet::default(), nodes: 0, why: "", bonds: 0, log: None, phase: "other", lazy: false, spent: Default::default() })
+        Some(Plant { deadline: None, order, rt, fragments, st, tape: vec![], arm: 0, reach, hand, buffers, allowed, elements, reserved: FxHashSet::default(), nodes: 0, why: "", bonds: 0, log: None, phase: "other", lazy: false, spent: Default::default() })
     }
     fn fail<T>(&mut self, why: &'static str) -> Option<T> { self.why = why; None }
     fn slot(&self, id: u32) -> Option<u32> { self.st.alive_atoms().find(|(_, a)| a.id == id).map(|(s, _)| s) }
@@ -175,7 +176,7 @@ impl Plant {
         let path = |nodes: &[(u32, u8)], mut i: u32| { let mut p = vec![]; while i != 0 { p.push(nodes[i as usize].1); i = nodes[i as usize].0; } p.reverse(); p };
         if goal(from) { found.push((vec![], from.clone())); if found.len() >= max { return found; } }
         while let Some((i, s)) = q.pop_front() {
-            if nodes.len() > limit { break; }
+            if nodes.len() > limit || (i % 64 == 0 && self.deadline.is_some_and(|t| Instant::now() >= t)) { break; }
             let extra: &[u8] = if !regrip { &[] } else if s.arms[me].grabbing { b"r" } else {
                 let g = State::grip_pos(&arm, &s.arms[me], 0);
                 if s.at(g.0, g.1).map_or(false, |x| mol.contains(&s.atoms[x as usize].id)) { b"f" } else { &[] }
@@ -360,6 +361,7 @@ impl Plant {
         let cells: Vec<Hex> = uns.iter().flat_map(|p| [p.0, p.1]).collect();
         let mut work = vec![id];
         while let Some(id) = work.pop() {
+            if self.deadline.is_some_and(|t| Instant::now() >= t) { return false; }
             let mol = self.molecule(id);
             if mol.len() < 2 { continue; }
             // nearest the track first, so what is left stays clear of it; leaves first, so a split leaves a single atom
@@ -527,6 +529,7 @@ impl Plant {
         let mut done_bonds: FxHashSet<(usize, usize, bool)> = FxHashSet::default();
         let mut fringe: Vec<(usize, usize, u8)> = order.iter().flat_map(|&i| adj[i].iter().map(move |&(j, b)| (i, j, b))).collect();
         while !fringe.is_empty() {
+            if self.deadline.is_some_and(|t| Instant::now() >= t) { return self.fail("assembly budget"); }
             let k = (0..fringe.len()).max_by_key(|&k| { let (_, j, _) = fringe[k]; (order.contains(&j), cells[j].1, rng.int(1000)) })?;
             let (i, j, b) = fringe.swap_remove(k);
             if !done_bonds.insert((i.min(j), i.max(j), b != 0)) { continue; }
@@ -882,7 +885,9 @@ fn analysis_of(p: &Puzzle, analyze: fn(&Puzzle) -> Analysis) -> Analysis {
     analyze(&q)
 }
 
-pub struct Pipeline { /// carries and cycles by purpose, of the last machine recorded
+pub struct Pipeline {
+    pub(crate) stop_at: Option<Instant>,
+    /// carries and cycles by purpose, of the last machine recorded
     pub spent: std::collections::BTreeMap<&'static str, (u32, u32)>, base: Base, tries: u64, fails: FxHashMap<&'static str, u32>, nodes: u64, store: i32, loops: u32, zone: i32, /// try tight layouts (no free hex between parts) on every other attempt
     pub tight: bool, /// buffers next to the bonders (`foundry`)
     pub near: bool, /// a second piston for the supply on some attempts (needs `near`), and a retimer for what is built
@@ -898,7 +903,7 @@ impl Pipeline {
     pub fn with_analysis(p: &Puzzle, seed: u32, zone: i32, an: Analysis) -> Pipeline {
         let mut base = Base::new(p, seed);
         base.an = an;
-        Pipeline { guide: false, proposal: None, collect: false, spent: Default::default(), base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0, zone, tight: false, near: false, supply: false, force: 0, retime: None }
+        Pipeline { stop_at: None, guide: false, proposal: None, collect: false, spent: Default::default(), base, tries: 0, fails: FxHashMap::default(), nodes: 0, store: 0, loops: 0, zone, tight: false, near: false, supply: false, force: 0, retime: None }
     }
     /// One independent supervised example, including failed builds.
     pub fn label(p: &Puzzle, an: &Analysis, seed: u32, zone: i32, mode: u8) -> Option<(Vec<f32>,Option<Best>)> {
@@ -954,6 +959,7 @@ impl Pipeline {
         };
         let Some((mut sol, buffers, fragments, hand)) = layout else { *self.fails.entry("layout").or_default() += 1; return };
         let Some(mut plant) = Plant::new(&p, &an, &sol, buffers, fragments, hand) else { *self.fails.entry("compile").or_default() += 1; return };
+        plant.deadline = self.stop_at;
         plant.lazy = near && t % 4 < 2;
         // supply arms first, the lowest first; the assembly arm (index 0) last
         if supply { plant.order.reverse(); }
@@ -964,6 +970,7 @@ impl Pipeline {
         let start = plant.st.clone();
         let mut first = true;
         'run: while !finished(&plant) {
+            if self.stop_at.is_some_and(|t| Instant::now() >= t) { return; }
             for &o in &order {
                 if finished(&plant) { break 'run; }
                 if plant.st.out_count[o] >= target { continue; }

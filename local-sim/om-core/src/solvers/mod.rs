@@ -21,6 +21,7 @@ mod orbit8;
 pub mod orbit9;
 pub mod orbit10;
 pub mod orbit11;
+pub mod orbit12;
 pub mod guide;
 pub mod assembly;
 
@@ -116,6 +117,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("orbit@9", "Orbit v9: phased feeders, shared stations and overlapping deliveries"),
     ("orbit@10", "Orbit v10: shared stations, preserved fragments and parallel lines"),
     ("orbit@11", "Orbit v11: invention, reverse delivery and architecture search"),
+    ("orbit@12", "Orbit v12: radial assembly and evolving partial machines"),
     ("planner@1", "Planner v1: uniform random hub layouts + A* over cyclic programs"),
     ("planner@2", "Planner v2: learned hub layouts + A*"),
     ("planner@3", "Planner v3: v2 + tracks (up to three rings of stations), deeper search"),
@@ -126,6 +128,7 @@ pub const RUNNERS: &[(&str, &str)] = &[
     ("evolution@4", "Evolution v4: v3 + swaps a one-gripper arm for a multi-gripper arm to drop its empty walks"),
     ("evolution@5", "Evolution v5: v4 + machines from every runner as seeds, turned copies of a machine feeding one output"),
     ("evolution@6", "Evolution v6: v5 + removes hand-offs, neutral walks, stops splitting at the input rate limit"),
+    ("evolution@7", "Evolution v7: partial assemblies, transport bonds and motion crossover"),
     ("hybrid@1", "Hybrid: planner seeds -> neighbourhood descent + GA polish"),
     ("nrpa@1", "Monte Carlo: nested rollout policy adaptation, planner warm start"),
     ("nrpa@2", "Monte Carlo v2: policy keyed on distance to the goal, 160 steps, tracks, Planner v4 warm start"),
@@ -143,6 +146,8 @@ pub fn make_solver(key: &str, p: &Puzzle, seed: u32) -> Option<Box<dyn Solver>> 
         "orbit@9" => Box::new(orbit9::Orbit9::new(p, seed)),
         "orbit@10" => Box::new(orbit10::Orbit10::new(p, seed)),
         "orbit@11" => Box::new(orbit11::Orbit11::new(p, seed)),
+        "orbit@12" => Box::new(orbit12::Search::new(p,seed,false)),
+        "evolution@7" => Box::new(orbit12::Search::new(p,seed,true)),
         "orbit@7" => Box::new(orbit6::Orbit6::extended(p, seed)),
         "orbit@6" => Box::new(orbit6::Orbit6::new(p, seed)),
         "orbit@5" => Box::new(orbit5::Orbit5::new(p, seed)),

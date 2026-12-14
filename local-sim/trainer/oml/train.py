@@ -327,10 +327,10 @@ class Trainer:
             sums = json.loads(self.replay.add_solver_runs(lib, ids, a.teacher, a.teacher_ms, self.threads, a.max_len))
             # Preserve compact program labels. Only backfill generated misses
             # with the heavier factory runner, whose tapes can exceed max_len.
-            if a.factory_backfill and a.teacher != "orbit@11":
+            if a.factory_backfill and a.teacher != "orbit@12":
                 missing = sorted(set(self.train_gen) - sums.keys())
-                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@11", a.teacher_ms, self.threads, a.max_len))
-                self.log(f"orbit@11 backfill: {len(extra)}/{len(missing)} replayable programs")
+                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@12", a.teacher_ms, self.threads, a.max_len))
+                self.log(f"orbit@12 backfill: {len(extra)}/{len(missing)} replayable programs")
                 sums.update(extra)
             multi = sum(json.loads(lib.task_json("solver:" + pid))["arms"] > 1 for pid in sums)
             self.log(f"programs including {a.teacher} teacher: {len(sums)}/{len(ids)} programs ({multi} multi-arm), "
@@ -714,7 +714,7 @@ class Trainer:
                     frac = (sl.stop - sl.start) / b["b"]
                     with torch.autocast(self.dev_learn.type, dtype=torch.bfloat16, enabled=self.dev_learn.type == "cuda"):
                         logits, value, intent = self.model_c(*inputs, handling=True)
-                    loss, pl, vl, _ = losses(logits, value, b["policy"][sl], b["value"][sl])
+                    loss, pl, vl, _ = losses(logits, value, b["policy"][sl], b["value"][sl], assembly=b["assembly"][sl])
                     # Only held-object decisions in demonstrations have labels.
                     # Average over all rows so rare labels cannot dominate a bucket.
                     aux = F.cross_entropy(intent, b["intent"][sl] - 1, ignore_index=-1, reduction="sum")
@@ -1853,7 +1853,7 @@ def main(argv=None):
     p.add_argument("--leaderboard-json", default=None, help="default: <repo>/src/leaderboard.json")
     p.add_argument("--results", default=None, help="opus-lab-results.json from the server (classical solutions)")
     p.add_argument("--factory-backfill", action=argparse.BooleanOptionalAction, default=None,
-                   help="try orbit@11 on generated teacher misses (default on for 2x4090)")
+                   help="try orbit@12 on generated teacher misses (default on for 2x4090)")
     p.add_argument("--teacher", default="orbit@4", help="classical demonstration runner")
     p.add_argument("--teacher-ms", type=int, help="milliseconds per training puzzle, 0 disables (2x4090 default 50)")
     p.add_argument("--expert-share", type=float, help="known layout fraction within eligible program families")

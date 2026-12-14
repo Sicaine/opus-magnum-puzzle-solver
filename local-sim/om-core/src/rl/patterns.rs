@@ -69,6 +69,46 @@ pub fn features(t: &Task) -> Vec<f32> {
         .filter(|a| a.track.is_some() && a.len > 1)
         .count() as f32;
     row.extend(motifs);
+    // Geometry and demand only. No timing or demonstrated instructions.
+    let products = &t.puzzle.products;
+    let (order, degree) = products
+        .iter()
+        .map(crate::solvers::orbit12::radial::symmetry)
+        .max()
+        .unwrap_or_default();
+    let demand = products
+        .iter()
+        .flat_map(|m| &m.atoms)
+        .filter(|a| is_metal(a.el))
+        .count();
+    let count = |kind| t.layout.glyphs.iter().filter(|g| g.kind == kind).count() as f32;
+    let rails: usize = t
+        .layout
+        .arms
+        .iter()
+        .filter_map(|a| a.track.as_ref())
+        .map(|r| r.hexes.len())
+        .sum();
+    let pivots = reach
+        .iter()
+        .filter(|r| {
+            t.layout
+                .glyphs
+                .iter()
+                .filter(|g| g.kind == GlyphType::Bonder)
+                .any(|g| r.contains(&(g.u, g.v)))
+        })
+        .count();
+    row.extend([
+        order as f32,
+        degree as f32,
+        demand as f32,
+        count(GlyphType::Prolif),
+        count(GlyphType::Unbonder),
+        rails as f32,
+        pivots as f32,
+        t.layout.arms.iter().filter(|a| a.kind.wheel()).count() as f32,
+    ]);
     row
 }
 pub fn example(ep: &Episode) -> Option<Vec<f32>> {
@@ -109,23 +149,57 @@ pub fn example(ep: &Episode) -> Option<Vec<f32>> {
         }
     }
     let rt = compile(&ep.task.puzzle, &s, CompileOpts::default()).ok()?;
-    let mut st = State::new(&rt, true, false);
+    let mut st = State::new(&rt, true, true);
     let mut uses = 0u32;
+    let mut simultaneous = 0;
+    let mut peak_degree = 0;
+    let mut first = None;
+    let mut busy = vec![0u32; n];
     let mut grabbing = vec![false; n];
     while !st.done && st.err.is_none() && st.cycle < 3000 {
         st.step(&rt, None);
+        if st.out_count.first().copied().unwrap_or(0) > 0 {
+            first.get_or_insert(st.cycle);
+        }
+        let mut active = 0;
         for (i, a) in st.arms.iter().enumerate() {
+            if !rt.arms[i].kind.wheel() {
+                if let Some(h) = a.held.iter().find(|&&h| h != NO_ATOM) {
+                    active += 1;
+                    busy[i] += 1;
+                    peak_degree = peak_degree.max(st.atoms[*h as usize].b.count_ones());
+                }
+            }
             if !grabbing[i] && a.held.iter().any(|&h| h != NO_ATOM) {
                 uses += 1
             }
             grabbing[i] = a.grabbing;
         }
+        simultaneous = simultaneous.max(active);
     }
     if !st.done || st.err.is_some() {
         return None;
     }
     let mut row = features(&ep.task);
     let sum = solution_cost(&s) + st.cycle + st.area?.len() as u32;
+    // Targets measured on the verified replay. The most heavily used
+    // carrier is described by reach, independent of arm ordering.
+    let carrier = busy
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, v)| **v)
+        .map_or(0, |(i, _)| s.arms[i].len);
+    let events = st.ev.unwrap_or_default();
+    let cadence =
+        (st.cycle - first.unwrap_or(st.cycle)) as f32 / rt.target.saturating_sub(1).max(1) as f32;
+    row.extend([
+        simultaneous as f32,
+        peak_degree as f32,
+        carrier as f32,
+        events[GlyphType::Unbonder.idx()] as f32,
+        crate::solvers::orbit12::explore::travel(&s) as f32,
+        cadence,
+    ]);
     row.push(rt.arms.iter().map(|a| a.start).max().unwrap_or(0) as f32);
     row.extend([rt.period as f32, uses as f32 / n as f32, sum as f32]);
     Some(row)
@@ -144,7 +218,21 @@ pub(super) fn intent(mut env: Env, ep: &Episode, j: usize) -> u8 {
     if !a.held.iter().any(|&h| h != NO_ATOM) {
         return 0;
     }
-    match ep.exec[j] {
+    // Upper bit 3 marks an assembly decision on a highly connected
+    // held atom or while several carriers cooperate. Labels only.
+    let central = a
+        .held
+        .iter()
+        .any(|&h| h != NO_ATOM && env.st.atoms[h as usize].b.count_ones() >= 3);
+    let cooperating = env.st.arms.iter().enumerate().any(|(i, b)| {
+        i != k && !env.task.rt.arms[i].kind.wheel() && b.held.iter().any(|&h| h != NO_ATOM)
+    });
+    let emphasis = if !env.task.rt.arms[k].kind.wheel() && (central || cooperating) {
+        8
+    } else {
+        0
+    };
+    let label = match ep.exec[j] {
         b'a' | b'd' | b'w' | b's' | b'g' | b't' => 1,
         b'q' | b'e' => 2,
         b'r' if env.n_arms() > 1 => {
@@ -171,12 +259,17 @@ pub(super) fn intent(mut env: Env, ep: &Episode, j: usize) -> u8 {
                             })
                     })
                 {
-                    return 4;
+                    return 4 | emphasis;
                 }
             }
             3
         }
         b'r' => 3,
         _ => 0,
+    };
+    if label == 0 {
+        0
+    } else {
+        label | emphasis
     }
 }
