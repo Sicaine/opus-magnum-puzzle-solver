@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use ArmType::*;
 
 const GRIPS: [ArmType; 4] = [Arm6, Arm2, Arm3, Arm1];
-fn arm(kind: ArmType, u: i32, v: i32, rot: i32, tape: String) -> ArmPart {
+pub(super) fn arm(kind: ArmType, u: i32, v: i32, rot: i32, tape: String) -> ArmPart {
     ArmPart {
         kind,
         u,
@@ -17,7 +17,7 @@ fn arm(kind: ArmType, u: i32, v: i32, rot: i32, tape: String) -> ArmPart {
         track: None,
     }
 }
-fn io(idx: usize, u: i32, v: i32) -> IoPart {
+pub(super) fn io(idx: usize, u: i32, v: i32) -> IoPart {
     IoPart { idx, u, v, rot: 0 }
 }
 fn station(kind: GlyphType, u: i32, v: i32) -> GlyphPart {
@@ -25,7 +25,7 @@ fn station(kind: GlyphType, u: i32, v: i32) -> GlyphPart {
 }
 
 // A stroke keeps the molecule until all turns and pivots are complete.
-fn stroke(turn: i32, pivot: i32, return_home: bool) -> String {
+pub(super) fn stroke(turn: i32, pivot: i32, return_home: bool) -> String {
     let mut s = format!(
         "f{}{}r",
         orbit::turn(turn, 6),
@@ -386,6 +386,9 @@ pub struct Orbit9 {
     lines: Lines,
 }
 impl Orbit9 {
+    pub(super) fn station_win(&mut self, s: Solution, sc: Score) {
+        self.inner.constructed(s, sc);
+    }
     pub fn new(p: &Puzzle, seed: u32) -> Self {
         Self {
             inner: orbit6::Orbit6::routed(p, seed),
