@@ -40,7 +40,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", default=str(Path(os.environ.get("OML_RUNS") or REPO / "local-sim" / "runs") / "solver-demos.jsonl"))
     p.add_argument("--leaderboard-json", default=str(REPO / "src" / "leaderboard.json"))
-    p.add_argument("--runners", default=",".join(["orbit@9", "orbit@8", "orbit@7", "orbit@6", "orbit@5", "orbit@4", *RUNNERS]))
+    p.add_argument("--runners", default=",".join(["orbit@10", "orbit@9", "orbit@8", "orbit@7", "orbit@6", "orbit@5", "orbit@4", *RUNNERS]))
     p.add_argument("--threads", type=int, default=12)
     p.add_argument("--ms", type=float, default=5000, help="search time per puzzle and solver")
     p.add_argument("--gen-seeds", type=int, default=200, help="as the trainer's profile")
