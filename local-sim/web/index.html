@@ -360,6 +360,29 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
   .motions > summary::after { grid-area: 1 / 2; }
   #motion-latest, #motion-plot { grid-column: 1 / -1; }
 }
+#insights .panel { padding: 18px; }
+#insights p, #insights small, #ix-stamp, .ix-axis { color: var(--muted); font-size: 12px; }
+#insights p { margin: 10px 0 0; }
+#insights h2 { margin: 0; font-size: 16px; }
+.ix-controls, .ix-axis { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
+.ix-controls { margin-bottom: 14px; justify-content: flex-start; }
+.ix-controls select { color:var(--ink); background:var(--panel); font:inherit; border:1px solid var(--line); padding:6px; border-radius:6px; }
+.ix-controls label { display: flex; gap: 8px; align-items: center; }
+#ix-stamp { margin-left: auto; }
+#ix-content { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 14px; align-items: start; }
+#ix-metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 6px; }
+#ix-metrics button { padding: 10px; text-align: left; background: transparent; color: var(--muted); border: 1px solid var(--line); border-radius: 6px; cursor: pointer; font-size: 12px; }
+#ix-metrics strong { display: block; font: 500 21px var(--font-mono); color: var(--ink); margin-top: 6px; }
+#ix-metrics button[aria-pressed=true] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+#insights svg { display: block; height: 145px; width: 100%; margin-top: 12px; }
+#ix-model svg { height: 82px; }
+.ix-scroll { overflow: auto; max-height: 390px; margin-top: 12px; }
+#insights table { border-collapse: collapse; width:100%; font-size:13px; font-variant-numeric:tabular-nums; }
+#insights th, #insights td { text-align: right; padding: 8px; border-bottom: 1px solid var(--line); }
+#insights th { position: sticky; top:0; background: var(--panel); }
+#insights :is(th,td):first-child { text-align: left; overflow-wrap: anywhere; min-width: 120px; }
+@media (max-width: 1000px) { #ix-content { grid-template-columns: minmax(0,1fr); } }
+@media (max-width: 600px) { #ix-metrics { grid-template-columns: repeat(2, minmax(0,1fr)); } #ix-stamp { margin-left: 0; } }
 </style>
 
 <header class="top">
@@ -367,6 +390,7 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
   <div class="seg tabs" role="tablist" aria-label="View">
     <button id="tab-race" role="tab" aria-pressed="true">Race</button>
     <button id="tab-train" role="tab" aria-pressed="false">Training</button>
+    <button id="tab-insights" role="tab" aria-pressed="false">Techniques</button>
   </div>
   <div></div>
 </header>
@@ -439,6 +463,19 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
   </section>
 </main>
 
+<section id="insights" hidden aria-label="Technique learning">
+  <div class="ix-controls">
+    <label>Source <select id="ix-source"><option value="race">Race</option><option value="training">Training</option></select></label>
+    <label>Period <select id="ix-period"><option value="hours">24 hours</option><option value="week" selected>7 days</option><option value="quarter">90 days</option></select></label>
+    <span id="ix-stamp">Loading technique history…</span>
+  </div>
+  <div id="ix-content" hidden>
+    <section class="panel"><div id="ix-metrics"></div><div id="ix-bars"></div><p id="ix-note"></p></section>
+    <section class="panel" id="ix-model"></section>
+    <section class="panel" id="ix-rank"></section>
+    <section class="panel" id="ix-stations"></section>
+  </div>
+</section>
 <section id="training" hidden aria-label="Training">
   <div class="t-status" id="t-status"></div>
   <div class="t-pipeline" id="t-pipeline"></div>
@@ -465,5 +502,6 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
 </footer>
 
 <script src="/engine.js"></script>
+<script src="/insights.js"></script>
 <script src="/app.js"></script>
 <script src="/train.js"></script>

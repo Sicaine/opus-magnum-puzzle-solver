@@ -115,6 +115,8 @@ async fn serve(args: &[String]) {
         .route("/api/puzzle", get(api_puzzle))
         .route("/api/state", get(api_state))
         .route("/api/techniques", get(api_techniques))
+        .route("/api/techniques/insights", get(api_insights))
+        .route("/insights.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], include_str!("../../web/insights.js")) }))
         .route("/api/control", post(api_control))
         .route("/api/import", post(api_import))
         .route("/api/results/add", post(api_results_add))
@@ -154,6 +156,13 @@ async fn api_puzzle(State(app): State<Arc<App>>, Query(q): Query<IdQ>) -> Respon
     match app.pool.puzzles.read().unwrap().get(&q.id) { Some(p) => Json(p.as_ref().clone()).into_response(), None => StatusCode::NOT_FOUND.into_response() }
 }
 #[derive(Deserialize)] struct StateQ { pid: Option<String> }
+async fn api_insights(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    let race = app.pool.techniques.lock().unwrap().clone();
+    let race = race.insights();
+    let st = app.training.state.lock().unwrap();
+    let training = st.insights.as_ref().filter(|(id,_)| Some(id)==st.active.as_ref()).map(|(_,v)|v);
+    Json(serde_json::json!({"race":race, "training":training, "run":st.active}))
+}
 async fn api_techniques(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     let snapshot = app.pool.techniques.lock().unwrap().clone();
     Json(snapshot.summary())

@@ -189,14 +189,22 @@ impl Book {
         let mut h = rustc_hash::FxHasher::default();
         h.write_u64(context);
         h.write(x.moves.as_bytes());
+        if x.station.is_some() {
+            self.bind_station(&mut x, p, seed)?;
+            x.station.as_ref()?.hash_plan(&mut h);
+        }
         let key = h.finish();
         (!self.rejected.contains(&key)).then_some((x, key))
     }
 
-    pub fn observe(&mut self, x: &Pattern, key: u64, trial: &Trial, end: Instant) {
+    pub fn observe(&mut self, p: &Puzzle, x: &Pattern, key: u64, trial: &Trial, end: Instant) {
+        let complete = Instant::now() < end;
+        if trial.checked > 0 && (complete || trial.win.is_some()) {
+            self.predictor.feedback(p, x, trial.win.is_some());
+        }
         self.tried(x, trial.checked);
         // A timeout may leave useful placements untested.
-        if trial.win.is_none() && Instant::now() < end && !self.rejected.contains(&key) {
+        if trial.win.is_none() && complete && !self.rejected.contains(&key) {
             if self.rejected.len() >= 4096 {
                 self.rejected.pop_front();
             }
