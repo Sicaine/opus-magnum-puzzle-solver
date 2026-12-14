@@ -227,3 +227,33 @@ python scripts/compare-orbit.py .cache/orbit/v9 200 orbit@9 orbit@8
 ```
 
 The two focal puzzles are development cases. Independent omsim replay of the unseeded v9 outputs gave 70 gold, 61 cycles, 17 area for Airship Fuel and 90 gold, 62 cycles, 11 area for Refined Gold, both with zero overlap. Use the fixed held-out exam to judge any training benefit.
+
+## Orbit v10
+
+Select `orbit@10` in Race. This runner keeps v9 and searches additional station designs. Ordinary bonding and a multi-bonder can now compete on recipes with at least two product bonds. The multi-bonder pass uses a separate copy of the recipe analysis, leaving the original solver and older runners intact.
+
+The designs were developed by studying five [community leaderboard machines](https://github.com/zachtronics-leaderboards/om-leaderboard/tree/91b38e095f442a07e49f3de4eed163dfa2f4db56). The solver uses relative sockets and motion sequences derived from those designs. It selects them by chemistry and searches parameters, including start offsets and output poses. It reads no record files at solve time.
+
+| Development case | Construction | Gold | Cycles | Area | Sum |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Health Tonic | Grip an intact reagent and pivot it between two donations | 50 | 49 | 18 | 117 |
+| Hair Product | Two different grippers take turns on the same input | 60 | 60 | 14 | 134 |
+| Seal Solvent | A rotating salt chain meets a projected metal | 100 | 87 | 23 | 210 |
+| Warming Tonic | A rotor loads a multi-bonder while a short track carries the intermediate | 100 | 74 | 24 | 198 |
+| Invisible Ink | Two half-turn copies of one station share Animismus | 160 | 92 | 32 | 284 |
+
+A partial replay locates matching free products. Full replay must deliver every copy. The search covers a bounded set of geometries and offsets, with no promise of perpetual throughput. For supplied machines with 2–8 arms and a period of up to 128, the separate phase repair pass tries offsets for individual arms and equal synchronised tapes. It does not enumerate every combination of independent offsets.
+
+### Learning from delayed programs
+
+The trainer stores the start and length of each compiled demonstration tape as optional replay metadata. These labels stay out of the model's input tokens. A loop that fits the demonstration limit may use up to 32 additional startup cycles, capped at the configured limit. For example, Invisible Ink's 91-cycle loop and 11-cycle offset fit a 96-cycle limit. Its expanded 102-cycle demonstration still has no artificial END. The pattern learner reconstructs the original per-arm loops and checks all deliveries before using them. Older snapshots remain readable. Previously skipped records become available when demonstrations are reloaded from source.
+
+Training layout refreshes also try multi-bonders. The CPU scorer learns counts of local arrangements such as shared inputs, bonding and conversion stations reachable by multiple arms, multi-atom inputs and long arms on tracks. It predicts startup delay from the layout before estimating period, reuse and Sum. The fixed exam sampler keeps its previous settings. The five development cases are useful regression tests and cannot independently establish ML generalisation.
+
+Restart from the repository root with `./start.sh --detach` to rebuild the native module. Existing model weights can be resumed. To reproduce the comparison, run from local-sim after building the release binaries and matching extension.
+
+```bash
+cargo test --release -p om-core -p om-server
+python -m unittest discover -s trainer
+python scripts/compare-orbit.py .cache/orbit/v10 200 orbit@10 orbit@9
+```

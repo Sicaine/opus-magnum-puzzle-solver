@@ -120,7 +120,7 @@ if [ "$ACTION" = start ]; then
   # build before stopping: a compile error must not take down what is running
   say "== building (only what changed)"
   (cd "$LS" && cargo build --release -q)
-  if [ "$TRAINER" = 1 ] && ! python -c 'import json, om; assert json.loads(om.constants()).get("trainer_flow") == 6' 2>/dev/null; then bash "$LS/scripts/build-om.sh"; fi
+  if [ "$TRAINER" = 1 ] && ! python -c 'import json, om; assert json.loads(om.constants()).get("trainer_flow") == 7' 2>/dev/null; then bash "$LS/scripts/build-om.sh"; fi
   stop_previous
   if curl -sf -m 2 "http://127.0.0.1:$PORT/api/info" >/dev/null 2>&1; then
     echo "port $PORT is answering but no opus-lab server of this checkout was found: is another copy running?"; exit 1
