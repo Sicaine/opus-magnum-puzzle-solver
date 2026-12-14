@@ -360,9 +360,11 @@ impl Library {
     }
     /// Descend from a working solution with the classical polisher until no neighbour improves Sum or `ms` runs out.
     /// Returns JSON {"sum", "evals", "improvements", "solution"}, or None when the solution does not work.
-    #[pyo3(signature = (puzzle_id, solution_json, ms, guide=None))]
-    fn polish(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str, ms: f64, guide: Option<&str>) -> PyResult<Option<String>> {
+    #[pyo3(signature = (puzzle_id, solution_json, ms, guide=None, techniques=None))]
+    fn polish(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str, ms: f64, guide: Option<&str>, techniques: Option<&str>) -> PyResult<Option<String>> {
         use om_core::solvers::orbit11::{Guide, Lab};
+        use om_core::solvers::techniques::{Book, mine, transfer};
+        let mut book: Option<Book> = techniques.map(serde_json::from_str).transpose().map_err(err)?;
         let prior: Guide = guide.map(serde_json::from_str).transpose().map_err(err)?.unwrap_or_default();
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
         let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
@@ -374,6 +376,25 @@ impl Library {
             let end = start + budget;
             let mut joint = om_core::solvers::orbit6::Refinement::routed();
             let (mut sol, mut score) = (sol, score);
+            let mut motion_trials = 0;
+            let mut motion_gains = 0;
+            if let Some(b) = &mut book {
+                let until = start + budget / 10;
+                let offset = prior.samples as usize;
+                for i in 0..b.len().min(8) {
+                    if std::time::Instant::now() >= until { break; }
+                    let Some(x) = b.select(&p, offset.wrapping_add(i)) else { break };
+                    let trial = transfer(&p, &x, Some((&sol, score.sum)), until);
+                    b.tried(&x, trial.checked);
+                    motion_trials += trial.checked;
+                    if let Some((s, sc)) = trial.win {
+                        b.credit(&x, &p, "trainer", Some(score.sum), sc.sum);
+                        (sol, score) = (s, sc);
+                        motion_gains += 1;
+                    }
+                }
+                b.learn(mine(&p, &sol, "trainer"), false);
+            }
             while let Some(next) = joint.run(&p, &sol, score, start + budget / 5) {
                 (sol, score) = next;
             }
@@ -420,7 +441,10 @@ impl Library {
             po.reset(&p, &an, &sol, score);
             while !po.done && std::time::Instant::now() < end { po.run(&p, &an, end); }
             let (s, sc) = po.cur.as_ref()?;
-            Some(json!({ "sum": sc.sum, "evals": po.evals + joint.tried + lines.trials() + stations.tried + lab.tried + explore.trials, "guide": lab.guide, "exploration_trials": explore.trials, "discovery_improvements": lab.gains + explore.gains, "production_improvements": gains, "improvements": po.improvements + joint.gains + gains + lab.gains + explore.gains, "joint_improvements": joint.gains, "solution": s }).to_string())
+            if let Some(b) = &mut book {
+                b.learn(mine(&p, s, "trainer"), false);
+            }
+            Some(json!({ "techniques": book, "sum": sc.sum, "evals": motion_trials + po.evals + joint.tried + lines.trials() + stations.tried + lab.tried + explore.trials, "guide": lab.guide, "exploration_trials": explore.trials, "discovery_improvements": lab.gains + explore.gains, "production_improvements": gains, "improvements": motion_gains + po.improvements + joint.gains + gains + lab.gains + explore.gains, "joint_improvements": joint.gains, "solution": s }).to_string())
         }))
     }
     /// Foundry's exact retimer on a working solution: the shortest period that keeps every hex, glyph, input and output
@@ -868,7 +892,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 9, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 10, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 

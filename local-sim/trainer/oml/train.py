@@ -205,6 +205,7 @@ class Trainer:
         self.best_sums: dict[str, int] = {}
         self.taught_sums = {}
         self.mutation_guide = None
+        self.techniques = "{}"
         self.teaching = collections.Counter()
         self.recent = []  # recent self-play outcomes
         self.finished_imitation_sent = False
@@ -465,7 +466,7 @@ class Trainer:
         with self.lock:
             sd = {k: v.detach().to("cpu", copy=True) for k, v in self.model.state_dict().items()}
         tmp = p.with_suffix(".pt.tmp")
-        torch.save({"model": sd, "mutation_guide": self.mutation_guide, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
+        torch.save({"model": sd, "mutation_guide": self.mutation_guide, "techniques": self.techniques, "motion_ids": sorted(self.teaching_ids), "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
                     "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best, "length": self.sp_len}}, tmp)
         tmp.replace(p)
         if self.stage == "selfplay":
@@ -495,6 +496,10 @@ class Trainer:
         with self.lock:  # the learner sets its rate and steps under this lock, so it never mixes two runs
             self.model.load_state_dict(d["model"])
             self.mutation_guide = d.get("mutation_guide")
+            # A different holdout split invalidates the entire transfer history.
+            self.techniques = d.get("techniques", "{}") if d.get("motion_ids") == sorted(self.teaching_ids) else "{}"
+            motions = json.loads(self.techniques)
+            self.teaching.update({"techniques": len(motions.get("entries", [])), "transfers": motions.get("transfers", 0)})
             self.weights_version += 1
             self.step = int(d.get("step", 0))
             self.stage_step0 = self.step
@@ -1099,10 +1104,15 @@ class Trainer:
         if pid not in self.teaching_ids:
             return
         raw = json.dumps(solution)
-        result = self.lib.polish(pid, raw, POLISH_MS, self.mutation_guide)
+        result = self.lib.polish(pid, raw, POLISH_MS, self.mutation_guide, getattr(self, "techniques", "{}"))
         if not result or run != self.run or replay is not self.replay or self.restarting:
             return
         best = json.loads(result)
+        if best.get("techniques") is not None:
+            motions = best["techniques"]
+            self.techniques = json.dumps(motions, separators=(",", ":"))
+            self.teaching["techniques"] = len(motions["entries"])
+            self.teaching["transfers"] = motions["transfers"]
         # Learn from failed proposals too. The worker only receives training IDs.
         if "guide" in best:
             self.mutation_guide = json.dumps(best["guide"])
@@ -1621,6 +1631,7 @@ class Trainer:
             self.best_sums.clear()
             self.taught_sums.clear()
             self.mutation_guide = None
+            self.techniques = "{}"
             self.teaching.clear()
             self.search_lengths.clear()
             self.batch_shape.clear()

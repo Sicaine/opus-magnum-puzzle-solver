@@ -114,6 +114,7 @@ async fn serve(args: &[String]) {
         .route("/api/info", get(api_info))
         .route("/api/puzzle", get(api_puzzle))
         .route("/api/state", get(api_state))
+        .route("/api/techniques", get(api_techniques))
         .route("/api/control", post(api_control))
         .route("/api/import", post(api_import))
         .route("/api/results/add", post(api_results_add))
@@ -153,6 +154,10 @@ async fn api_puzzle(State(app): State<Arc<App>>, Query(q): Query<IdQ>) -> Respon
     match app.pool.puzzles.read().unwrap().get(&q.id) { Some(p) => Json(p.as_ref().clone()).into_response(), None => StatusCode::NOT_FOUND.into_response() }
 }
 #[derive(Deserialize)] struct StateQ { pid: Option<String> }
+async fn api_techniques(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    Json(app.pool.techniques.lock().unwrap().summary())
+}
+
 async fn api_state(State(app): State<Arc<App>>, Query(q): Query<StateQ>) -> Json<serde_json::Value> {
     let pool = &app.pool;
     let cfg = pool.config.read().unwrap().clone();
@@ -170,7 +175,8 @@ async fn api_state(State(app): State<Arc<App>>, Query(q): Query<StateQ>) -> Json
     for ((rid, p), r) in res.iter() { if let Some(b) = &r.best { list.entry(p.clone()).or_insert_with(|| serde_json::json!({})).as_object_mut().unwrap().insert(rid.clone(), b.score.sum.into()); } }
     let uptime = pool.started.elapsed().as_secs_f64();
     let busy = pool.busy_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
-    Json(serde_json::json!({ "config": cfg, "pid": pid, "cores": pool.cores, "threadsInUse": pool.threads_in_use(), "evalsPerSec": rate, "evalsTotal": total, "uptime": uptime, "busySeconds": busy, "runners": runners, "list": list, "saved": res.values().filter(|r| r.best.is_some()).count() }))
+    let book = pool.techniques.lock().unwrap();
+    Json(serde_json::json!({ "motionRevision": book.revision(), "motionTrials": book.trials, "config": cfg, "pid": pid, "cores": pool.cores, "threadsInUse": pool.threads_in_use(), "evalsPerSec": rate, "evalsTotal": total, "uptime": uptime, "busySeconds": busy, "runners": runners, "list": list, "saved": res.values().filter(|r| r.best.is_some()).count() }))
 }
 #[derive(Deserialize)]
 struct Control {

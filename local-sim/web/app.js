@@ -47,11 +47,48 @@ function columnSum(sums, a) {
   return v;
 }
 // ---------------------------------------------------------------- polling
+let motionRevision = -1, loadingMotions = false;
+function motionEvent(e) {
+  const name = esc(e.title) + ' <code title="' + esc(e.moves) + '">' + esc([...e.moves].map(tapeGlyph).join(' ')) + '</code> · ' + esc(e.source);
+  if (e.kind !== 'transfer') return '<b>' + (e.kind === 'restored' ? 'Restored' : 'Found') + '</b> ' + name;
+  const gain = e.before == null ? 'first solve · ' + e.after : e.before + ' → ' + e.after;
+  return '<i>Transferred</i> ' + name + ' → ' + esc(e.target) + ' · ' + esc(gain);
+}
+function motionPlot(events) {
+  if (!events.length) return '';
+  const first = events[0], last = events.at(-1);
+  const x = i => (i + 1) * 298 / events.length;
+  const y = n => 49 - 44 * n / Math.max(last.discovered, last.transfers, 1);
+  const line = (key, color) => {
+    const initial = first[key] - Number((key === 'transfers') === (first.kind === 'transfer'));
+    const path = events.map((e, i) => 'H' + x(i) + 'V' + y(e[key])).join('');
+    return `<path d="M0 ${y(initial)}${path}H300" fill="none" stroke="var(--${color})" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
+  };
+  const hover = events.map((e, i) => `<rect x="${x(i-1)}" width="${298/events.length}" height="54" fill="transparent"><title>#${e.seq} · ${esc(e.title)} · ${esc(e.target || e.source)} · ${e.discovered} motions · ${e.transfers} transfers</title></rect>`).join('');
+  return `<svg role="img" aria-label="Cumulative motions and transfers, events ${first.seq} to ${last.seq}" viewBox="0 0 300 54" preserveAspectRatio="none">${line('discovered','accent')}${line('transfers','brass')}${hover}</svg>`;
+}
+async function refreshMotions(st) {
+  $('motion-trials').textContent = (st.motionTrials || 0).toLocaleString() + ' candidate replays';
+  if (loadingMotions || st.motionRevision === motionRevision) return;
+  loadingMotions = true;
+  try {
+    const b = await api('/api/techniques');
+    const recent = b.events.slice().reverse();
+    $('motion-count').innerHTML = `<b>${b.count} motions</b> · <i>${b.transfers} transfers</i>`;
+    $('motion-plot').innerHTML = motionPlot(b.events);
+    $('motion-latest').innerHTML = recent.length ? motionEvent(recent[0]) + '<br>' + b.firsts + ' first solves · ' + b.saved + ' sum points saved' : 'Waiting for a working machine. Try Sweep to share motions across puzzles.';
+    $('motion-log').innerHTML = recent.map(e => `<div>${esc(new Date(e.time * 1000).toLocaleString())} · ${esc(e.runner)} · ${motionEvent(e)}</div>`).join('');
+    $('motions').hidden = S.tab !== 'race';
+    motionRevision = b.seq;
+  } catch (e) { $('motions').hidden = true; }
+  finally { loadingMotions = false; }
+}
 let polling = false;
 async function poll() {
   if (polling) return; polling = true;
   try {
     const st = await api('/api/state?pid=' + encodeURIComponent(S.sel || ''));
+    void refreshMotions(st);
     const c = st.config;
     S.running = c.running; S.mode = c.mode; S.enabled = c.enabled; S.lineupIds = c.lineup; S.compare = c.compare; S.threads = c.threads; S.set = c.set;
     S.threadsInUse = st.threadsInUse; S.cores = st.cores; S.rate = st.evalsPerSec; S.busy = st.busySeconds; S.uptime = st.uptime; S.saved = st.saved;
@@ -603,7 +640,7 @@ function renderPanel() {
   $('threads-auto').onclick = () => control({ threads: 0 });
   $('forget').onclick = () => modal({
     title: 'Delete all saved results?',
-    html: `<p>This permanently deletes the <b>${S.saved} best machines</b> the solvers have found, on every puzzle. The solvers then start again from nothing, and the overview goes back to empty.</p><p>Checkpoints stay, but the next trainer start has fewer solver machines to learn from. <b>This cannot be undone.</b></p>`,
+    html: `<p>This permanently deletes the <b>${S.saved} best machines</b> the solvers have found, on every puzzle, and all race technique history. The solvers then start again from nothing, and the overview goes back to empty.</p><p>Checkpoints stay, but the next trainer start has fewer solver machines to learn from. <b>This cannot be undone.</b></p>`,
     actions: [{ label: 'Cancel' }, { label: 'Delete everything', cls: 'danger', fn: () => { S.results = {}; S.stats = {}; for (const id of Object.keys(RUNNERS)) { S.results[id] = {}; S.stats[id] = {}; } control({ forget: true }); toast('Saved results deleted'); } }],
   });
 }
