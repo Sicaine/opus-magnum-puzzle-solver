@@ -202,7 +202,8 @@ impl Library {
         };
         let teach = replay.is_some();
         let boards = py.allow_threads(|| ps.into_iter().filter_map(|p| {
-            let s = om_core::solvers::orbit10::Stations::board(&p)
+            let s = om_core::solvers::orbit12::radial::board(&p)
+                .or_else(|| om_core::solvers::orbit10::Stations::board(&p))
                 .or_else(|| om_core::solvers::orbit9::Lines::board(&p))?;
             let id = p.id.clone();
             let demo = if teach { demo_from_solution(&id, &p, &s, max_len, 0.5, SRC_SOLVER).ok() } else { None };
@@ -376,9 +377,15 @@ impl Library {
             while let Some(next) = joint.run(&p, &sol, score, start + budget / 5) {
                 (sol, score) = next;
             }
+            let mut gains = 0;
+            if let Some(s) = om_core::solvers::orbit12::radial::board(&p) {
+                if let Some(sc) = evaluate(&p, &s, EvalOpts::stored()).score.filter(|sc| sc.sum < score.sum) {
+                    (sol, score) = (s, sc);
+                    gains += 1;
+                }
+            }
             let mut stations = om_core::solvers::orbit10::Stations::new(&p);
             stations.repair(&p, &sol);
-            let mut gains = 0;
             while let Some((candidate, sc)) = stations.search(&p, start + budget / 4) {
                 if sc.sum < score.sum {
                     (sol, score) = (candidate, sc);
@@ -398,11 +405,22 @@ impl Library {
                 let Some(next) = lab.search(&p, &mut rng, score.sum, lab_end) else { break };
                 (sol, score) = next;
             }
+            let mut explore = om_core::solvers::orbit12::explore::Explore::new(score.sum);
+            let stop = start + budget * 3 / 5;
+            if std::time::Instant::now() < stop {
+                use om_core::solvers::{Best, evo::{Evo, EvoOpts}};
+                let mut generator = Evo::new(&p, score.sum, EvoOpts::v2());
+                while std::time::Instant::now() < stop {
+                    let best = Best { sol: sol.clone(), score, at: 0., how: String::new() };
+                    let Some(next) = explore.search(&p, &mut generator, Some(&best), stop) else { break };
+                    (sol,score) = next;
+                }
+            }
             let mut po = om_core::solvers::evo::Polisher::new();
             po.reset(&p, &an, &sol, score);
             while !po.done && std::time::Instant::now() < end { po.run(&p, &an, end); }
             let (s, sc) = po.cur.as_ref()?;
-            Some(json!({ "sum": sc.sum, "evals": po.evals + joint.tried + lines.trials() + stations.tried + lab.tried, "guide": lab.guide, "discovery_improvements": lab.gains, "production_improvements": gains, "improvements": po.improvements + joint.gains + gains + lab.gains, "joint_improvements": joint.gains, "solution": s }).to_string())
+            Some(json!({ "sum": sc.sum, "evals": po.evals + joint.tried + lines.trials() + stations.tried + lab.tried + explore.trials, "guide": lab.guide, "exploration_trials": explore.trials, "discovery_improvements": lab.gains + explore.gains, "production_improvements": gains, "improvements": po.improvements + joint.gains + gains + lab.gains + explore.gains, "joint_improvements": joint.gains, "solution": s }).to_string())
         }))
     }
     /// Foundry's exact retimer on a working solution: the shortest period that keeps every hex, glyph, input and output
@@ -850,7 +868,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 8, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 9, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 

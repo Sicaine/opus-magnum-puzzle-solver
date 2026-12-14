@@ -282,3 +282,37 @@ python scripts/compare-orbit.py .cache/orbit/v11 200 orbit@11 orbit@10
 The first command alternates solver order on the trainer's leaderboard holdout IDs excluding P016, inspected during v10 development. It passes no seed machines, checks each returned Sum by replay, and exports v11 ties and wins against the bundled record for independent verification. Null means unsolved. The split is a development benchmark. Prior solver code includes record-inspired techniques, and the bundled targets can become stale. Repeat across seeds and longer time allowances before drawing conclusions about small differences.
 
 Calls run in isolated processes. The default hard timeout includes process startup and is the greater of 10 seconds or ten times the requested budget. Use `--timeout` to override it. A timeout is marked separately in the JSON and counts as unsolved. This guard applies to the benchmark only. In the first unguarded 200 ms run, Voltaic Coil overran the budget in both versions. Both solved the same 32 of 51 puzzles. v11 had two lower Sums, 28 ties and two higher Sums. Neither reached a bundled record on this split.
+
+## Orbit v12 and Evolution v7
+
+Both runners add a search over incomplete machines. Orbit retains the v11 portfolio. Evolution retains the v6 archive of working machines and its adaptive operator selection. Evolution can also take a station or production line as a parent, run v11 repair, and ask Pipeline for a first machine on large products. Its Pipeline attempts check a soft deadline during routing. A very long build can now be abandoned before it produces anything.
+
+### Rotating products
+
+The generic spoke search identifies a centre connected to every other atom with identical single-atom tips. It omits the largest gap, converts the other angular gaps to pivots, and tries arm positions, lengths and turn directions around one bonding edge. Simulation finds a free output after release. The tests generate two through six spokes.
+
+The separate two-ring construction implements the principle studied on Pattern Metal. It is specialised to a 19-atom, 24-bond geometry. A carrier changes pivot position on a short rail while the same two bonding edges attach the spokes and close the outer triangles. The metal order comes from the requested product in each orientation. The code computes the wheel rotations and searches for a compatible feeder. There is no puzzle ID check or solution file lookup. This is a record-inspired template and counts as a development case.
+
+The capacity estimate assumes one four-tick supply stroke per manufactured metal or spoke. Pattern Metal requires 13 metals, giving 52 ticks per product under that assumption. The constructed period is 53. When mean completion time is within two ticks of this estimate, Orbit spends the slice on variations of the assembly and fresh candidates. This estimate is specific to the mechanism. Other machines can use parallel feeders.
+
+### Independent exploration
+
+The partial archive holds up to 96 distinct combinations of assembly progress, deliveries, reaction counts, unbonding and arm count. Travel and cost break close competitions. The sampler mixes fresh machines, the incumbent and archive parents. It can transfer an entire pickup-to-release motion, edit repeated strokes, remove hardware, change the phase, and cut multiple idle slots. One mutation adds a temporary bond at an observed contact, replays the changed trajectory and places an unbonder where the same two atoms actually travel. The regression test checks that a passenger moves and detaches.
+
+The extra search accepts tapes up to 2048 characters and checks up to 12000 cycles with an early stop after 1600 cycles without output. Long programs skip the expensive partial assembly scoring. This leaves limits on long startup and unusually large machines. A partial candidate never becomes a race result until full replay succeeds. Inspect progress.exploration for the capacity estimate, archive occupancy, proposed bridges, motion exchanges, cut attempts and verified gains. A gain includes the first solution and may subsequently be superseded.
+
+### Training
+
+The production teacher also supplies radial layouts with the instructions removed and verified demonstrations with their original offsets. The CPU layout prior learns from product symmetry, centre degree, metal demand and machine geometry. Replay supplies additional targets for simultaneous handling, maximum degree held, busiest carrier length, unbonding, transport and delivery cadence. Predictions feed the training layout ranking. They are estimates of process properties, not exact predictions of individual bonds.
+
+During policy training, demonstrated handling of a highly connected atom or simultaneous handling by multiple arms gets a 1.25 multiplier on the policy loss. The low three bits of each native handling label retain its action class. Bit 3 marks the emphasis. No label enters the observation. Model dimensions, inference and the fixed exam sampler are unchanged. The online training polisher also tries radial reconstruction and the partial archive. These changes do not require a new model or a larger self-play horizon.
+
+Restart with `./start.sh --detach` from the repository root to rebuild the native extension. Select the new runners in an existing saved race lineup. Run the following in local-sim with the matching Python environment.
+
+```bash
+cargo test --release -p om-core -p om-server
+python -m unittest discover -s trainer
+python scripts/large-orbit.py --ms 500 --timeout 8
+```
+
+The benchmark uses Pattern Metal and eleven other large cases, alternating runner order. Every run starts in its own process with no imported machine. The soft budget excludes setup and can overrun. The hard timeout includes process startup. A missing score means no verified result. An explicit timeout flag distinguishes interrupted calls. The eleven cases test transfer of the search changes and are not an independent neural evaluation.

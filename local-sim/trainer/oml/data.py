@@ -73,7 +73,9 @@ def packed_tensors(sample, width, n_slots, n_act, device):
     if targets:
         pol, val, src, *extra = targets
         if extra:
-            b["intent"] = tensor(np.frombuffer(extra[0], np.uint8)[order]).long()
+            roles = np.frombuffer(extra[0], np.uint8)[order]
+            b["intent"] = tensor(roles & 7).long()
+            b["assembly"] = tensor((roles & 8) != 0)
         b.update(policy=tensor(np.frombuffer(pol, np.float32).reshape(n, n_act)[order]),
                  value=tensor(np.frombuffer(val, np.float32)[order]),
                  source=np.frombuffer(src, np.uint8)[order])
