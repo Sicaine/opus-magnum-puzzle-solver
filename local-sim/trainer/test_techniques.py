@@ -41,3 +41,46 @@ class MotionTest(unittest.TestCase):
         self.assertGreaterEqual(book["evolved"], 1)
         replay = json.loads(lib.evaluate("g7-2", json.dumps(result["solution"])))
         self.assertEqual(result["sum"], replay["score"]["sum"])
+
+    def test_native_book_checkpoint_and_isolation(self):
+        lib = om.Library()
+        lib.add_generated(7, 24)
+        book = om.TechniqueBook("{}")
+        pid = "g7-1"
+        raw = json.dumps(json.loads(lib.solve(pid, "orbit@12", 150, 12345))["solution"])
+        result = json.loads(lib.polish(pid, raw, 50, native=book))
+        self.assertIsNone(result["techniques"])
+        self.assertEqual(result["motion_status"], json.loads(book.status()))
+        self.assertGreater(result["motion_status"]["count"], 0)
+        self.assertEqual(result["motion_status"]["limit"], 4096)
+        snapshot = book.snapshot()
+        restored = om.TechniqueBook(snapshot)
+        self.assertEqual(json.loads(restored.snapshot()), json.loads(snapshot))
+        self.assertEqual(json.loads(om.TechniqueBook().status())["count"], 0)
+        with self.assertRaises(ValueError):
+            lib.polish(pid, raw, 10, techniques=snapshot, native=restored)
+
+    def test_thread_budget(self):
+        from oml.train import simulator_threads
+        self.assertEqual(simulator_threads(24, 0), 23)
+        self.assertEqual(simulator_threads(24, 6), 17)
+        self.assertEqual(simulator_threads(24, 24), 11)
+        self.assertEqual(simulator_threads(24, 6, 12), 12)
+        self.assertEqual(simulator_threads(1, 1), 1)
+
+    def test_large_book_reuses_native_state_and_returns_compact_status(self):
+        lib = om.Library()
+        lib.add_generated(7, 24)
+        pid = "g7-2"
+        raw = json.dumps(json.loads(lib.solve(pid, "orbit@12", 150, 12345))["solution"])
+        entries = [dict(moves="a" + "".join("aq"[(i >> bit) & 1] for bit in range(12)),
+                        source=str(i), name="Synthetic", runner="orbit@12", cargo=2,
+                        attempts=5, wins=0) for i in range(4096)]
+        book = om.TechniqueBook(json.dumps({"entries": entries}))
+        result = json.loads(lib.polish(pid, raw, 50, native=book))
+        status = result["motion_status"]
+        self.assertEqual(status["count"], 4096)
+        self.assertNotIn("entries", status)
+        self.assertIsNone(result["techniques"])
+        self.assertEqual(json.loads(book.status()), status)
+        self.assertGreater(json.loads(book.snapshot())["replacements"], 0)

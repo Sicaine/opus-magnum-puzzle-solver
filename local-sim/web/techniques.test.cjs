@@ -6,7 +6,7 @@ const elements = {};
 const found = { seq: 1, kind: 'restored', moves: 'a', title: 'Swing', source: '<unsafe>', runner: 'orbit@12', time: 100, discovered: 1, transfers: 0 };
 const win = { ...found, seq: 2, kind: 'transfer', target: 'B', before: 80, after: 71, transfers: 1 };
 let calls = 0;
-const book = { count: 1, seq: 2, firsts: 0, transfers: 1, saved: 9, events: [found, win] };
+const book = { count: 1, limit: 4096, seq: 2, firsts: 0, transfers: 1, saved: 9, events: [found, win] };
 const ctx = {
   S: { tab: "race" },
   $: id => elements[id] ||= {},
@@ -18,6 +18,7 @@ vm.runInNewContext(helpers.join('\n') + '\n' + functions, ctx);
 (async () => {
   await ctx.refreshMotions({ motionRevision: 2, motionTrials: 15 });
   assert.equal(elements.motions.hidden, false);
+  assert.match(elements["motion-count"].innerHTML, /1\/4096 active/);
   assert.match(elements['motion-latest'].innerHTML, /80 → 71/);
   assert.match(elements['motion-log'].innerHTML, /Restored/);
   assert.doesNotMatch(elements['motion-log'].innerHTML, /<unsafe>/);
@@ -37,3 +38,4 @@ assert.match(ctx.motionPlot([child]), /<circle/);
 assert.match(ctx.motionEvent(child), /Evolved.*G2.*pair.*\+2 ticks/);
 assert.match(ctx.motionFamilies([child]), /G2.*pair.*→.*3 wins/);
 assert.doesNotMatch(ctx.motionGlyph('a|<unsafe>|d'), /<unsafe>/);
+assert.equal(ctx.motionFamilies(Array(4096).fill(child)).match(/<div>/g).length, 100);

@@ -36,6 +36,7 @@ class ProgramTeacherTest(unittest.TestCase):
         t.lib, t.replay = self.lib, self.replay
         t.taught_sums, t.teaching = {}, collections.Counter()
         t.mutation_guide = None
+        t.techniques = om.TechniqueBook()
         t.teaching_ids = set()
         t.rates = {"polished": SimpleNamespace(add=lambda: None)}
 

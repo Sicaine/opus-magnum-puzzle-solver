@@ -119,18 +119,31 @@ impl Book {
             x.wins = 0;
             x.attempts = 0;
         } else if cursor % 2 == 1 {
-            let eligible: Vec<_> = self
-                .entries
-                .iter()
+            // Visit every possible first parent once per pass in large books.
+            // Shift by target and vary the partner distance between passes.
+            let size = self.len();
+            let start = if size <= 32 {
+                0
+            } else {
+                (seed % size + context as usize % size) % size
+            };
+            let stride = if size <= 32 {
+                1
+            } else {
+                1 + seed / size % (size / 32)
+            };
+            let eligible: Vec<_> = (0..size.min(32))
+                .map(|i| &self.entries[(start + i * stride) % size])
                 .filter(|e| e.source != p.id && valid(&e.moves))
                 .collect();
             if eligible.is_empty() {
                 return None;
             }
             let n = eligible.len();
-            let a = eligible[seed % n];
+            let first = if size <= 32 { seed % n } else { 0 };
+            let a = eligible[first];
             let round = seed / n;
-            let b = eligible[(seed + 1 + round / 3 % n.saturating_sub(1).max(1)) % n];
+            let b = eligible[(first + 1 + round / 3 % n.saturating_sub(1).max(1)) % n];
             let mut parents = vec![a.moves.clone()];
             let mut generation = a.lineage.generation;
             let other = if round / 3 % 2 == 0 {

@@ -604,8 +604,8 @@ function renderHardware() {
       <div class="g-kv"><span>util <b>${(+x.util).toFixed(0)}%</b></span><span>mem <b>${gb(x.memUsed)}/${gb(x.memTotal)} GB</b></span><span>temp <b>${(+x.temp).toFixed(0)}°C</b></span><span>power <b>${(+x.powerW).toFixed(0)}/${(+x.powerLimitW).toFixed(0)} W</b></span></div>${spark(hist, css('--accent'), 100)}</div>`;
   }
   const ram = sys.ramTotal ? `${gb(sys.ramUsed)}/${gb(sys.ramTotal)} GB` : '–';
-  html += `<div class="gpu"><span class="g-name">CPU · ${T.st.cores} cores</span><span class="g-role">simulation + search</span>
-    <div class="g-kv"><span>busy <b>${(+sys.cpuPct || 0).toFixed(0)}%</b></span><span>RAM <b>${ram}</b></span>${tsys.actors ? `<span>actors <b>${tsys.actors}</b></span>` : ''}${tsys.replayFill != null ? `<span>replay buffer <b>${pct(tsys.replayFill)}</b></span>` : ''}</div>${spark(sys.cpuHist, css('--brass'), 100)}</div>`;
+  html += `<div class="gpu"><span class="g-name">CPU · ${T.st.cores} logical CPUs</span><span class="g-role">simulation + search</span>
+    <div class="g-kv"><span>busy <b>${(+sys.cpuPct || 0).toFixed(0)}%</b></span><span>RAM <b>${ram}</b></span>${tsys.cpuThreads ? `<span>trainer threads per operation <b>${tsys.cpuThreads}</b></span>` : ''}${tsys.actors ? `<span>actors <b>${tsys.actors}</b></span>` : ''}${tsys.replayFill != null ? `<span>replay buffer <b>${pct(tsys.replayFill)}</b></span>` : ''}</div>${spark(sys.cpuHist, css('--brass'), 100)}</div>`;
   setHTML($('t-hw'), html);
 }
 function renderThroughput(run) {

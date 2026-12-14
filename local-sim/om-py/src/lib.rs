@@ -10,6 +10,7 @@
 //! Structured results are returned as JSON strings (`json.loads`).
 
 use om_core::chem::Puzzle;
+use om_core::solvers::techniques::Book;
 use om_core::rl::*;
 use om_core::sim::{evaluate, EvalOpts, Solution};
 use pyo3::exceptions::{PyKeyError, PyValueError};
@@ -105,6 +106,27 @@ struct Lib {
     meta: HashMap<String, Value>,
     tasks: HashMap<String, Arc<Task>>,
     layouts_made: usize,
+}
+
+/// Owned by one training run. Do not copy the full collection through
+/// Python on every candidate. Only checkpoints need the serialized form.
+#[pyclass(module = "om")]
+struct TechniqueBook { inner: Mutex<Book> }
+
+#[pymethods]
+impl TechniqueBook {
+    #[new]
+    #[pyo3(signature = (snapshot=None))]
+    fn new(snapshot: Option<&str>) -> PyResult<Self> {
+        let book = snapshot.map(serde_json::from_str).transpose().map_err(err)?.unwrap_or_default();
+        Ok(Self { inner: Mutex::new(book) })
+    }
+    fn snapshot(&self, py: Python<'_>) -> PyResult<String> {
+        py.allow_threads(|| serde_json::to_string(&*self.inner.lock().unwrap())).map_err(err)
+    }
+    fn status(&self, py: Python<'_>) -> String {
+        py.allow_threads(|| self.inner.lock().unwrap().training_status().to_string())
+    }
 }
 
 #[pyclass(module = "om")]
@@ -360,10 +382,13 @@ impl Library {
     }
     /// Descend from a working solution with the classical polisher until no neighbour improves Sum or `ms` runs out.
     /// Returns JSON {"sum", "evals", "improvements", "solution"}, or None when the solution does not work.
-    #[pyo3(signature = (puzzle_id, solution_json, ms, guide=None, techniques=None))]
-    fn polish(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str, ms: f64, guide: Option<&str>, techniques: Option<&str>) -> PyResult<Option<String>> {
+    #[pyo3(signature = (puzzle_id, solution_json, ms, guide=None, techniques=None, native=None))]
+    fn polish(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str, ms: f64, guide: Option<&str>, techniques: Option<&str>, native: Option<&TechniqueBook>) -> PyResult<Option<String>> {
         use om_core::solvers::orbit11::{Guide, Lab};
         use om_core::solvers::techniques::{Book, mine, transfer};
+        if native.is_some() && techniques.is_some() {
+            return Err(err("supply either a snapshot or a native technique book"));
+        }
         let mut book: Option<Book> = techniques.map(serde_json::from_str).transpose().map_err(err)?;
         let prior: Guide = guide.map(serde_json::from_str).transpose().map_err(err)?.unwrap_or_default();
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
@@ -378,25 +403,28 @@ impl Library {
             let (mut sol, mut score) = (sol, score);
             let mut motion_trials = 0;
             let mut motion_gains = 0;
-            if let Some(b) = &mut book {
-                let until = start + budget / 10;
-                let offset = (prior.samples as usize).wrapping_mul(2);
-                let mut context = Book::context_key(&p,Some((&sol,score.sum)));
-                for i in 0..8 {
-                    if b.is_empty() { break; }
-                    if std::time::Instant::now() >= until { break; }
-                    let Some((x,key)) = b.propose(&p,context,offset.wrapping_add(i),sol.arms.len()>1) else { continue };
-                    let trial = transfer(&p, &x, Some((&sol, score.sum)), until);
-                    b.observe(&x,key,&trial,until);
-                    motion_trials += trial.checked;
-                    if let Some((s, sc)) = trial.win {
-                        b.credit(&x, &p, "trainer", Some(score.sum), sc.sum);
-                        (sol, score) = (s, sc);
-                        context=Book::context_key(&p,Some((&sol,score.sum)));
-                        motion_gains += 1;
+            {
+                let mut guard = native.map(|n| n.inner.lock().unwrap());
+                if let Some(b) = guard.as_deref_mut().or(book.as_mut()) {
+                    let until = start + budget / 10;
+                    let offset = (prior.samples as usize).wrapping_mul(2);
+                    let mut context = Book::context_key(&p,Some((&sol,score.sum)));
+                    for i in 0..8 {
+                        if b.is_empty() { break; }
+                        if std::time::Instant::now() >= until { break; }
+                        let Some((x,key)) = b.propose(&p,context,offset.wrapping_add(i),sol.arms.len()>1) else { continue };
+                        let trial = transfer(&p, &x, Some((&sol, score.sum)), until);
+                        b.observe(&x,key,&trial,until);
+                        motion_trials += trial.checked;
+                        if let Some((s, sc)) = trial.win {
+                            b.credit(&x, &p, "trainer", Some(score.sum), sc.sum);
+                            (sol, score) = (s, sc);
+                            context=Book::context_key(&p,Some((&sol,score.sum)));
+                            motion_gains += 1;
+                        }
                     }
+                    b.learn(mine(&p, &sol, "trainer"), false);
                 }
-                b.learn(mine(&p, &sol, "trainer"), false);
             }
             while let Some(next) = joint.run(&p, &sol, score, start + budget / 5) {
                 (sol, score) = next;
@@ -444,10 +472,14 @@ impl Library {
             po.reset(&p, &an, &sol, score);
             while !po.done && std::time::Instant::now() < end { po.run(&p, &an, end); }
             let (s, sc) = po.cur.as_ref()?;
-            if let Some(b) = &mut book {
-                b.learn(mine(&p, s, "trainer"), false);
-            }
-            Some(json!({ "techniques": book, "sum": sc.sum, "evals": motion_trials + po.evals + joint.tried + lines.trials() + stations.tried + lab.tried + explore.trials, "guide": lab.guide, "exploration_trials": explore.trials, "discovery_improvements": lab.gains + explore.gains, "production_improvements": gains, "improvements": motion_gains + po.improvements + joint.gains + gains + lab.gains + explore.gains, "joint_improvements": joint.gains, "solution": s }).to_string())
+            let motion_status = {
+                let mut guard = native.map(|n| n.inner.lock().unwrap());
+                if let Some(b) = guard.as_deref_mut().or(book.as_mut()) {
+                    b.learn(mine(&p, s, "trainer"), false);
+                }
+                guard.as_deref().map(Book::training_status)
+            };
+            Some(json!({ "motion_status": motion_status, "techniques": book, "sum": sc.sum, "evals": motion_trials + po.evals + joint.tried + lines.trials() + stations.tried + lab.tried + explore.trials, "guide": lab.guide, "exploration_trials": explore.trials, "discovery_improvements": lab.gains + explore.gains, "production_improvements": gains, "improvements": motion_gains + po.improvements + joint.gains + gains + lab.gains + explore.gains, "joint_improvements": joint.gains, "solution": s }).to_string())
         }))
     }
     /// Foundry's exact retimer on a working solution: the shortest period that keeps every hex, glyph, input and output
@@ -862,6 +894,7 @@ impl SelfPlay {
         Ok(())
     }
     fn set_adaptive(&self, enabled: bool) { self.inner.lock().unwrap().cfg.adaptive = enabled; }
+    fn set_threads(&self, threads: usize) { self.inner.lock().unwrap().threads = threads.max(1); }
     fn set_sims(&self, sims: u32) { self.inner.lock().unwrap().cfg.sims = sims.max(1); }
     /// Longest episode from now on, for new attempts.
     fn set_max_len(&self, max_len: u32) { self.inner.lock().unwrap().max_len = max_len.max(1); }
@@ -895,12 +928,13 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 11, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 12, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 
 #[pymodule]
 fn om(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<TechniqueBook>()?;
     m.add_class::<Library>()?;
     m.add_class::<Replay>()?;
     m.add_class::<SelfPlay>()?;

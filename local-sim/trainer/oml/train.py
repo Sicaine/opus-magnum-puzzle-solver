@@ -148,6 +148,19 @@ def device_for(spec: str, prefer_cpu: bool):
     return torch.device(f"cuda:{min(i, torch.cuda.device_count() - 1)}")
 
 
+def available_cpus():
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 4
+
+
+def simulator_threads(cpus, race_workers, explicit=0):
+    # Per parallel operation. Replay and self-play can overlap, so leave
+    # headroom for the OS and never starve training on a manual race setting.
+    return explicit or max(1, cpus - 1 - min(cpus // 2, max(0, race_workers)))
+
+
 class Trainer:
     def __init__(self, a):
         self.a = a
@@ -156,7 +169,9 @@ class Trainer:
         self.C = json.loads(om.constants())
         self.S, self.A = self.C["n_slots"], self.C["n_act"]
         self.max_tok = a.max_tok or prof.get("max_tok", 160)
-        self.threads = a.threads or prof.get("threads") or max(1, (os.cpu_count() or 4) - 1)
+        self.fixed_threads = a.threads or prof.get("threads") or 0
+        self.cpus = available_cpus()
+        self.threads = simulator_threads(self.cpus, 0, self.fixed_threads)
         self.out = Path(a.out).expanduser()
         (self.out / "checkpoints").mkdir(parents=True, exist_ok=True)
         (self.out / "solutions").mkdir(exist_ok=True)
@@ -205,7 +220,7 @@ class Trainer:
         self.best_sums: dict[str, int] = {}
         self.taught_sums = {}
         self.mutation_guide = None
-        self.techniques = "{}"
+        self.techniques = om.TechniqueBook()
         self.teaching = collections.Counter()
         self.latest_motion = None
         self.recent = []  # recent self-play outcomes
@@ -467,7 +482,7 @@ class Trainer:
         with self.lock:
             sd = {k: v.detach().to("cpu", copy=True) for k, v in self.model.state_dict().items()}
         tmp = p.with_suffix(".pt.tmp")
-        torch.save({"model": sd, "mutation_guide": self.mutation_guide, "techniques": self.techniques, "motion_ids": sorted(self.teaching_ids), "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
+        torch.save({"model": sd, "mutation_guide": self.mutation_guide, "techniques": self.techniques.snapshot(), "motion_ids": sorted(self.teaching_ids), "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
                     "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best, "length": self.sp_len}}, tmp)
         tmp.replace(p)
         if self.stage == "selfplay":
@@ -498,9 +513,9 @@ class Trainer:
             self.model.load_state_dict(d["model"])
             self.mutation_guide = d.get("mutation_guide")
             # A different holdout split invalidates the entire transfer history.
-            self.techniques = d.get("techniques", "{}") if d.get("motion_ids") == sorted(self.teaching_ids) else "{}"
-            motions = json.loads(self.techniques)
-            self.motion_status(motions)
+            snapshot = d.get("techniques") if d.get("motion_ids") == sorted(self.teaching_ids) else None
+            self.techniques = om.TechniqueBook(snapshot)
+            self.motion_status(json.loads(self.techniques.status()))
             self.weights_version += 1
             self.step = int(d.get("step", 0))
             self.stage_step0 = self.step
@@ -912,6 +927,7 @@ class Trainer:
                 last_sync = now()
                 t = self.tick("actor.sync", t)
             self.actor_phase = ("advancing searches", now())
+            self.sp.set_threads(self.threads)
             n = self.sp.advance()
             t = self.tick("actor.advance", t)
             if n:
@@ -952,6 +968,7 @@ class Trainer:
             if msp is None:
                 msp = om.SelfPlay(self.lib, self.macro_tasks, n_envs, sims=self.macro_budget(), max_k=8, max_len=EVAL_MAX_LEN, seed=random.randint(1, 1 << 30), threads=MACRO_THREADS)
                 self.log(f"macro self-play: {n_envs} searches over {len(self.macro_tasks)} tasks")
+            msp.set_threads(min(MACRO_THREADS, max(1, self.threads // 2)))
             msp.set_sims(self.macro_budget())
             t = now()
             n = msp.advance()
@@ -1101,25 +1118,22 @@ class Trainer:
                 self.polish_best(run, replay, pid, solution, where, score)
 
     def motion_status(self, motions):
-        self.teaching["techniques"] = len(motions.get("entries", []))
+        self.teaching["techniques"] = motions["count"]
         self.teaching["transfers"] = motions.get("transfers", 0)
         self.teaching["evolved"] = motions.get("evolved", 0)
-        self.latest_motion = next((e for e in reversed(motions.get("events", []))
-                                   if e["kind"] == "transfer" and e.get("lineage", {}).get("generation")), None)
+        self.latest_motion = motions.get("latest")
 
     def polish_best(self, run, replay, pid, solution, where, score):
         """Teach the program policy from verified wins without blocking either actor."""
-        if pid not in self.teaching_ids:
+        book = self.techniques
+        if pid not in self.teaching_ids or run != self.run or replay is not self.replay or self.restarting:
             return
         raw = json.dumps(solution)
-        result = self.lib.polish(pid, raw, POLISH_MS, self.mutation_guide, getattr(self, "techniques", "{}"))
-        if not result or run != self.run or replay is not self.replay or self.restarting:
+        result = self.lib.polish(pid, raw, POLISH_MS, self.mutation_guide, native=book)
+        if not result or run != self.run or replay is not self.replay or self.restarting or book is not self.techniques:
             return
         best = json.loads(result)
-        if best.get("techniques") is not None:
-            motions = best["techniques"]
-            self.techniques = json.dumps(motions, separators=(",", ":"))
-            self.motion_status(motions)
+        self.motion_status(best["motion_status"])
         # Learn from failed proposals too. The worker only receives training IDs.
         if "guide" in best:
             self.mutation_guide = json.dumps(best["guide"])
@@ -1638,7 +1652,7 @@ class Trainer:
             self.best_sums.clear()
             self.taught_sums.clear()
             self.mutation_guide = None
-            self.techniques = "{}"
+            self.techniques = om.TechniqueBook()
             self.teaching.clear()
             self.latest_motion = None
             self.search_lengths.clear()
@@ -1834,6 +1848,8 @@ class Trainer:
             while not self.quit:
                 rep, sent = self.report()
                 ans = self.client.report(rep)
+                if ans is not None:
+                    self.threads = simulator_threads(self.cpus, ans.get("raceWorkers", 0), self.fixed_threads)
                 if ans is not None or not self.a.server:
                     for k in sent:
                         if self.outbox.get(k) is sent[k]:
@@ -1884,7 +1900,7 @@ def main(argv=None):
     p.add_argument("--size", default=None, choices=sorted(SIZES), help="override the model size setting")
     p.add_argument("--cpu", action="store_true", help="never use CUDA")
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True, help="torch.compile the inference networks on GPU")
-    p.add_argument("--threads", type=int, default=0, help="CPU threads for the simulator (default: cores - 1)")
+    p.add_argument("--threads", type=int, default=0, help="CPU threads for the simulator (default: available CPUs less one and a local race allowance)")
     p.add_argument("--n-envs", type=int, default=0, help="parallel self-play searches")
     p.add_argument("--max-tok", type=int, default=0)
     p.add_argument("--max-len", type=int, default=96, help="longest demonstration (cycles): 4096 cost about 15 of 55 solved exam attempts, see docs/PARITY.md")
@@ -1909,7 +1925,7 @@ def main(argv=None):
         p.error("teacher-ms must be nonnegative and expert-share must be between 0 and 1")
     if a.profile == "cpu-smoke":
         a.cpu = True
-        torch.set_num_threads(a.threads or max(1, (os.cpu_count() or 2) // 2))
+        torch.set_num_threads(a.threads or max(1, available_cpus() // 2))
     import signal
     sys.setswitchinterval(0.0005)  # at the default 5 ms the learner thread cost a search round 3x its time
     faulthandler.register(signal.SIGUSR1, all_threads=True)  # `kill -USR1 <pid>`: every thread's stack in the log

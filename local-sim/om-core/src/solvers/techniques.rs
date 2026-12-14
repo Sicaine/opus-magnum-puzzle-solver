@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod evolution;
 use evolution::{pair_key, Paired};
 
-const LIMIT: usize = 512;
+const LIMIT: usize = 4096;
 const HISTORY: usize = 160;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -314,18 +314,33 @@ impl Book {
         if self.is_empty() || p.id.starts_with("seed:") {
             return None;
         }
-        let mut list: Vec<_> = self.entries.iter().filter(|x| x.source != p.id).collect();
-        if list.is_empty() {
-            return None;
-        }
-        if cursor % 5 == 4 {
-            list.sort_by(|a, b| {
-                let rate = |x: &&Pattern| (x.wins + 1) as f64 / (x.attempts + 2) as f64;
-                rate(b).total_cmp(&rate(a))
-            });
-            return Some(list[0].clone());
-        }
-        Some(list[(cursor - cursor / 5) % list.len()].clone())
+        let n = self.len();
+        let start = (cursor - cursor / 5) % n;
+        // Bound time under the shared race lock. A rotating tournament
+        // samples distant entries without sorting or allocating the full list.
+        let pick = if cursor % 5 == 4 {
+            (0..n.min(16))
+                .map(|i| &self.entries[(start + i * (n / 16).max(1)) % n])
+                .filter(|e| e.source != p.id)
+                .max_by(|a, b| {
+                    let rate = |x: &&Pattern| (x.wins as f64 + 1.) / (x.attempts as f64 + 2.);
+                    rate(a).total_cmp(&rate(b))
+                })
+        } else {
+            (0..n.min(32))
+                .map(|i| &self.entries[(start + i) % n])
+                .find(|e| e.source != p.id)
+        };
+        pick.cloned()
+    }
+    pub fn training_status(&self) -> serde_json::Value {
+        let latest = self
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "transfer" && e.lineage.generation > 0);
+        serde_json::json!({"count":self.len(),"limit":LIMIT,"evolved":self.evolved,
+            "transfers":self.transfers,"latest":latest})
     }
     pub fn tried(&mut self, x: &Pattern, n: u64) {
         self.trials += n;
@@ -721,7 +736,7 @@ mod evolution_tests {
         let mut b = Book::default();
         let mut x = source();
         for i in 0..LIMIT {
-            x.moves = (0..10)
+            x.moves = (0..12)
                 .map(|k| if i & (1 << k) == 0 { 'a' } else { 'q' })
                 .collect();
             x.attempts = i as u64;

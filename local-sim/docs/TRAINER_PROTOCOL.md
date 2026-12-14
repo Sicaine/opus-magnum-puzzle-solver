@@ -93,3 +93,11 @@ Rules:
   "checkpoint": "ckpt-0007", "settings": { "selfplay": { "lookaheads": 32 } } }`.
 
 Training state is saved to `opus-lab-training.json` next to the server.
+
+## Sharing a workstation
+
+For a loopback connection, a trainer reporting `status=running` gives Race Auto a budget of one worker per four available logical CPUs, with a minimum of one. A non-running report or 15 seconds without a running heartbeat restores all CPUs. An explicit Race thread count always wins. The server includes `raceWorkers` in local report responses, with zero when Race is paused. External connections do not change these budgets. A loopback proxy also looks local.
+
+The trainer uses the process CPU affinity when available. Auto subtracts one logical CPU and the local race allowance, capped at half of available CPUs. The trainer's `--threads` override takes precedence. Live self-play picks up the new limit between batches without rebuilding its searches. Macro search uses up to half that limit, capped at ten. Replay, program search, background jobs and evaluation can overlap. These are per-operation limits, not CPU affinity or hard process quotas.
+
+On 12 cores with 24 logical CPUs, leave Race on Auto and omit trainer `--threads` to start with six race workers and 17 trainer threads per main operation when both run. Pausing Race lets the trainer use 23. Compare attempts/s, training steps/s and held-out results at equal wall time before overriding these defaults.
