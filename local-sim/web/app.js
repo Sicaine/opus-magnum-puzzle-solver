@@ -387,18 +387,64 @@ function refreshPlayback(force) {
   if (!force && key === S.play.key) return;
   S.play.key = key;
   if (!best || !p) {
-    S.play.frames = null; S.play.rt = null; S.play.sol = null; S.play.bounds = null; renderMetrics(); renderTapes();
+    S.play.frames = null; S.play.rt = null; S.play.sol = null; S.play.bounds = null; showProduction(null); renderMetrics(); renderTapes();
     $('cyc').textContent = 'cycle –';
     $('empty').textContent = S.running ? 'No solution for this puzzle yet. The solvers are working on it; the best machine found appears here.' : 'Press Start. The solvers begin on the selected puzzle and the best machine found so far is replayed here.';
     $('empty').hidden = false; draw(); return;
   }
-  const ev = OM.evaluate(p, best.sol, { record: true });
-  S.play.frames = ev.rec; S.play.rt = ev.rt; S.play.sol = best.sol; S.play.score = ev.ok ? ev.score : best.score; S.play.t = 0;
+  const ev = OM.evaluate(p, best.sol, { indexReplay: true, maxCycles: 30000 });
+  showProduction(ev);
+  S.play.frames = ev.index; S.play.rt = ev.rt; S.play.sol = best.sol; S.play.score = ev.ok ? ev.score : best.score; S.play.t = 0;
   S.play.via = `${RUNNERS[who].name}${best.how ? ' · ' + best.how : ''} · found at ${(best.at / 1000).toFixed(1)} s`;
-  S.play.bounds = computeBounds(ev.rt, ev.rec, best.sol);
+  S.play.bounds = ev.index ? computeBounds(ev.rt, null, best.sol, ev.index.area) : null;
   $('empty').hidden = true;
   renderMetrics(); renderTapes();
 }
+function showProduction(ev) {
+  $('production').hidden = !ev;
+  if (!ev) return;
+  $('seek').hidden = !ev.index;
+  $('delivery-list').innerHTML = '';
+  if (!ev.index) {
+    $('production-summary').textContent = 'Replay unavailable · ' + ev.err;
+    return;
+  }
+  $('seek').max = ev.cycles;
+  $('seek').value = 0;
+  const { deliveries, arms } = ev.index;
+  const firstSet = Math.max(0, ...deliveries.map(times => times[0] || 0));
+  $('production-summary').textContent = ev.ok
+    ? `Production · first complete set at ${firstSet} · ${ev.cycles - firstSet} more cycles to finish`
+    : `Partial replay · stopped at ${ev.cycles} · ${ev.err}`;
+  const jump = (cycle, label) => `<button class="btn" data-cycle="${cycle}" title="Pause at cycle ${cycle}">${label}</button>`;
+  const rows = deliveries.map((times, i) => {
+    const gaps = times.slice(1).map((t, j) => t - times[j]);
+    const cadence = gaps.length && gaps.every(g => g === gaps[0]) && gaps[0] > 0
+      ? ' · every ' + gaps[0] + ' cycles' : gaps.length ? ' · longest gap ' + Math.max(...gaps) : '';
+    return `<div>Output ${i + 1} · ${times.length}/${ev.rt.target}${cadence}<br>${[...new Set(times)].map(t => jump(t, t)).join('')}</div>`;
+  });
+  rows.push('<div>Track travel across the replay · teal carries atoms · gold runs empty · grey covers all other cycles</div>');
+  const width = n => 100 * n / Math.max(1, ev.cycles);
+  arms.forEach((a, i) => {
+    const longest = a.longest ? jump(a.start, 'Longest empty run · ' + a.longest + ' cycles') : '';
+    rows.push(`<div>Arm ${i + 1} · ${width(a.active).toFixed(1)}% active · ${a.loaded} loaded · ${a.empty} empty ${longest}
+      <div class="travel"><i style="width:${width(a.loaded)}%"></i><i style="width:${width(a.empty)}%"></i></div></div>`);
+  });
+  $('delivery-list').innerHTML = rows.join('');
+}
+function seekReplay(cycle) {
+  const p = S.play;
+  if (!p.frames) return;
+  p.t = Math.max(0, Math.min(cycle, p.frames.length - 1));
+  p.playing = false;
+  $('play').textContent = 'Play';
+  draw();
+}
+$('seek').oninput = e => seekReplay(+e.target.value);
+$('delivery-list').onclick = e => {
+  const button = e.target.closest('button[data-cycle]');
+  if (button) seekReplay(+button.dataset.cycle);
+};
 function renderMetrics() {
   const sc = S.play.sol ? S.play.score : null;
   const m = (k, v, cls) => `<div class="metric ${cls || ''}"><small>${k}</small><b>${v}</b></div>`;
@@ -430,10 +476,10 @@ function highlightTape(cycle) {
 
 // ---------------------------------------------------------------- canvas board
 const mainCv = $('cv'); let cv = mainCv, ctx = cv.getContext('2d');
-function computeBounds(rt, frames, sol) {
+function computeBounds(rt, frames, sol, area) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   const add = (u, v) => { const [x, y] = OM.toXY(u, v); minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); };
-  for (const k of rt.footprint) add(OM.keyU(k), OM.keyV(k));
+  for (const k of area || rt.footprint) add(OM.keyU(k), OM.keyV(k));
   for (const f of frames || []) for (const a of f.atoms) add(a.u, a.v);
   for (const a of rt.arms) for (let d = 0; d < 6; d++) add(a.u + OM.DIRS[d][0] * (a.piston ? 3 : a.len), a.v + OM.DIRS[d][1] * (a.piston ? 3 : a.len));
   // never zoom in further than ~8 hexes across, so small machines keep a sense of scale
@@ -533,7 +579,7 @@ function draw() {
   const total = P.frames.length;
   const ci = Math.min(total - 1, Math.floor(P.t)), frac = Math.min(1, P.t - ci);
   const ease = frac < 0.5 ? 2 * frac * frac : 1 - Math.pow(-2 * frac + 2, 2) / 2;
-  const f = P.frames[ci];
+  const f = P.frames.at(ci);
   const mv = f.moves;
   const pos = new Map();
   for (const a of f.atoms) {
@@ -607,6 +653,7 @@ function draw() {
   ctx.textBaseline = 'alphabetic';
   if (cv === mainCv) {
     $('cyc').textContent = `cycle ${f.cycle} / ${P.score ? P.score.cycles : total} · outputs ${f.out.reduce((s, x) => s + x, 0)}`;
+    if ($('production').open) $('seek').value = f.cycle;
     highlightTape(f.cycle);
   }
 }

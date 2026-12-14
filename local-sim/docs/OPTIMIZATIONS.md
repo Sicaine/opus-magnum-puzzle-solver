@@ -94,3 +94,37 @@ Origin: **E** expert guides and records, **R** the strategy report, **O** our ow
 
 End-game tricks, overlap (illegal in the standard categories), an optimiser action inside the search tree, reward
 shaping, and a finer operator bandit. Reasons are in the report.
+
+## Diagnosing large machines in Race
+
+Expand **Production** under the replay. Click a delivery to pause immediately
+after it, or click an arm's longest empty run to inspect its starting position.
+The slider also reaches the final board. Delivery counts stop at the required
+quantity for each output. A polymer can credit several units at once, so the
+panel shows one button per distinct delivery cycle. Activity counts non-wait
+instructions. Travel counts actual track steps, grouped by whether the arm held
+an atom. An empty trip may be necessary.
+
+### Gilding Wax (P279)
+
+One Evolution 7 run (1,750 ms, seed 12345, time-dependent search) produced
+a 385g, 7,055-cycle, 331-area machine. The bundled Sum record is 145g,
+212 cycles and 70 area. Cycles account for 6,843 of the 7,344 point gap.
+The first delivery took 1,130 cycles and the next five took 1,185 each.
+Cutting startup alone cannot close this gap.
+
+| Arm | Active instructions | Loaded track steps | Empty track steps | Longest empty run |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 365 | 24 | 79 | 5 |
+| 2 | 6,947 | 2,723 | 2,979 | 44 |
+
+At cycle 1,132 arm 2 starts its longest empty trip. A useful search experiment
+would move a pickup close to the preceding drop or split the route at a handoff
+to arm 1. Check reachability, track occupancy and full replay before accepting
+a change. Even deleting all 2,979 empty steps in isolation would leave 4,076
+cycles. The larger opportunity is to shorten loaded paths and overlap work.
+
+The JS viewer indexes up to the native stored limit of 30,000 cycles. It saves
+a state every 128 cycles and reconstructs one page of animation at a time.
+Run `node web/production.test.cjs` from local-sim to test a two-output machine
+with a late start, backward seeks and a blocked track command.

@@ -999,15 +999,17 @@ function motionPhase(rt, st, override) {
   applyArms();
 }
 
+function replayFrame(st) {
+  return {
+    cycle: st.cycle,
+    atoms: Array.from(st.atoms.values(), (a) => ({ id: a.id, u: a.u, v: a.v, el: a.el, b: a.b, t: a.t })),
+    arms: st.arms.map((s) => ({ u: s.u, v: s.v, rot: s.rot, len: s.len, grabbing: s.grabbing })),
+    out: st.outCount.slice(),
+  };
+}
+
 function step(rt, st, override) {
-  if (st.rec) {
-    st.rec.push({
-      cycle: st.cycle,
-      atoms: Array.from(st.atoms.values(), (a) => ({ id: a.id, u: a.u, v: a.v, el: a.el, b: a.b, t: a.t })),
-      arms: st.arms.map((s) => ({ u: s.u, v: s.v, rot: s.rot, len: s.len, grabbing: s.grabbing })),
-      out: st.outCount.slice(),
-    });
-  }
+  if (st.rec) st.rec.push(replayFrame(st));
   st.curMoves = null;
   grabPhase(rt, st, override);
   postHalf(rt, st, 1);
@@ -1082,17 +1084,76 @@ function components(st) {
   return comps;
 }
 
+// Race needs random access even on 30k-cycle stored solutions. Keep one state
+// per page, reconstruct only the page currently being watched, and include the
+// post-delivery state (ordinary recordings end just before the last step).
+function replayIndex(rt, st) {
+  const size = 128, checkpoints = [];
+  const deliveries = rt.outputs.map(() => []);
+  const arms = rt.arms.map(() => ({ active: 0, loaded: 0, empty: 0, longest: 0, start: 0 }));
+  const streak = arms.map(() => 0), track = [], held = [];
+  let page = -1, frames;
+  return {
+    deliveries, arms, area: st.area,
+    get length() { return st.cycle + 1; },
+    before() {
+      if (st.cycle % size === 0) checkpoints.push(cloneState(st));
+      for (let i = 0; i < arms.length; i++) {
+        const op = instFor(rt, st, i);
+        if (op && op !== 'O') arms[i].active++;
+        track[i] = st.arms[i].trackIdx;
+        held[i] = st.arms[i].held.some(Boolean);
+      }
+    },
+    after() {
+      for (let i = 0; i < arms.length; i++) {
+        const travel = track[i] !== st.arms[i].trackIdx;
+        if (travel && !held[i]) {
+          arms[i].empty++;
+          if (++streak[i] > arms[i].longest) {
+            arms[i].longest = streak[i];
+            arms[i].start = st.cycle - streak[i];
+          }
+        } else {
+          if (travel) arms[i].loaded++;
+          streak[i] = 0;
+        }
+      }
+      for (let i = 0; i < deliveries.length; i++) {
+        const times = deliveries[i];
+        // Polymer outputs can satisfy several target units in one step.
+        while (times.length < Math.min(rt.target, st.outCount[i])) times.push(st.cycle);
+      }
+    },
+    at(cycle) {
+      if (cycle === st.cycle) return replayFrame(st);
+      const next = Math.floor(cycle / size);
+      if (next !== page) {
+        const cursor = cloneState(checkpoints[next]);
+        frames = cursor.rec = [];
+        const end = Math.min(st.cycle, (next + 1) * size);
+        while (cursor.cycle < end) step(rt, cursor);
+        page = next;
+      }
+      return frames[cycle % size];
+    },
+  };
+}
+
 function evaluate(puzzle, sol, opts) {
   opts = opts || {};
   const rt = compileSolution(puzzle, sol);
   if (rt.err) return { ok: false, compileError: true, err: rt.err };
   const st = initState(rt, { area: opts.area !== false, record: !!opts.record, events: !!opts.progress });
+  const index = opts.indexReplay ? replayIndex(rt, st) : null;
   const maxCycles = opts.maxCycles || 3000;
   let bestOut = 0, bestAsm = 0;
   const preps = opts.progress ? puzzle.products.map(prepProduct) : null;
   const early = opts.earlyStop || 0;
   while (!st.done && !st.err && st.cycle < maxCycles) {
+    if (index) index.before();
     step(rt, st);
+    if (index) index.after();
     if (preps && !st.err) {
       // atoms sitting on output hexes
       let s = 0;
@@ -1110,6 +1171,7 @@ function evaluate(puzzle, sol, opts) {
     ok: st.done && !st.err, err: st.err, errAt: st.errAt, cycles: st.cycle, outputs, outFrac: outputs / (rt.target * Math.max(1, rt.outputs.length)),
     bestOut, bestAsm, period: rt.period, rec: st.rec, rt, events: st.ev,
   };
+  if (index) res.index = index;
   if (!res.ok && !st.err && st.cycle >= maxCycles) res.err = 'did not finish';
   if (!res.ok && !res.err) res.err = 'stopped early (no output)';
   if (res.ok) {

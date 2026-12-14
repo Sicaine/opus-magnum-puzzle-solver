@@ -103,6 +103,14 @@ label.file input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .metric.sum b { color: var(--accent); }
 .player { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--line); }
 .player input[type=range] { width: 120px; accent-color: var(--accent); }
+#production { padding: 8px 12px; border-top: 1px solid var(--line); }
+#production summary { cursor: pointer; }
+#seek { display: block; width: 100%; margin: 6px 0; accent-color: var(--accent); }
+#delivery-list { display: grid; gap: 6px; margin-top: 8px; }
+#delivery-list button { padding: 2px 6px; margin: 2px; font: inherit; }
+.travel { display: flex; height: 6px; border-radius: 3px; overflow: hidden; background: var(--line); }
+.travel i { background: var(--accent); }
+.travel i + i { background: var(--brass); }
 .tapes { padding: 8px 12px 12px; border-top: 1px solid var(--line); overflow-x: auto; }
 .tape { display: flex; gap: 3px; align-items: center; margin-top: 4px; }
 .tape .lbl { width: 70px; flex: none; font-size: 12px; color: var(--muted); }
@@ -448,6 +456,11 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
       <span class="mono note" id="cyc">cycle –</span>
       <span class="note" id="via"></span>
     </div>
+    <details id="production" class="note" hidden>
+      <summary id="production-summary">Production</summary>
+      <input type="range" id="seek" min="0" value="0" aria-label="Seek to cycle">
+      <div id="delivery-list"></div>
+    </details>
     <div class="tapes" id="tapes"></div>
   </section>
 
