@@ -35,6 +35,7 @@ class ProgramTeacherTest(unittest.TestCase):
         t.settings = {"selfplay": {"macro_programs": False}}
         t.lib, t.replay = self.lib, self.replay
         t.taught_sums, t.teaching = {}, collections.Counter()
+        t.mutation_guide = None
         t.teaching_ids = set()
         t.rates = {"polished": SimpleNamespace(add=lambda: None)}
 

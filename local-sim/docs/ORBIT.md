@@ -257,3 +257,26 @@ cargo test --release -p om-core -p om-server
 python -m unittest discover -s trainer
 python scripts/compare-orbit.py .cache/orbit/v10 200 orbit@10 orbit@9
 ```
+
+## Orbit v11
+
+Use `orbit@11` to try the discovery search alongside the v10 stations. Each eligible slice starts with a 12% time allowance for discovery, or 10% before the first solution on eligible two-atom tasks. These are soft budgets. A replay already underway can overrun one. Other work goes to v10.
+
+- Two arms approach a bonder together. The generator samples inputs and motions before looking at the product. A single input can feed both arms on successive pickups. The second arm can swing or pivot the pair away. This first generator needs single-atom reagents and searches for one two-atom product.
+- For the last delivery, work backwards from the required pose through up to three swings or pivots and a release. Join that suffix to the forward simulation within the last twelve cycles. Chemistry and spawning still run forwards.
+- Enumerate two-instruction windows on single-arm tapes up to 32 characters. Also try random cuts across arms on both loops and complete unrolled runs, where the final batch can have its own timing.
+- Keep the lowest Sum per architecture in up to 48 cells defined by arm, multi-gripper, piston, tracked arm and glyph counts. Up to 12 separate damaged machines survive hardware removal and subsequent repair attempts. Deliveries and concurrent reaction events with held atoms guide partial repairs. Only successful forward replays compete.
+- A small online logistic model ranks six edit types using the machine and damage context. It learns from improvements, valid alternatives, partial repairs and failures. Random exploration stays enabled. Race instances start fresh. The background training worker carries the model across training puzzles and saves it with checkpoints. Older checkpoints start with empty edit statistics. Hindsight tries the new generator on one seed class in four, falling back to the existing random generator. This path requires hindsight to be enabled.
+
+Inspect `progress.discovery` in the solve result for proposals per operator, unique trials, labels, repairs, reversed finishes and inventions. Counts for reverse and invented candidates measure trials. Only the improved count measures wins over the current best.
+
+### Measuring discovery
+
+From local-sim with the rebuilt extension and server, run
+
+```bash
+python scripts/blind-orbit.py --out .cache/orbit/check > .cache/blind.jsonl
+python scripts/compare-orbit.py .cache/orbit/v11 200 orbit@11 orbit@10
+```
+
+The first command alternates solver order on the trainer's leaderboard holdout IDs excluding P016, inspected during v10 development. It passes no seed machines, checks each returned Sum by replay, and exports v11 ties and wins against the bundled record for independent verification. Null means unsolved. The split is a development benchmark. Prior solver code includes record-inspired techniques, and the bundled targets can become stale. Repeat across seeds and longer time allowances before drawing conclusions about small differences.

@@ -469,6 +469,9 @@ pub struct Orbit10 {
     stations: Stations,
 }
 impl Orbit10 {
+    pub(super) fn discovered(&mut self, s: Solution, sc: Score) {
+        self.inner.station_win(s,sc);
+    }
     pub fn new(p: &Puzzle, seed: u32) -> Self {
         let inner = Orbit9::new(p, seed);
         let multi = alternate(p, &crate::analyze_cached(p)).map(|an| {

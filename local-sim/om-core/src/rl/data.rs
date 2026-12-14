@@ -185,6 +185,11 @@ fn mol_key(m: &Molecule, at: (i32, i32)) -> String {
 }
 
 fn hindsight_once(base: &Puzzle, seed: u32, rng: &mut Rng, minimise_evals: usize) -> Option<(Puzzle, Solution, Score)> {
+    if seed % 4 == 0 {
+        if let Some(s) = crate::solvers::orbit11::invent::machine(base, rng) {
+            if let Some(x) = relabel(base, s, seed, rng, minimise_evals) { return Some(x); }
+        }
+    }
     let mut evo = Evo::new(base, seed, EvoOpts::v2());
     let sol = evo.random_solution()?;
     relabel(base, sol, seed, rng, minimise_evals)
