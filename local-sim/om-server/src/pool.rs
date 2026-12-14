@@ -84,7 +84,7 @@ impl RunnerResult {
     }
 }
 
-struct Job { key: JobKey, tick: usize, cursor: usize, context: (usize, Option<u32>), solver: Box<dyn Solver>, last_evals: u64 }
+struct Job { key: JobKey, tick: usize, cursor: usize, context: Option<u32>, solver: Box<dyn Solver>, last_evals: u64 }
 type JobKey = (String, String, usize);
 
 pub struct Pool {
@@ -186,7 +186,7 @@ impl Pool {
         }
         for m in self.seeds.read().unwrap().get(pid).into_iter().flatten() { solver.seed(m); }
         let last_evals = solver.base().evals;
-        Job { key: (rid.clone(), pid.clone(), *replica), tick: 0, cursor: 0, context: (0, None), solver, last_evals }
+        Job { key: (rid.clone(), pid.clone(), *replica), tick: 0, cursor: 0, context: None, solver, last_evals }
     }
 
     pub fn start_workers(self: &Arc<Self>) {
@@ -240,19 +240,19 @@ impl Pool {
                 .filter_map(|(_, r)| r.best.as_ref()).min_by_key(|b| b.score.sum).cloned()
         };
         let base = incumbent(&self.results.lock().unwrap());
-        let context = (count, base.as_ref().map(|b| b.score.sum));
-        if context != job.context { job.context = context; job.cursor = 0; }
-        if job.cursor >= count + count / 4 { return; }
-        let pattern = self.techniques.lock().unwrap().select(p, job.cursor);
-        job.cursor += 1;
-        let Some(x) = pattern else { return };
+        let input = base.as_ref().map(|b| (&b.sol, b.score.sum));
+        let current = input.map(|(_,s)|s);
+        if current != job.context { job.context = current; job.cursor = 0; }
+        let context = Book::context_key(p, input);
+        let multi = input.is_some_and(|(s,_)| s.arms.len()>1);
+        let proposal = self.techniques.lock().unwrap().propose(p, context, job.cursor, multi);
+        job.cursor = job.cursor.wrapping_add(1);
+        let Some((x,key)) = proposal else { return };
         let end = Instant::now() + Duration::from_secs_f64((slice * 0.0001).clamp(0., 0.003));
-        let trial = transfer(p, &x, base.as_ref().map(|b| (&b.sol, b.score.sum)), end);
+        let trial = transfer(p, &x, input, end);
         job.solver.base_mut().evals += trial.checked;
-        if trial.checked > 0 {
-            self.techniques.lock().unwrap().tried(&x, trial.checked);
-            self.mark_dirty();
-        }
+        self.techniques.lock().unwrap().observe(&x,key,&trial,end);
+        self.mark_dirty();
         let Some((sol, score)) = trial.win else { return };
         // Recheck the whole field under the publication lock. Another worker
         // may have found a better machine while we were replaying this one.

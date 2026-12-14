@@ -207,6 +207,7 @@ class Trainer:
         self.mutation_guide = None
         self.techniques = "{}"
         self.teaching = collections.Counter()
+        self.latest_motion = None
         self.recent = []  # recent self-play outcomes
         self.finished_imitation_sent = False
         self.eval_due = False
@@ -499,7 +500,7 @@ class Trainer:
             # A different holdout split invalidates the entire transfer history.
             self.techniques = d.get("techniques", "{}") if d.get("motion_ids") == sorted(self.teaching_ids) else "{}"
             motions = json.loads(self.techniques)
-            self.teaching.update({"techniques": len(motions.get("entries", [])), "transfers": motions.get("transfers", 0)})
+            self.motion_status(motions)
             self.weights_version += 1
             self.step = int(d.get("step", 0))
             self.stage_step0 = self.step
@@ -1099,6 +1100,13 @@ class Trainer:
             if run == self.run and replay is self.replay and self.status == "running" and not self.restarting:
                 self.polish_best(run, replay, pid, solution, where, score)
 
+    def motion_status(self, motions):
+        self.teaching["techniques"] = len(motions.get("entries", []))
+        self.teaching["transfers"] = motions.get("transfers", 0)
+        self.teaching["evolved"] = motions.get("evolved", 0)
+        self.latest_motion = next((e for e in reversed(motions.get("events", []))
+                                   if e["kind"] == "transfer" and e.get("lineage", {}).get("generation")), None)
+
     def polish_best(self, run, replay, pid, solution, where, score):
         """Teach the program policy from verified wins without blocking either actor."""
         if pid not in self.teaching_ids:
@@ -1111,8 +1119,7 @@ class Trainer:
         if best.get("techniques") is not None:
             motions = best["techniques"]
             self.techniques = json.dumps(motions, separators=(",", ":"))
-            self.teaching["techniques"] = len(motions["entries"])
-            self.teaching["transfers"] = motions["transfers"]
+            self.motion_status(motions)
         # Learn from failed proposals too. The worker only receives training IDs.
         if "guide" in best:
             self.mutation_guide = json.dumps(best["guide"])
@@ -1633,6 +1640,7 @@ class Trainer:
             self.mutation_guide = None
             self.techniques = "{}"
             self.teaching.clear()
+            self.latest_motion = None
             self.search_lengths.clear()
             self.batch_shape.clear()
             for q in self.durations.values():
@@ -1763,6 +1771,7 @@ class Trainer:
         status = {"actor_phase": phase, "actor_seconds": round(age), "learner": self.learner_state, "macro_budget": self.macro_budget(), "seconds": duration,
                   "reuse": round(self.rates["ordinary_draws"].rate() / fresh, 2) if fresh else None}
         status["teaching"] = dict(self.teaching)
+        status["latest_motion"] = self.latest_motion
         status["batch"] = self.batch_shape.copy()
         recent = list(self.search_lengths)
         status["shortened"] = sum(x for x, _ in recent) / max(1, sum(n for _, n in recent))
