@@ -5,6 +5,9 @@ use super::{foundry::retime::permitted, *};
 use crate::geom::{mod6, DIRS};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod evolution;
+use evolution::{pair_key, Paired};
+
 const LIMIT: usize = 512;
 const HISTORY: usize = 160;
 
@@ -17,11 +20,22 @@ pub struct Pattern {
     pub cargo: usize,
     pub attempts: u64,
     pub wins: u64,
+    #[serde(default)]
+    pub lineage: Lineage,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Lineage {
+    pub parents: Vec<String>,
+    pub generation: u32,
+    pub method: String,
 }
 impl Pattern {
     pub fn title(&self) -> String {
         let t = &self.moves;
         let mut parts = vec![];
+        if t.contains('|') {
+            parts.push("Two arms");
+        }
         if t.contains(['a', 'd']) {
             parts.push("Swing")
         }
@@ -50,6 +64,8 @@ pub struct Event {
     before: Option<u32>,
     after: Option<u32>,
     cargo: usize,
+    #[serde(default)]
+    lineage: Lineage,
     discovered: usize,
     transfers: u64,
 }
@@ -63,6 +79,10 @@ pub struct Book {
     pub trials: u64,
     pub firsts: u64,
     pub saved: u64,
+    pub replacements: usize,
+    pub evolved: u64,
+    // Only the most recent rejected experiments are needed across restarts.
+    rejected: std::collections::VecDeque<u64>,
 }
 fn mirror(m: &str) -> String {
     m.chars()
@@ -84,6 +104,8 @@ struct Load {
     moves: String,
     cargo: usize,
     held: bool,
+    grab: i64,
+    timed: String,
 }
 
 /// Include only moves between an actual pickup and release. Empty
@@ -92,7 +114,12 @@ pub fn mine(p: &Puzzle, s: &Solution, runner: &str) -> Vec<Pattern> {
     extract(p, s, runner, None)
 }
 
-fn extract(p: &Puzzle, s: &Solution, runner: &str, stroke: Option<(usize, usize)>) -> Vec<Pattern> {
+fn extract(
+    p: &Puzzle,
+    s: &Solution,
+    runner: &str,
+    stroke: Option<&[(usize, usize)]>,
+) -> Vec<Pattern> {
     if p.id.starts_with("seed:") || p.id.is_empty() || !permitted(p, s) {
         return vec![];
     }
@@ -105,6 +132,7 @@ fn extract(p: &Puzzle, s: &Solution, runner: &str, stroke: Option<(usize, usize)
     let mut st = State::new(&rt, false, false);
     let mut loads: Vec<_> = rt.arms.iter().map(|_| Load::default()).collect();
     let mut patterns = vec![];
+    let mut strokes = Vec::new();
     let horizon = rt
         .period
         .saturating_add(rt.arms.iter().map(|a| a.start).max().unwrap_or(0))
@@ -128,6 +156,12 @@ fn extract(p: &Puzzle, s: &Solution, runner: &str, stroke: Option<(usize, usize)
             let l = &mut loads[i];
             if op == b'r' {
                 if l.held && (1..=16).contains(&l.moves.len()) && patterns.len() < 32 {
+                    if stroke.is_none_or(|s| s.len() > 1)
+                        && strokes.len() < 32
+                        && l.timed.len() <= 16
+                    {
+                        strokes.push((l.grab, i, l.timed.clone(), l.cargo));
+                    }
                     let moves = canonical(&l.moves);
                     if !patterns.iter().any(|x: &Pattern| x.moves == moves) {
                         patterns.push(Pattern {
@@ -138,19 +172,58 @@ fn extract(p: &Puzzle, s: &Solution, runner: &str, stroke: Option<(usize, usize)
                             cargo: l.cargo,
                             attempts: 0,
                             wins: 0,
+                            lineage: Lineage::default(),
                         })
                     }
                 }
                 *l = Load::default();
             } else if let Some(&h) = st.arms[i].held.iter().find(|&&h| h != NO_ATOM) {
-                if op == b'f' && !l.held && stroke.is_none_or(|pos| pos == (i, t)) {
+                if op == b'f' && !l.held && stroke.is_none_or(|pos| pos.contains(&(i, t))) {
+                    l.grab = tick;
                     l.held = true;
                     l.cargo = st.component(h).len();
+                }
+                if l.held && tick > l.grab && l.timed.len() <= 16 {
+                    l.timed.push(if MOTION.contains(&op) {
+                        op as char
+                    } else {
+                        'O'
+                    });
                 }
                 if l.held && MOTION.contains(&op) && l.moves.len() <= 16 {
                     l.moves.push(op as char);
                     l.cargo = l.cargo.max(st.component(h).len());
                 }
+            }
+        }
+    }
+    // Pair overlapping loaded intervals only. Keep the relative pickup time,
+    // internal waits and handedness of each stroke in the shared frame.
+    strokes.sort_by_key(|s| (s.0, s.1));
+    let limit = (patterns.len() + 8).min(32);
+    for (j, (t, i, m, c)) in strokes.iter().enumerate() {
+        for (u, k, n, d) in &strokes[j + 1..] {
+            if patterns.len() >= limit {
+                return patterns;
+            }
+            if u - t > m.len() as i64 {
+                break;
+            }
+            if i == k {
+                continue;
+            }
+            let moves = pair_key(m, (u - t) as usize, n);
+            if !patterns.iter().any(|a| a.moves == moves) {
+                patterns.push(Pattern {
+                    moves,
+                    source: p.id.clone(),
+                    name: p.name.clone(),
+                    runner: runner.into(),
+                    cargo: *c + *d,
+                    attempts: 0,
+                    wins: 0,
+                    lineage: Lineage::default(),
+                });
             }
         }
     }
@@ -192,18 +265,36 @@ impl Book {
             before,
             after,
             cargo: pattern.cargo,
-            discovered: self.len(),
+            lineage: pattern.lineage.clone(),
+            discovered: self.len() + self.replacements,
             transfers: self.transfers,
         });
     }
     pub fn learn(&mut self, patterns: Vec<Pattern>, restored: bool) -> bool {
-        let old = self.len();
+        let old = self.seq;
         for pattern in patterns {
-            if self.len() >= LIMIT {
-                break;
-            }
             if self.entries.iter().any(|x| x.moves == pattern.moves) {
                 continue;
+            }
+            if self.len() >= LIMIT {
+                // Keep successful recipes and give newcomers a chance to be tried.
+                let Some((i, _)) = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.attempts > 0 || pattern.wins > 0)
+                    .min_by_key(|(_, e)| (e.wins, std::cmp::Reverse(e.attempts)))
+                else {
+                    continue;
+                };
+                if self.entries[i].wins > pattern.wins {
+                    continue;
+                }
+                self.entries.remove(i);
+                self.replacements += 1;
+            }
+            if pattern.lineage.generation > 0 {
+                self.evolved += 1;
             }
             self.entries.push(pattern.clone());
             self.log(
@@ -215,7 +306,7 @@ impl Book {
                 &pattern.runner,
             );
         }
-        old != self.len()
+        old != self.seq
     }
     // Rotate through candidates and periodically favour those with evidence
     // of useful transfer. Do not retry the same small set indefinitely.
@@ -237,9 +328,9 @@ impl Book {
         Some(list[(cursor - cursor / 5) % list.len()].clone())
     }
     pub fn tried(&mut self, x: &Pattern, n: u64) {
+        self.trials += n;
         if let Some(e) = self.entries.iter_mut().find(|e| e.moves == x.moves) {
             e.attempts += n;
-            self.trials += n;
         }
     }
     pub fn credit(
@@ -253,10 +344,18 @@ impl Book {
         if x.source == p.id || before.is_some_and(|s| after >= s) {
             return;
         }
-        let Some(e) = self.entries.iter_mut().find(|e| e.moves == x.moves) else {
-            return;
-        };
-        e.wins += 1;
+        if let Some(e) = self.entries.iter_mut().find(|e| e.moves == x.moves) {
+            e.wins += 1;
+        } else {
+            // A proposed child enters the population only after verified progress.
+            let mut child = x.clone();
+            child.source = p.id.clone();
+            child.name = p.name.clone();
+            child.runner = runner.into();
+            child.wins = 1;
+            child.attempts = 1;
+            self.learn(vec![child], false);
+        }
         self.transfers += 1;
         if let Some(b) = before {
             self.saved += u64::from(b - after)
@@ -269,7 +368,19 @@ impl Book {
         self.seq
     }
     pub fn summary(&self) -> serde_json::Value {
-        serde_json::json!({"count":self.len(),"limit":LIMIT,"trials":self.trials,"transfers":self.transfers,"firsts":self.firsts,"saved":self.saved,"seq":self.seq,"events":self.events})
+        let ancestry: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|x| !x.lineage.parents.is_empty())
+            .map(|x| serde_json::json!({"moves":x.moves,"lineage":x.lineage,"wins":x.wins}))
+            .collect();
+        serde_json::json!({
+            "count":self.len(), "limit":LIMIT, "evolved":self.evolved,
+            "replacements":self.replacements, "ancestry":ancestry,
+            "paired":self.entries.iter().filter(|x|x.moves.contains('|')).count(),
+            "trials":self.trials, "transfers":self.transfers, "firsts":self.firsts,
+            "saved":self.saved, "seq":self.seq, "events":self.events
+        })
     }
 }
 
@@ -363,6 +474,9 @@ pub fn transfer(p: &Puzzle, x: &Pattern, base: Option<(&Solution, u32)>, end: In
         checked: 0,
         win: None,
     };
+    if x.moves.contains('|') {
+        return Paired::replay(p, x, base, end, trial);
+    }
     if p.id == x.source
         || p.id.starts_with("seed:")
         || p.production
@@ -390,7 +504,7 @@ pub fn transfer(p: &Puzzle, x: &Pattern, base: Option<(&Solution, u32)>, end: In
         if let Some(sc) = ev.score {
             if base.is_none_or(|(_, old)| sc.sum < old)
                 && trial.win.as_ref().is_none_or(|(_, v)| sc.sum < v.sum)
-                && extract(p, &s, "check", Some(stroke))
+                && extract(p, &s, "check", Some(&[stroke]))
                     .iter()
                     .any(|a| a.moves == x.moves)
             {
@@ -498,5 +612,126 @@ mod tests {
         assert_eq!(restored.firsts, 1);
         assert_eq!(restored.saved, u64::from(sum - better.sum));
         assert_eq!(restored.summary(), b.summary());
+    }
+}
+
+#[cfg(test)]
+mod evolution_tests {
+    use super::*;
+    use std::time::Duration;
+    fn end() -> Instant {
+        Instant::now() + Duration::from_secs(2)
+    }
+    fn single(id: &str, el: u8) -> Puzzle {
+        let m = serde_json::json!({"atoms":[{"el":el,"u":0,"v":0}],"bonds":[]});
+        serde_json::from_value(serde_json::json!({"id":id,"name":id,"reagents":[m],"products":[m]}))
+            .unwrap()
+    }
+    fn source() -> Pattern {
+        let p = single("source", 2);
+        mine(&p, &shuttle(&p, "a", 0, 1, 0).unwrap(), "orbit").remove(0)
+    }
+    #[test]
+    fn child_only_enters_on_verified_win_and_can_become_a_parent() {
+        let mut b = Book::default();
+        b.learn(vec![source()], false);
+        let q = single("target", 3);
+        let (x, key) = b.propose(&q, 0, 1, false).unwrap();
+        assert_eq!(x.moves, "aa");
+        assert_eq!(b.len(), 1);
+        let trial = transfer(&q, &x, None, end());
+        b.observe(&x, key, &trial, end());
+        let (_, sc) = trial.win.unwrap();
+        b.credit(&x, &q, "evolution", None, sc.sum);
+        assert_eq!((b.len(), b.evolved, b.transfers), (2, 1, 1));
+        let next = single("next", 4);
+        let descendant = (0..100)
+            .filter_map(|k| b.propose(&next, 2, k, false))
+            .map(|(x, _)| x)
+            .find(|x| x.lineage.generation == 2 && x.lineage.method == "splice")
+            .unwrap();
+        assert_eq!(descendant.lineage.parents.len(), 2);
+        assert!(transfer(&next, &descendant, None, end()).win.is_some());
+    }
+    #[test]
+    fn remember_failures_by_machine_and_restore_legacy_data() {
+        let mut b = Book::default();
+        b.learn(vec![source()], false);
+        let q = single("target", 3);
+        let s = shuttle(&q, "a", 0, 1, 0).unwrap();
+        let base = Some((&s, 1));
+        let context = Book::context_key(&q, base);
+        let (x, k) = b.propose(&q, context, 1, false).unwrap();
+        let trial = transfer(&q, &x, base, end());
+        assert!(trial.win.is_none());
+        b.observe(&x, k, &trial, Instant::now());
+        assert!(b.propose(&q, context, 1, false).is_some());
+        b.observe(&x, k, &trial, end());
+        let b: Book = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert!(b.propose(&q, context, 1, false).is_none());
+        assert!(b
+            .propose(&q, Book::context_key(&q, None), 1, false)
+            .is_some());
+        assert_eq!(b.evolved, 0);
+        let mut old = serde_json::to_value(&b).unwrap();
+        old["entries"][0].as_object_mut().unwrap().remove("lineage");
+        old["events"][0].as_object_mut().unwrap().remove("lineage");
+        old.as_object_mut().unwrap().remove("rejected");
+        assert_eq!(serde_json::from_value::<Book>(old).unwrap().len(), 1);
+    }
+    #[test]
+    fn coordinated_replay_shortens_both_tapes() {
+        let mut p = single("source", 2);
+        let q = single("other", 3);
+        p.reagents.extend(q.reagents.clone());
+        p.products.extend(q.products.clone());
+        let mut s = shuttle(&single("source", 2), "a", 0, 1, 0).unwrap();
+        let mut arm = s.arms[0].clone();
+        arm.u += 6;
+        s.arms.push(arm);
+        s.inputs.push(orbit9::io(1, 7, 0));
+        s.outputs.push(orbit9::io(1, 6, 1));
+        let score =
+            |p: &Puzzle, s: &Solution| evaluate(p, s, EvalOpts::stored()).score.unwrap().sum;
+        let optimal = score(&p, &s);
+        let pair = mine(&p, &s, "orbit")
+            .into_iter()
+            .find(|x| x.moves.contains('|'))
+            .unwrap();
+        assert_eq!(pair.moves, "a|0|a");
+        p.id = "other".into();
+        let mut book = Book::default();
+        book.learn(vec![pair.clone()], false);
+        let retimed = book.propose(&p, 0, 1, true).unwrap().0;
+        assert_eq!(retimed.moves, "a|1|a");
+        assert_eq!(retimed.lineage.parents, vec![pair.moves.clone()]);
+        assert!(book.propose(&p, 0, 1, false).is_none());
+        for a in &mut s.arms {
+            a.tape = "fOOard".into();
+        }
+        let old = score(&p, &s);
+        assert!(old > optimal);
+        let (win, sc) = transfer(&p, &pair, Some((&s, old)), end()).win.unwrap();
+        assert_eq!(score(&p, &win), sc.sum);
+        assert_eq!(sc.sum, optimal);
+        assert!(win.arms.iter().all(|a| a.tape == "fard"));
+    }
+    #[test]
+    fn full_book_retires_tested_losers() {
+        let mut b = Book::default();
+        let mut x = source();
+        for i in 0..LIMIT {
+            x.moves = (0..10)
+                .map(|k| if i & (1 << k) == 0 { 'a' } else { 'q' })
+                .collect();
+            x.attempts = i as u64;
+            x.wins = if i == LIMIT - 1 { 2 } else { 0 };
+            b.learn(vec![x.clone()], false);
+        }
+        let protected = x.moves;
+        assert!(b.learn(vec![source()], false));
+        assert_eq!((b.len(), b.replacements), (LIMIT, 1));
+        assert!(b.entries.iter().any(|e| e.moves == protected));
+        assert_eq!(b.events.last().unwrap().discovered, LIMIT + 1);
     }
 }

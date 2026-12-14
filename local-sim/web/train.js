@@ -14,6 +14,11 @@ const STAGE = {
   imitation: { label: 'Imitation', sub: 'Copies known working machines, so that the network does not start from nothing.' },
   selfplay: { label: 'Self-play', sub: 'Solves puzzles alone. A search finds better moves than the network, and the network learns from them.' },
 };
+function latestMotion(e) {
+  if (!e?.lineage?.parents?.length) return '';
+  const row = `G${e.lineage.generation} ${e.lineage.method} · ${e.lineage.parents.join(' + ')} → ${e.moves} · ${e.target} · sum ${e.before} → ${e.after}`;
+  return `<span class="st-note">Latest evolved win · ${esc(row)}</span>`;
+}
 const DEFAULTS = { macro_programs: true, adaptive_search: false, reuse_limit: 8, macro_lookaheads: 8, success_priority: 0, rollback: false, lookaheads_max: 64, layout_scorer: true, auto_lookaheads: true, auto_curriculum: true, auto_pause: true, fresh_layouts: true, plateau_steps: 20000, teacher: false };
 const HELP = {
   mix_leaderboard: 'Share of known-machine data taken from public record solutions. These are the best examples we have.',
@@ -211,7 +216,7 @@ function renderPipeline(run) {
     <div class="st-head"><span class="st-name">2 · ${STAGE.selfplay.label} <span class="qm" data-tip="It has no end date. It runs until you stop it, or until the exam stays flat for too long and it pauses itself.">?</span></span>${badge(stateOf('selfplay', 1))}</div>
     <span class="st-note">${running ? `Now: <b>${fmtN(jobs.n_envs || 1024)}</b> attempts at once, <b>${jobs.lookaheads ?? sp.lookaheads}</b> look-aheads per move, up to <b>${fmtN(jobs.episode_limit)}</b> cycles.` : STAGE.selfplay.sub}</span>
     ${running && jobs.flow ? `<span class="st-note">Learner · ${esc(jobs.flow.learner)} · macro look-aheads ${jobs.flow.macro_budget}${jobs.flow.shortened ? " · " + (100 * jobs.flow.shortened).toFixed(1) + "% of recent program moves shortened" : ""} · ${jobs.flow.reuse == null ? 'waiting for a reuse measurement' : 'replay reuse ' + fmtN(jobs.flow.reuse, 1) + '×'}</span>` : ''}
-    ${running && jobs.flow?.teaching ? `<span class="st-note">Program demos added this session · ${jobs.flow.teaching.selfplay || 0} polished · ${jobs.flow.teaching.macro || 0} from macro wins · ${jobs.flow.teaching.skipped || 0} macro candidates skipped</span><span class="st-note">Training puzzles only · ${jobs.flow.teaching.techniques || 0} techniques · ${jobs.flow.teaching.transfers || 0} cross-puzzle improvements during polishing</span>` : ''}
+    ${running && jobs.flow?.teaching ? `<span class="st-note">Program demos added this session · ${jobs.flow.teaching.selfplay || 0} polished · ${jobs.flow.teaching.macro || 0} from macro wins · ${jobs.flow.teaching.skipped || 0} macro candidates skipped</span><span class="st-note">Training puzzles only · ${jobs.flow.teaching.techniques || 0} techniques · ${jobs.flow.teaching.evolved || 0} evolved so far · ${jobs.flow.teaching.transfers || 0} cross-puzzle improvements during polishing</span>${latestMotion(jobs.flow.latest_motion)}` : ''}
     ${running && jobs.flow?.batch?.learner ? `<span class="st-note" title="Token and position bytes saved in the latest batch compared with padding every row to the longest one.">GPU input bytes saved · learner ${(100 * jobs.flow.batch.learner.saved_fraction).toFixed(1)}%${jobs.flow.batch.actor ? ' · program search ' + (100 * jobs.flow.batch.actor.saved_fraction).toFixed(1) + '%' : ''}</span>` : ''}
     ${running && jobs.flow?.actor_seconds >= 20 ? `<span class="st-note">Program worker · ${esc(jobs.flow.actor_phase)} for ${untilText(jobs.flow.actor_seconds)}${jobs.flow.actor_seconds >= 60 ? ' · see trainer.log' : ''}</span>` : ''}
     <div class="st-rows">${row('Next checkpoint', 1 - sch.toCk / sch.every, 'in ' + untilText(sch.secCk), 'A saved copy of the network, every ' + fmtN(sch.every) + ' steps.')}

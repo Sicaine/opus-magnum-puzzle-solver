@@ -48,11 +48,24 @@ function columnSum(sums, a) {
 }
 // ---------------------------------------------------------------- polling
 let motionRevision = -1, loadingMotions = false;
+function motionGlyph(moves) {
+  const [a, delay, b] = moves.split('|');
+  const tape = m => esc([...m].map(tapeGlyph).join(' '));
+  const pair = b ? ' &amp; ' + tape(b) + ' (+' + esc(delay) + ' ticks)' : '';
+  return '<code title="' + esc(moves) + '">' + tape(a) + pair + '</code>';
+}
 function motionEvent(e) {
-  const name = esc(e.title) + ' <code title="' + esc(e.moves) + '">' + esc([...e.moves].map(tapeGlyph).join(' ')) + '</code> · ' + esc(e.source);
-  if (e.kind !== 'transfer') return '<b>' + (e.kind === 'restored' ? 'Restored' : 'Found') + '</b> ' + name;
+  const generation = e.lineage?.generation;
+  const label = generation ? 'G' + generation + ' · ' + esc(e.lineage.method) + ' · ' : '';
+  const name = label + esc(e.title) + ' ' + motionGlyph(e.moves) + ' · ' + esc(e.source);
+  if (e.kind !== 'transfer') return '<b>' + (e.kind === 'restored' ? 'Restored' : generation ? 'Evolved' : 'Found') + '</b> ' + name;
   const gain = e.before == null ? 'first solve · ' + e.after : e.before + ' → ' + e.after;
   return '<i>Transferred</i> ' + name + ' → ' + esc(e.target) + ' · ' + esc(gain);
+}
+function motionFamilies(entries) {
+  if (!entries.length) return 'Waiting for a mutation or combination to improve a machine.';
+  return [...entries].sort((a,b) => b.lineage.generation - a.lineage.generation || b.wins - a.wins)
+    .map(e => `<div><b>G${e.lineage.generation}</b> · ${esc(e.lineage.method)} · ${e.lineage.parents.map(motionGlyph).join(' + ')} → <strong>${motionGlyph(e.moves)}</strong> · ${e.wins} wins</div>`).join('');
 }
 function motionPlot(events) {
   if (!events.length) return '';
@@ -64,8 +77,10 @@ function motionPlot(events) {
     const path = events.map((e, i) => 'H' + x(i) + 'V' + y(e[key])).join('');
     return `<path d="M0 ${y(initial)}${path}H300" fill="none" stroke="var(--${color})" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
   };
+  const markers = events.map((e, i) => e.kind === 'found' && e.lineage?.generation
+    ? `<circle cx="${x(i)}" cy="${y(e.discovered)}" r="2.5" fill="var(--ink)"/>` : '').join('');
   const hover = events.map((e, i) => `<rect x="${x(i-1)}" width="${298/events.length}" height="54" fill="transparent"><title>#${e.seq} · ${esc(e.title)} · ${esc(e.target || e.source)} · ${e.discovered} motions · ${e.transfers} transfers</title></rect>`).join('');
-  return `<svg role="img" aria-label="Cumulative motions and transfers, events ${first.seq} to ${last.seq}" viewBox="0 0 300 54" preserveAspectRatio="none">${line('discovered','accent')}${line('transfers','brass')}${hover}</svg>`;
+  return `<svg role="img" aria-label="Cumulative motions and transfers, events ${first.seq} to ${last.seq}" viewBox="0 0 300 54" preserveAspectRatio="none">${line('discovered','accent')}${line('transfers','brass')}${markers}${hover}</svg>`;
 }
 async function refreshMotions(st) {
   $('motion-trials').textContent = (st.motionTrials || 0).toLocaleString() + ' candidate replays';
@@ -74,7 +89,9 @@ async function refreshMotions(st) {
   try {
     const b = await api('/api/techniques');
     const recent = b.events.slice().reverse();
-    $('motion-count').innerHTML = `<b>${b.count} motions</b> · <i>${b.transfers} transfers</i>`;
+    $('motion-count').innerHTML = `<b>${b.count} active</b> · ${b.evolved || 0} evolved · <i>${b.transfers} transfers</i>`;
+    $('motion-families').innerHTML = motionFamilies(b.ancestry || []);
+    $('motion-inventory').textContent = (b.paired || 0) + ' two-arm techniques active · ' + (b.replacements || 0) + ' replacements';
     $('motion-plot').innerHTML = motionPlot(b.events);
     $('motion-latest').innerHTML = recent.length ? motionEvent(recent[0]) + '<br>' + b.firsts + ' first solves · ' + b.saved + ' sum points saved' : 'Waiting for a working machine. Try Sweep to share motions across puzzles.';
     $('motion-log').innerHTML = recent.map(e => `<div>${esc(new Date(e.time * 1000).toLocaleString())} · ${esc(e.runner)} · ${motionEvent(e)}</div>`).join('');

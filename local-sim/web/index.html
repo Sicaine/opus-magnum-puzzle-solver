@@ -343,20 +343,21 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
 .dt .pair { display: flex; justify-content: space-between; gap: 10px; padding: 1px 0; } .dt .pair span:first-child { color: var(--muted); } .dt .pair span:last-child { font-family: var(--font-mono); font-size: 12px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 .motions { margin: 0 0 14px; padding: 10px 14px; font-size: 12px; color: var(--muted); }
-.motions summary { display: grid; grid-template-columns: auto minmax(140px, 1fr) minmax(200px, 30%) auto; gap: 6px 20px; align-items: center; cursor: pointer; }
-.motions summary::after { content: 'History ▾'; color: var(--accent); }
-.motions[open] summary::after { content: 'Close ▴'; }
+.motions > summary { display: grid; grid-template-columns: auto minmax(140px, 1fr) minmax(200px, 30%) auto; gap: 6px 20px; align-items: center; cursor: pointer; }
+.motions > summary::after { content: 'History ▾'; color: var(--accent); }
+.motions[open] > summary::after { content: 'Close ▴'; }
+.motions details > summary { cursor: pointer; color: var(--accent); }
 .motions strong { font-size: 14px; color: var(--ink); }
 .motions b { color: var(--accent); }
 .motions i { font-style: normal; color: var(--brass); font-weight: 600; }
 .motions svg { display: block; width: 100%; height: 54px; }
 .motions p { margin: 8px 0; }
-#motion-log { max-height: 220px; overflow: auto; }
-#motion-log div { padding: 6px 0; border-top: 1px solid var(--line); }
+#motion-log, #motion-families { overflow-wrap: anywhere; max-height: 220px; overflow: auto; }
+#motion-log div, #motion-families div { padding: 6px 0; border-top: 1px solid var(--line); }
 #motion-latest, #motion-log { overflow-wrap: anywhere; }
 @media (max-width: 860px) {
-  .motions summary { grid-template-columns: 1fr auto; gap: 6px; }
-  .motions summary::after { grid-area: 1 / 2; }
+  .motions > summary { grid-template-columns: 1fr auto; gap: 6px; }
+  .motions > summary::after { grid-area: 1 / 2; }
   #motion-latest, #motion-plot { grid-column: 1 / -1; }
 }
 </style>
@@ -396,7 +397,13 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-
     <span id="motion-latest" aria-live="polite"></span>
     <span id="motion-plot"></span>
   </summary>
-  <p>Each step marks an event, oldest first. Green counts distinct arm motions while carrying atoms, including restored ones. Gold counts first solves and lower race scores on a different puzzle. Mirrored moves and waits count once. The graph shows up to 160 events.</p>
+  <p>Each step marks an event, oldest first. Green counts motions added, including restored and replacement entries. Dots mark evolved motions. Gold counts first solves and lower race scores on a different puzzle. Paired arms retain the delay between grabs. The graph shows up to 160 events.</p>
+  <p id="motion-inventory"></p>
+  <details><summary>Active family lines</summary>
+    <p>Each row shows the parents, the new motion and its verified wins. G1 is the first generation. Hover a motion for its instructions.</p>
+    <div id="motion-families"></div>
+  </details>
+  <p><strong>Recent events</strong></p>
   <div id="motion-log"></div>
 </details>
 

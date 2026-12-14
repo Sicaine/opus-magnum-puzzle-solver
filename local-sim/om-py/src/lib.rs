@@ -380,16 +380,19 @@ impl Library {
             let mut motion_gains = 0;
             if let Some(b) = &mut book {
                 let until = start + budget / 10;
-                let offset = prior.samples as usize;
-                for i in 0..b.len().min(8) {
+                let offset = (prior.samples as usize).wrapping_mul(2);
+                let mut context = Book::context_key(&p,Some((&sol,score.sum)));
+                for i in 0..8 {
+                    if b.is_empty() { break; }
                     if std::time::Instant::now() >= until { break; }
-                    let Some(x) = b.select(&p, offset.wrapping_add(i)) else { break };
+                    let Some((x,key)) = b.propose(&p,context,offset.wrapping_add(i),sol.arms.len()>1) else { continue };
                     let trial = transfer(&p, &x, Some((&sol, score.sum)), until);
-                    b.tried(&x, trial.checked);
+                    b.observe(&x,key,&trial,until);
                     motion_trials += trial.checked;
                     if let Some((s, sc)) = trial.win {
                         b.credit(&x, &p, "trainer", Some(score.sum), sc.sum);
                         (sol, score) = (s, sc);
+                        context=Book::context_key(&p,Some((&sol,score.sum)));
                         motion_gains += 1;
                     }
                 }
@@ -892,7 +895,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 10, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 11, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 

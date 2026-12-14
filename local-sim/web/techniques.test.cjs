@@ -32,3 +32,8 @@ vm.runInNewContext(helpers.join('\n') + '\n' + functions, ctx);
   assert.equal(elements['motion-plot'].innerHTML, '');
   assert.match(elements['motion-latest'].innerHTML, /Waiting/);
 })();
+const child = { ...found, kind: 'found', moves: 'a|2|d', lineage: { generation: 2, method: 'pair', parents: ['a','d'] }, wins: 3 };
+assert.match(ctx.motionPlot([child]), /<circle/);
+assert.match(ctx.motionEvent(child), /Evolved.*G2.*pair.*\+2 ticks/);
+assert.match(ctx.motionFamilies([child]), /G2.*pair.*→.*3 wins/);
+assert.doesNotMatch(ctx.motionGlyph('a|<unsafe>|d'), /<unsafe>/);

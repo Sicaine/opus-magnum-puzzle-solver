@@ -8,7 +8,7 @@ const document = {
 };
 const window = { OL: { esc: String, css: String } };
 const source = fs.readFileSync(__dirname + '/train.js', 'utf8');
-vm.runInNewContext(source.replace('window.OLTrain = {', 'window.render = renderProgress; window.state = T; window.OLTrain = {'), { document, window });
+vm.runInNewContext(source.replace('window.OLTrain = {', 'window.latestMotion = latestMotion; window.render = renderProgress; window.state = T; window.OLTrain = {'), { document, window });
 const run = { id: 'run-15', step: 23000, settings: { jobs: { eval_job: true }, selfplay: {} },
   tests: [{ id: 'test-1', puzzles: 'heldout', status: 'running', total: 76, done: 48, results: [{ neural: 7 }] }],
   checkpoints: [{ id: 'ckpt-0023', step: 22000, stage: 'selfplay' }], jobs: { queued_exam: 'ckpt-0023' } };
@@ -28,3 +28,7 @@ assert.match(els['t-curves'].innerHTML, /<svg/);
 assert.doesNotMatch(els['t-curves'].innerHTML, /NaN|undefined/);
 assert.match(els['t-legend'].innerHTML, /score recorded/);
 assert.match(els['t-legend'].innerHTML, /Solved <b>1 \/ 1/);
+
+assert.equal(window.latestMotion(undefined), '');
+assert.match(window.latestMotion({ moves: 'aaa', target: 'Calcify', before: 84, after: 80,
+  lineage: { generation: 2, method: 'mutation', parents: ['aa'] } }), /G2 mutation · aa → aaa · Calcify · sum 84 → 80/);
