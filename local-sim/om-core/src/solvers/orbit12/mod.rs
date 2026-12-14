@@ -13,6 +13,7 @@ pub struct Search {
     lab: Option<orbit11::Lab>,
     rng: Rng,
     started: bool,
+    initial: Option<Solution>,
     radial: bool,
     feed_ticks: u32,
     pipeline: Option<pipeline::Pipeline>,
@@ -20,7 +21,14 @@ pub struct Search {
 }
 impl Search {
     pub fn new(p: &Puzzle, seed: u32, evolution: bool) -> Self {
-        let core: Box<dyn Solver> = if evolution {
+        // Checking the two-ring programme is much cheaper than starting
+        // all general planners. Keep a working archive for this case.
+        let initial = if !evolution && p.products.len() == 1 && p.products[0].atoms.len() == 19 {
+            radial::board(p)
+        } else {
+            None
+        };
+        let core: Box<dyn Solver> = if evolution || initial.is_some() {
             Box::new(evo3::Evo3::new(p, seed, 6))
         } else {
             Box::new(orbit11::Orbit11::new(p, seed))
@@ -32,6 +40,7 @@ impl Search {
             lab: evolution.then(orbit11::Lab::default),
             rng: Rng::new(seed ^ 0x1471),
             started: false,
+            initial,
             radial: false,
             feed_ticks: 0,
             pipeline: if evolution
@@ -52,7 +61,7 @@ impl Search {
     }
     fn start(&mut self) {
         let p = &self.core.base().p;
-        let mut candidate = radial::board(p);
+        let mut candidate = self.initial.take().or_else(|| radial::board(p));
         self.radial = candidate.is_some();
         if let Some(s) = &candidate {
             // Conditional on this station's single four-tick supply arm.
@@ -92,9 +101,23 @@ impl Solver for Search {
         self.core.base_mut()
     }
     fn seed(&mut self, s: &Solution) {
+        let p = &self.core.base().p;
+        if !permitted(p, s) {
+            return;
+        }
+        // The capacity shortcut can bypass the portfolio's foreign-seed
+        // queue. Incorporate valid incoming scores before that decision.
+        if self.initial.is_some() || self.radial || self.lab.is_some() {
+            if let Some(sc) = evaluate(p, s, EvalOpts::stored()).score {
+                self.core.base_mut().record(s, sc, "verified external seed");
+            }
+        }
         self.core.seed(s)
     }
     fn adopt(&mut self, s: &Saved) -> Option<(Solution, Score)> {
+        if !permitted(&self.core.base().p, &s.best.sol) {
+            return None;
+        }
         self.core.adopt(s)
     }
     fn iterate(&mut self, ms: f64) {
@@ -149,7 +172,14 @@ impl Solver for Search {
                 let before = pipe.base().evals;
                 // A polymer build can contain hundreds of route searches.
                 // Yield within that build instead of monopolising a race worker.
-                pipe.stop_at = Some(deadline((ms * 2.).clamp(100., 500.)));
+                // Large discrete products often need more than a slice
+                // for a single valid parent. Bound even the first attempt.
+                let allowance = if pipe.base().elapsed == 0. {
+                    1000.
+                } else {
+                    (ms * 4.).clamp(100., 500.)
+                };
+                pipe.stop_at = Some(deadline(allowance));
                 pipe.iterate(ms * 0.25);
                 self.pipeline_evals += pipe.base().evals - before;
                 if let Some(b) = pipe.base().best.clone() {

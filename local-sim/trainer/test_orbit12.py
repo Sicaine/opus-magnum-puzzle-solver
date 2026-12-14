@@ -59,3 +59,14 @@ class RadialTest(unittest.TestCase):
         weighted = torch.autograd.grad(losses(*args, assembly=marked)[0], logits)[0]
         torch.testing.assert_close(weighted[marked], base[marked] * 1.25)
         torch.testing.assert_close(weighted[~marked], base[~marked])
+
+    def test_external_seed_checked_before_first_slice(self):
+        names = self.lib.production_layouts([self.pid])
+        layout = json.loads(self.lib.task_json(names[0]))["layout"]
+        # A blank board cannot establish an incumbent.
+        for key in ["orbit@12", "evolution@7"]:
+            self.assertIsNone(self.lib.solve(self.pid, key, 0, 7, [json.dumps(layout)]))
+        result = json.loads(self.lib.solve(self.pid, "orbit@12", 50, 7))
+        for key in ["orbit@12", "evolution@7"]:
+            seeded = self.lib.solve(self.pid, key, 0, 7, [json.dumps(result["solution"])])
+            self.assertEqual(json.loads(seeded)["sum"], result["sum"])

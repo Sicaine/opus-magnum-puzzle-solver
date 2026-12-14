@@ -285,7 +285,7 @@ Calls run in isolated processes. The default hard timeout includes process start
 
 ## Orbit v12 and Evolution v7
 
-Both runners add a search over incomplete machines. Orbit retains the v11 portfolio. Evolution retains the v6 archive of working machines and its adaptive operator selection. Evolution can also take a station or production line as a parent, run v11 repair, and ask Pipeline for a first machine on large products. Its Pipeline attempts check a soft deadline during routing. A very long build can now be abandoned before it produces anything.
+Both runners add a search over incomplete machines. Orbit retains the v11 portfolio. Evolution retains the v6 archive of working machines and its adaptive operator selection. Evolution can also take a station or production line as a parent, run v11 repair, and ask Pipeline for a first machine on large products. Its Pipeline attempts check a soft deadline during routing. The first attempt has up to one second and retries have 100–500 ms. These can overrun a short slice. A very long build can now be abandoned before it produces anything.
 
 ### Rotating products
 
@@ -293,7 +293,7 @@ The generic spoke search identifies a centre connected to every other atom with 
 
 The separate two-ring construction implements the principle studied on Pattern Metal. It is specialised to a 19-atom, 24-bond geometry. A carrier changes pivot position on a short rail while the same two bonding edges attach the spokes and close the outer triangles. The metal order comes from the requested product in each orientation. The code computes the wheel rotations and searches for a compatible feeder. There is no puzzle ID check or solution file lookup. This is a record-inspired template and counts as a development case.
 
-The capacity estimate assumes one four-tick supply stroke per manufactured metal or spoke. Pattern Metal requires 13 metals, giving 52 ticks per product under that assumption. The constructed period is 53. When mean completion time is within two ticks of this estimate, Orbit spends the slice on variations of the assembly and fresh candidates. This estimate is specific to the mechanism. Other machines can use parallel feeders.
+The capacity estimate assumes one four-tick supply stroke per manufactured metal or spoke. Pattern Metal requires 13 metals, giving 52 ticks per product under that assumption. The constructed period is 53. When mean completion time is within two ticks of this estimate, Orbit spends the slice on variations of the assembly and fresh candidates. A verified two-ring layout skips construction of the general Orbit portfolio. This fast path uses the Evolution archive to store the machine and checks external seeds immediately. This estimate is specific to the mechanism. Other machines can use parallel feeders.
 
 ### Independent exploration
 
