@@ -268,7 +268,7 @@ impl Pool {
         let end = Instant::now() + Duration::from_secs_f64((slice * 0.0001).clamp(0., 0.003));
         let trial = transfer(p, &x, input, end);
         job.solver.base_mut().evals += trial.checked;
-        self.techniques.lock().unwrap().observe(&x,key,&trial,end);
+        self.techniques.lock().unwrap().observe(&job.solver.base().p,&x,key,&trial,end);
         self.mark_dirty();
         let Some((sol, score)) = trial.win else { return };
         // Recheck the whole field under the publication lock. Another worker
@@ -347,17 +347,20 @@ impl Pool {
             n += 1;
         }
         let mut book = snapshot.unwrap_or_default();
-        if book.is_empty() && n > 0 {
+        if !book.stations_scanned && n > 0 {
+            let upgrading = !book.is_empty();
             let mut rows: Vec<_> = res.iter().collect();
             rows.sort_by_key(|(key,_)| *key);
             for ((rid,pid), r) in rows {
                 let Some(b) = r.best.as_ref() else { continue };
+                if pid.starts_with("seed:") || (upgrading && b.sol.arms.len()<2 && b.sol.glyphs.is_empty()) {continue;}
                 if om_core::evaluate(&ps[pid], &b.sol, om_core::EvalOpts::stored()).score.is_some() {
                     book.learn(mine(&ps[pid], &b.sol, rid), true);
                 }
             }
             self.mark_dirty();
         }
+        book.stations_scanned=true;
         *self.techniques.lock().unwrap() = book;
         n
     }
@@ -371,7 +374,9 @@ impl Pool {
             Some(SavedEntry { techniques: None, rid: rid.clone(), pid: pid.clone(), sig: puzzle_sig(p), best, history: r.history.iter().rev().take(60).rev().cloned().collect(), elapsed: r.elapsed() })
         }).collect();
         if let Some(first) = list.first_mut() {
-            first.techniques = Some(self.techniques.lock().unwrap().clone());
+            let mut book=self.techniques.lock().unwrap().clone();
+            book.stations_scanned=true;
+            first.techniques = Some(book);
         }
         drop(res); drop(ps);
         let tmp = path.with_extension("tmp");

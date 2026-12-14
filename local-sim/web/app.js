@@ -49,6 +49,7 @@ function columnSum(sums, a) {
 // ---------------------------------------------------------------- polling
 let motionRevision = -1, loadingMotions = false;
 function motionGlyph(moves) {
+  if (moves.startsWith('station-')) return '<code title="' + esc(moves) + '">station ' + esc(moves.slice(-8)) + '</code>';
   const [a, delay, b] = moves.split('|');
   const tape = m => esc([...m].map(tapeGlyph).join(' '));
   const pair = b ? ' &amp; ' + tape(b) + ' (+' + esc(delay) + ' ticks)' : '';
@@ -669,19 +670,25 @@ function renderPanel() {
 function renderAll() { renderPanel(); renderList(); renderRecipe(); renderRace(); refreshPlayback(true); }
 
 // ---------------------------------------------------------------- tabs
+const hashTab = () => location.hash === '#techniques' ? 'techniques' : location.hash === '#training' ? 'training' : 'race';
 function setTab(t) {
   S.tab = t;
   $('tab-race').setAttribute('aria-pressed', t === 'race'); $('tab-train').setAttribute('aria-pressed', t === 'training');
   for (const el of document.querySelectorAll('.race-only')) el.hidden = t !== 'race';
   $('training').hidden = t !== 'training';
-  if (location.hash !== (t === 'training' ? '#training' : '')) history.replaceState(null, '', t === 'training' ? '#training' : location.pathname);
+  $('tab-insights').setAttribute('aria-pressed', t === 'techniques');
+  $('insights').hidden = t !== 'techniques';
+  window.OLInsights.visible(t === 'techniques');
+  const hash = t === 'race' ? '' : '#' + t;
+  if (location.hash !== hash) history.replaceState(null, '', location.pathname + location.search + hash);
   if (window.OLTrain) window.OLTrain.visible(t === 'training');
   if (t === 'race') { poll(); draw(); }
 }
+$('tab-insights').onclick = () => setTab('techniques');
 $('tab-race').onclick = () => setTab('race');
 $('tab-train').onclick = () => setTab('training');
-window.addEventListener('hashchange', () => setTab(location.hash === '#training' ? 'training' : 'race'));
-window.OL = { drawOn, makePlay, api, esc, modal, fmt, toast, css, molSVG, TAPE_GLYPH, summaryOf, loadFull, full: S.full, state: S };
+window.addEventListener('hashchange', () => setTab(hashTab()));
+window.OL = { motionGlyph, drawOn, makePlay, api, esc, modal, fmt, toast, css, molSVG, TAPE_GLYPH, summaryOf, loadFull, full: S.full, state: S };
 
 // ---------------------------------------------------------------- controls
 $('run').onclick = () => control({ running: !S.running });
@@ -731,6 +738,6 @@ window.addEventListener('resize', () => draw());
   renderAll();
   requestAnimationFrame(frameLoop);
   setInterval(() => { if (S.tab === 'race') poll(); }, 700);
-  setTab(location.hash === '#training' ? 'training' : 'race');
+  setTab(hashTab());
 })();
 })();
