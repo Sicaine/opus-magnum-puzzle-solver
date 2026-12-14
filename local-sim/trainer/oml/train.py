@@ -204,6 +204,7 @@ class Trainer:
         self.sp_dirty = True
         self.best_sums: dict[str, int] = {}
         self.taught_sums = {}
+        self.mutation_guide = None
         self.teaching = collections.Counter()
         self.recent = []  # recent self-play outcomes
         self.finished_imitation_sent = False
@@ -326,10 +327,10 @@ class Trainer:
             sums = json.loads(self.replay.add_solver_runs(lib, ids, a.teacher, a.teacher_ms, self.threads, a.max_len))
             # Preserve compact program labels. Only backfill generated misses
             # with the heavier factory runner, whose tapes can exceed max_len.
-            if a.factory_backfill and a.teacher != "orbit@9":
+            if a.factory_backfill and a.teacher != "orbit@11":
                 missing = sorted(set(self.train_gen) - sums.keys())
-                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@9", a.teacher_ms, self.threads, a.max_len))
-                self.log(f"orbit@9 backfill: {len(extra)}/{len(missing)} replayable programs")
+                extra = json.loads(self.replay.add_solver_runs(lib, missing, "orbit@11", a.teacher_ms, self.threads, a.max_len))
+                self.log(f"orbit@11 backfill: {len(extra)}/{len(missing)} replayable programs")
                 sums.update(extra)
             multi = sum(json.loads(lib.task_json("solver:" + pid))["arms"] > 1 for pid in sums)
             self.log(f"programs including {a.teacher} teacher: {len(sums)}/{len(ids)} programs ({multi} multi-arm), "
@@ -350,9 +351,9 @@ class Trainer:
         names = [n for n in lib.task_names("lbdemo:") if n.split(":", 1)[1].rsplit(":", 1)[0] not in self.holdout_lb]
         names += lib.task_names("solver:") + lib.task_names("result:")
         per = a.layouts_per_puzzle
-        names += lib.make_layouts_many(self.train_gen, per, 1, self.threads, self.wide_share())
-        names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads, self.wide_share())
-        names += lib.make_layouts_many(self.train_rich, per, 70_000, self.threads, self.wide_share())
+        names += lib.make_layouts_many(self.train_gen, per, 1, self.threads, self.wide_share(), competitive=True)
+        names += lib.make_layouts_many([p for p in self.train_lb if self.puzzles[p]["supported"]], per, 50_000, self.threads, self.wide_share(), competitive=True)
+        names += lib.make_layouts_many(self.train_rich, per, 70_000, self.threads, self.wide_share(), competitive=True)
         production = lib.production_layouts(sorted(self.teaching_ids), self.replay, a.max_len)
         names += production
         rows = self.replay.pattern_examples(sorted(self.teaching_ids), 8192)
@@ -464,7 +465,7 @@ class Trainer:
         with self.lock:
             sd = {k: v.detach().to("cpu", copy=True) for k, v in self.model.state_dict().items()}
         tmp = p.with_suffix(".pt.tmp")
-        torch.save({"model": sd, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
+        torch.save({"model": sd, "mutation_guide": self.mutation_guide, "size": self.size, "constants": self.C, "step": self.step, "stage": self.stage, "run": self.run, "settings": self.settings, "max_tok": self.max_tok,
                     "auto": {"ceiling": self.cur_hi, "lookaheads": self.auto_sims, "progress": self.la_best, "length": self.sp_len}}, tmp)
         tmp.replace(p)
         if self.stage == "selfplay":
@@ -493,6 +494,7 @@ class Trainer:
             self.build_model(keep_weights=False)
         with self.lock:  # the learner sets its rate and steps under this lock, so it never mixes two runs
             self.model.load_state_dict(d["model"])
+            self.mutation_guide = d.get("mutation_guide")
             self.weights_version += 1
             self.step = int(d.get("step", 0))
             self.stage_step0 = self.step
@@ -846,7 +848,7 @@ class Trainer:
         self.layout_round += 1
         scored = self.scorer_ready(self.infer_model)
         new = collections.defaultdict(list)
-        for n in self.lib.make_layouts_many(list(spots), SCORER_POOL if scored else self.a.layouts_per_puzzle, 2_000_000 + 10_000 * self.layout_round, self.threads, self.wide_share()):
+        for n in self.lib.make_layouts_many(list(spots), SCORER_POOL if scored else self.a.layouts_per_puzzle, 2_000_000 + 10_000 * self.layout_round, self.threads, self.wide_share(), competitive=True):
             new[n[len("layout:"):].rsplit(":", 1)[0]].append(n)
         all_new = [n for v in new.values() for n in v]
         if scored:  # half stay random: the network must not forget other layouts, and the scorer needs them too
@@ -1097,10 +1099,14 @@ class Trainer:
         if pid not in self.teaching_ids:
             return
         raw = json.dumps(solution)
-        result = self.lib.polish(pid, raw, POLISH_MS)
+        result = self.lib.polish(pid, raw, POLISH_MS, self.mutation_guide)
         if not result or run != self.run or replay is not self.replay or self.restarting:
             return
         best = json.loads(result)
+        # Learn from failed proposals too. The worker only receives training IDs.
+        if "guide" in best:
+            self.mutation_guide = json.dumps(best["guide"])
+            self.teaching["mutation_labels"] = best["guide"]["samples"]
         previous = self.taught_sums.get(pid, float("inf"))
         if best["sum"] >= previous:
             return
@@ -1614,6 +1620,7 @@ class Trainer:
             self.episodes.clear()
             self.best_sums.clear()
             self.taught_sums.clear()
+            self.mutation_guide = None
             self.teaching.clear()
             self.search_lengths.clear()
             self.batch_shape.clear()
@@ -1846,7 +1853,7 @@ def main(argv=None):
     p.add_argument("--leaderboard-json", default=None, help="default: <repo>/src/leaderboard.json")
     p.add_argument("--results", default=None, help="opus-lab-results.json from the server (classical solutions)")
     p.add_argument("--factory-backfill", action=argparse.BooleanOptionalAction, default=None,
-                   help="try orbit@9 on generated teacher misses (default on for 2x4090)")
+                   help="try orbit@11 on generated teacher misses (default on for 2x4090)")
     p.add_argument("--teacher", default="orbit@4", help="classical demonstration runner")
     p.add_argument("--teacher-ms", type=int, help="milliseconds per training puzzle, 0 disables (2x4090 default 50)")
     p.add_argument("--expert-share", type=float, help="known layout fraction within eligible program families")

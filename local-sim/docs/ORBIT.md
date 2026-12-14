@@ -227,3 +227,58 @@ python scripts/compare-orbit.py .cache/orbit/v9 200 orbit@9 orbit@8
 ```
 
 The two focal puzzles are development cases. Independent omsim replay of the unseeded v9 outputs gave 70 gold, 61 cycles, 17 area for Airship Fuel and 90 gold, 62 cycles, 11 area for Refined Gold, both with zero overlap. Use the fixed held-out exam to judge any training benefit.
+
+## Orbit v10
+
+Select `orbit@10` in Race. This runner keeps v9 and searches additional station designs. Ordinary bonding and a multi-bonder can now compete on recipes with at least two product bonds. The multi-bonder pass uses a separate copy of the recipe analysis, leaving the original solver and older runners intact.
+
+The designs were developed by studying five [community leaderboard machines](https://github.com/zachtronics-leaderboards/om-leaderboard/tree/91b38e095f442a07e49f3de4eed163dfa2f4db56). The solver uses relative sockets and motion sequences derived from those designs. It selects them by chemistry and searches parameters, including start offsets and output poses. It reads no record files at solve time.
+
+| Development case | Construction | Gold | Cycles | Area | Sum |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Health Tonic | Grip an intact reagent and pivot it between two donations | 50 | 49 | 18 | 117 |
+| Hair Product | Two different grippers take turns on the same input | 60 | 60 | 14 | 134 |
+| Seal Solvent | A rotating salt chain meets a projected metal | 100 | 87 | 23 | 210 |
+| Warming Tonic | A rotor loads a multi-bonder while a short track carries the intermediate | 100 | 74 | 24 | 198 |
+| Invisible Ink | Two half-turn copies of one station share Animismus | 160 | 92 | 32 | 284 |
+
+A partial replay locates matching free products. Full replay must deliver every copy. The search covers a bounded set of geometries and offsets, with no promise of perpetual throughput. For supplied machines with 2–8 arms and a period of up to 128, the separate phase repair pass tries offsets for individual arms and equal synchronised tapes. It does not enumerate every combination of independent offsets.
+
+### Learning from delayed programs
+
+The trainer stores the start and length of each compiled demonstration tape as optional replay metadata. These labels stay out of the model's input tokens. A loop that fits the demonstration limit may use up to 32 additional startup cycles, capped at the configured limit. For example, Invisible Ink's 91-cycle loop and 11-cycle offset fit a 96-cycle limit. Its expanded 102-cycle demonstration still has no artificial END. The pattern learner reconstructs the original per-arm loops and checks all deliveries before using them. Older snapshots remain readable. Previously skipped records become available when demonstrations are reloaded from source.
+
+Training layout refreshes also try multi-bonders. The CPU scorer learns counts of local arrangements such as shared inputs, bonding and conversion stations reachable by multiple arms, multi-atom inputs and long arms on tracks. It predicts startup delay from the layout before estimating period, reuse and Sum. The fixed exam sampler keeps its previous settings. The five development cases are useful regression tests and cannot independently establish ML generalisation.
+
+Restart from the repository root with `./start.sh --detach` to rebuild the native module. Existing model weights can be resumed. To reproduce the comparison, run from local-sim after building the release binaries and matching extension.
+
+```bash
+cargo test --release -p om-core -p om-server
+python -m unittest discover -s trainer
+python scripts/compare-orbit.py .cache/orbit/v10 200 orbit@10 orbit@9
+```
+
+## Orbit v11
+
+Use `orbit@11` to try the discovery search alongside the v10 stations. Each eligible slice starts with a 12% time allowance for discovery, or 10% before the first solution on eligible two-atom tasks. These are soft budgets. A replay already underway can overrun one. Other work goes to v10.
+
+- Two arms approach a bonder together. The generator samples inputs and motions before looking at the product. A single input can feed both arms on successive pickups. The second arm can swing or pivot the pair away. This first generator needs single-atom reagents and searches for one two-atom product.
+- For the last delivery, work backwards from the required pose through up to three swings or pivots and a release. Join that suffix to the forward simulation within the last twelve cycles. Chemistry and spawning still run forwards.
+- Enumerate two-instruction windows on single-arm tapes up to 32 characters. Also try random cuts across arms on both loops and complete unrolled runs, where the final batch can have its own timing.
+- Keep the lowest Sum per architecture in up to 48 cells defined by arm, multi-gripper, piston, tracked arm and glyph counts. Up to 12 separate damaged machines survive hardware removal and subsequent repair attempts. Deliveries and concurrent reaction events with held atoms guide partial repairs. Only successful forward replays compete.
+- A small online logistic model ranks six edit types using the machine and damage context. It learns from improvements, valid alternatives, partial repairs and failures. Random exploration stays enabled. Race instances start fresh. The background training worker carries the model across training puzzles and saves it with checkpoints. Older checkpoints start with empty edit statistics. Hindsight tries the new generator on one seed class in four, falling back to the existing random generator. This path requires hindsight to be enabled.
+
+Inspect `progress.discovery` in the solve result for proposals per operator, unique trials, labels, repairs, reversed finishes and inventions. Counts for reverse and invented candidates measure trials. Only the improved count measures wins over the current best.
+
+### Measuring discovery
+
+From local-sim with the rebuilt extension and server, run
+
+```bash
+python scripts/blind-orbit.py --out .cache/orbit/check > .cache/blind.jsonl
+python scripts/compare-orbit.py .cache/orbit/v11 200 orbit@11 orbit@10
+```
+
+The first command alternates solver order on the trainer's leaderboard holdout IDs excluding P016, inspected during v10 development. It passes no seed machines, checks each returned Sum by replay, and exports v11 ties and wins against the bundled record for independent verification. Null means unsolved. The split is a development benchmark. Prior solver code includes record-inspired techniques, and the bundled targets can become stale. Repeat across seeds and longer time allowances before drawing conclusions about small differences.
+
+Calls run in isolated processes. The default hard timeout includes process startup and is the greater of 10 seconds or ten times the requested budget. Use `--timeout` to override it. A timeout is marked separately in the JSON and counts as unsolved. This guard applies to the benchmark only. In the first unguarded 200 ms run, Voltaic Coil overran the budget in both versions. Both solved the same 32 of 51 puzzles. v11 had two lower Sums, 28 ties and two higher Sums. Neither reached a bundled record on this split.

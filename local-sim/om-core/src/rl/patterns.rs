@@ -29,19 +29,84 @@ pub fn features(t: &Task) -> Vec<f32> {
     row.push(solution_cost(&t.layout) as f32);
     row.push(t.layout.inputs.len() as f32);
     row.push(t.layout.arms.iter().map(|a| a.len as f32).sum());
+    // Geometry of reusable subassemblies, independent of global pose and arm order.
+    let reach: Vec<_> = t
+        .layout
+        .arms
+        .iter()
+        .map(crate::solvers::layout::reach_list)
+        .collect();
+    let touches = |points: &[(i32, i32)]| {
+        reach
+            .iter()
+            .filter(|r| points.iter().any(|pt| r.contains(pt)))
+            .count()
+    };
+    let mut motifs = [0f32; 6];
+    for g in &t.layout.glyphs {
+        let cells = crate::solvers::layout::cells_at(g.kind.cells(), g.u, g.v, g.rot);
+        let shared = touches(&cells) > 1;
+        match g.kind {
+            GlyphType::Multi => motifs[0] += 1.,
+            GlyphType::Bonder if shared => motifs[1] += 1.,
+            GlyphType::Anim | GlyphType::Proj if shared => motifs[2] += 1.,
+            _ => {}
+        }
+    }
+    for input in &t.layout.inputs {
+        let m = &t.puzzle.reagents[input.idx];
+        if m.atoms.len() > 1 {
+            motifs[3] += 1.
+        }
+        if touches(&[(input.u, input.v)]) > 1 {
+            motifs[4] += 1.
+        }
+    }
+    motifs[5] = t
+        .layout
+        .arms
+        .iter()
+        .filter(|a| a.track.is_some() && a.len > 1)
+        .count() as f32;
+    row.extend(motifs);
     row
 }
 pub fn example(ep: &Episode) -> Option<Vec<f32>> {
-    // Only an exact END gives the original loop period. Check a full delivery
-    // run again before treating a demonstration as a positive example.
-    let raw = ep.exec.strip_suffix(b"!")?;
+    // END is safe only for non-wrapping demonstrations. For a delayed
+    // loop, slice each tape out of the expanded trace using its own start.
+    let timing = &ep.task.timing;
+    let raw = match ep.exec.strip_suffix(b"!") {
+        Some(raw) => raw,
+        None if !timing.is_empty() => ep.exec.as_slice(),
+        None => return None,
+    };
     let mut s = ep.task.layout.clone();
     let n = s.arms.len();
     if n == 0 || raw.len() % n != 0 || ep.mrec.is_some() || ep.source > SRC_SOLVER {
         return None;
     }
     for (i, a) in s.arms.iter_mut().enumerate() {
-        a.tape = raw.iter().skip(i).step_by(n).map(|&c| c as char).collect()
+        let (start, len) = if timing.is_empty() {
+            (0, raw.len() / n)
+        } else {
+            let &(start, len) = timing.get(i)?;
+            (start as usize, len as usize)
+        };
+        if start.checked_add(len)? > raw.len() / n {
+            return None;
+        }
+        a.start = i32::try_from(start).ok()?;
+        a.tape = raw
+            .chunks_exact(n)
+            .skip(start)
+            .take(len)
+            .map(|row| row[i] as char)
+            .collect();
+        // A space deliberately pads a period. expand_tape trims O.
+        if !timing.is_empty() && a.tape.ends_with('O') {
+            a.tape.pop();
+            a.tape.push(' ');
+        }
     }
     let rt = compile(&ep.task.puzzle, &s, CompileOpts::default()).ok()?;
     let mut st = State::new(&rt, true, false);
@@ -61,6 +126,7 @@ pub fn example(ep: &Episode) -> Option<Vec<f32>> {
     }
     let mut row = features(&ep.task);
     let sum = solution_cost(&s) + st.cycle + st.area?.len() as u32;
+    row.push(rt.arms.iter().map(|a| a.start).max().unwrap_or(0) as f32);
     row.extend([rt.period as f32, uses as f32 / n as f32, sum as f32]);
     Some(row)
 }

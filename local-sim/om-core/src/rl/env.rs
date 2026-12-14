@@ -54,18 +54,22 @@ pub struct Task {
     pub(crate) plant: Option<Arc<crate::solvers::pipeline::Plant>>,
     /// the seed of a macro task's layout, so that it can be built again
     pub macro_seed: u32,
+    /// Compiled (start, length) of each demonstration tape. Labels only,
+    /// never read by observations or the program actor.
+    pub(crate) timing: Vec<(u32, u32)>,
 }
 impl Task {
+    pub fn has_timing(&self) -> bool { !self.timing.is_empty() }
     pub fn new(key: &str, puzzle: Puzzle, mut layout: Solution) -> Result<Arc<Task>, String> {
         for a in &mut layout.arms { a.tape.clear(); a.start = 0; }
         if layout.arms.is_empty() { return Err("layout has no arms".into()); }
         let rt = compile(&puzzle, &layout, CompileOpts { allow_empty: true, partial: false })?;
-        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout, rt, limit: 0, design: 0, plant: None, macro_seed: 0 }))
+        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout, rt, limit: 0, design: 0, plant: None, macro_seed: 0, timing: vec![] }))
     }
     /// A task whose episodes place the parts themselves.
     pub fn designed(key: &str, puzzle: Puzzle, seed: u32) -> Result<Arc<Task>, String> {
         let rt = compile(&puzzle, &Solution::default(), CompileOpts { allow_empty: true, partial: true })?;
-        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout: Solution::default(), rt, limit: 0, design: seed.max(1), plant: None, macro_seed: 0 }))
+        Ok(Arc::new(Task { key: key.to_string(), puzzle, layout: Solution::default(), rt, limit: 0, design: seed.max(1), plant: None, macro_seed: 0, timing: vec![] }))
     }
     /// A macro task: one of Pipeline's layouts for the puzzle, from `seed`; episodes pick construction moves.
     pub fn macro_task(key: &str, puzzle: Puzzle, seed: u32, limit: u32) -> Result<Arc<Task>, String> {
@@ -79,7 +83,7 @@ impl Task {
     }
     fn partial(key: &str, puzzle: &Puzzle, layout: Solution) -> Result<Arc<Task>, String> {
         let rt = compile(puzzle, &layout, CompileOpts { allow_empty: true, partial: true })?;
-        Ok(Arc::new(Task { key: key.to_string(), puzzle: puzzle.clone(), layout, rt, limit: 0, design: 0, plant: None, macro_seed: 0 }))
+        Ok(Arc::new(Task { key: key.to_string(), puzzle: puzzle.clone(), layout, rt, limit: 0, design: 0, plant: None, macro_seed: 0, timing: vec![] }))
     }
 }
 

@@ -66,14 +66,17 @@ fn f32s(b: &[u8]) -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[
 fn bytes_of<T: Copy>(v: &[T]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) } }
 
 /// Up to `n` reachable layouts of a puzzle (see `make_layouts`); a share `wide` have three or more arms.
-fn sample_layouts(p: &Puzzle, n: usize, seed: u32, wide: f64) -> Vec<Arc<Task>> {
+fn sample_layouts(p: &Puzzle, n: usize, seed: u32, wide: f64, competitive: bool) -> Vec<Arc<Task>> {
     let an = om_core::analyze_cached(p);
+    let multi = competitive.then(|| om_core::solvers::orbit10::alternate(p, &an)).flatten();
     let mut rng = om_core::geom::Rng::new(seed.max(1));
     let mut out = vec![];
     let mut tries = 0;
     while out.len() < n && tries < n * 60 {
         tries += 1;
-        let sol = if wide > 0.0 && rng.chance(wide) {
+        let sol = if let Some(other) = multi.as_ref().filter(|_| tries % 5 == 1) {
+            om_core::solvers::layout::sample_hub_layout(p, other, &mut rng, None, None, None, true)
+        } else if wide > 0.0 && rng.chance(wide) {
             om_core::solvers::width::wide_spine(p, &an, &mut rng)
         } else if rng.chance(0.6) {
             om_core::solvers::layout::sample_hub_layout(p, &an, &mut rng, None, None, None, true)
@@ -173,7 +176,7 @@ impl Library {
     /// solved 0 of 2 256 such attempts on puzzles where it solves 8-79 % of the reachable ones.
     fn make_layouts(&self, py: Python<'_>, puzzle_id: &str, n: usize, seed: u32) -> PyResult<Vec<String>> {
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
-        let made = py.allow_threads(|| sample_layouts(&p, n, seed, 0.0));
+        let made = py.allow_threads(|| sample_layouts(&p, n, seed, 0.0, false));
         let mut g = self.inner.write().unwrap();
         Ok(add_layouts(&mut g, puzzle_id, made))
     }
@@ -199,7 +202,8 @@ impl Library {
         };
         let teach = replay.is_some();
         let boards = py.allow_threads(|| ps.into_iter().filter_map(|p| {
-            let s = om_core::solvers::orbit9::Lines::board(&p)?;
+            let s = om_core::solvers::orbit10::Stations::board(&p)
+                .or_else(|| om_core::solvers::orbit9::Lines::board(&p))?;
             let id = p.id.clone();
             let demo = if teach { demo_from_solution(&id, &p, &s, max_len, 0.5, SRC_SOLVER).ok() } else { None };
             Some((format!("production:{id}"), Task::new(&id, p, s).ok()?, demo))
@@ -297,8 +301,8 @@ impl Library {
         for n in names { g.tasks.remove(&n); }
     }
     /// `make_layouts` for many puzzles on `threads` threads, the k-th with seed `seed + k`.
-    #[pyo3(signature = (puzzle_ids, n, seed, threads, wide=0.0))]
-    fn make_layouts_many(&self, py: Python<'_>, puzzle_ids: Vec<String>, n: usize, seed: u32, threads: usize, wide: f64) -> PyResult<Vec<String>> {
+    #[pyo3(signature = (puzzle_ids, n, seed, threads, wide=0.0, competitive=false))]
+    fn make_layouts_many(&self, py: Python<'_>, puzzle_ids: Vec<String>, n: usize, seed: u32, threads: usize, wide: f64, competitive: bool) -> PyResult<Vec<String>> {
         let ps: Vec<Puzzle> = {
             let g = self.inner.read().unwrap();
             puzzle_ids.iter().map(|id| g.puzzles.get(id).cloned().ok_or_else(|| PyKeyError::new_err(id.clone()))).collect::<PyResult<_>>()?
@@ -310,7 +314,7 @@ impl Library {
                 sc.spawn(|| loop {
                     let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if k >= ps.len() { break; }
-                    *made[k].lock().unwrap() = sample_layouts(&ps[k], n, seed + k as u32, wide);
+                    *made[k].lock().unwrap() = sample_layouts(&ps[k], n, seed + k as u32, wide, competitive);
                 });
             }
         }));
@@ -355,7 +359,10 @@ impl Library {
     }
     /// Descend from a working solution with the classical polisher until no neighbour improves Sum or `ms` runs out.
     /// Returns JSON {"sum", "evals", "improvements", "solution"}, or None when the solution does not work.
-    fn polish(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str, ms: f64) -> PyResult<Option<String>> {
+    #[pyo3(signature = (puzzle_id, solution_json, ms, guide=None))]
+    fn polish(&self, py: Python<'_>, puzzle_id: &str, solution_json: &str, ms: f64, guide: Option<&str>) -> PyResult<Option<String>> {
+        use om_core::solvers::orbit11::{Guide, Lab};
+        let prior: Guide = guide.map(serde_json::from_str).transpose().map_err(err)?.unwrap_or_default();
         let p = self.inner.read().unwrap().puzzles.get(puzzle_id).cloned().ok_or_else(|| PyKeyError::new_err(puzzle_id.to_string()))?;
         let sol: Solution = serde_json::from_str(solution_json).map_err(err)?;
         Ok(py.allow_threads(|| {
@@ -369,17 +376,33 @@ impl Library {
             while let Some(next) = joint.run(&p, &sol, score, start + budget / 5) {
                 (sol, score) = next;
             }
-            let mut lines = om_core::solvers::orbit9::Lines::new(&p);
+            let mut stations = om_core::solvers::orbit10::Stations::new(&p);
+            stations.repair(&p, &sol);
             let mut gains = 0;
+            while let Some((candidate, sc)) = stations.search(&p, start + budget / 4) {
+                if sc.sum < score.sum {
+                    (sol, score) = (candidate, sc);
+                    gains += 1;
+                }
+            }
+            let mut lines = om_core::solvers::orbit9::Lines::new(&p);
             while let Some(next) = lines.search(&p, Some((&sol, score.sum)), start + budget * 3 / 10) {
                 (sol, score) = next;
                 gains += 1;
+            }
+            let mut lab = Lab::with_guide(prior);
+            let mut rng = om_core::geom::Rng::new(score.sum ^ lab.guide.samples as u32);
+            let lab_end = start + budget / 2;
+            while std::time::Instant::now() < lab_end {
+                lab.observe(&p, &sol, score);
+                let Some(next) = lab.search(&p, &mut rng, score.sum, lab_end) else { break };
+                (sol, score) = next;
             }
             let mut po = om_core::solvers::evo::Polisher::new();
             po.reset(&p, &an, &sol, score);
             while !po.done && std::time::Instant::now() < end { po.run(&p, &an, end); }
             let (s, sc) = po.cur.as_ref()?;
-            Some(json!({ "sum": sc.sum, "evals": po.evals + joint.tried + lines.trials(), "production_improvements": gains, "improvements": po.improvements + joint.gains + gains, "joint_improvements": joint.gains, "solution": s }).to_string())
+            Some(json!({ "sum": sc.sum, "evals": po.evals + joint.tried + lines.trials() + stations.tried + lab.tried, "guide": lab.guide, "discovery_improvements": lab.gains, "production_improvements": gains, "improvements": po.improvements + joint.gains + gains + lab.gains, "joint_improvements": joint.gains, "solution": s }).to_string())
         }))
     }
     /// Foundry's exact retimer on a working solution: the shortest period that keeps every hex, glyph, input and output
@@ -472,7 +495,7 @@ impl Replay {
             let mut rows = vec![];
             for source in [SRC_LEADERBOARD, SRC_SOLVER] {
                 let pool: Vec<_> = replay.eps.iter().filter(|ep| ep.source == source && ep.mrec.is_none()
-                    && ep.exec.last() == Some(&b'!') && allowed.contains(&ep.task.key)).collect();
+                    && (ep.exec.last() == Some(&b'!') || ep.task.has_timing()) && allowed.contains(&ep.task.key)).collect();
                 let n = pool.len().min(limit / 2);
                 for i in 0..n { rows.push(Arc::clone(pool[i * pool.len() / n])); }
             }
@@ -827,7 +850,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 6, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 8, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 

@@ -69,10 +69,17 @@ pub fn demo_from_solution(key: &str, p: &Puzzle, sol: &Solution, max_len: u32, v
     let max_start = rt.arms.iter().map(|a| a.start).max().unwrap_or(0).max(0) as u32;
     let exact = rt.arms.iter().all(|a| a.tape.is_empty() || a.start as u32 + a.tape.len() as u32 <= period);
     let cycles = if exact { period } else { period + max_start };
-    if cycles > max_len { return Err(format!("program too long ({cycles} cycles)")); }
+    // Bound the loop and the startup separately. A delayed arm may need
+    // extra rows to expose its full tape without extending the actor horizon.
+    if cycles > max_len && (period > max_len || max_start > max_len.min(32)) {
+        return Err(format!("program too long ({cycles} cycles)"));
+    }
     let mut task = Task::new(key, p.clone(), sol.clone())?;
     // self-play may run as long as this machine does, within reason: long episodes eat search slots
-    if let Some(t) = Arc::get_mut(&mut task) { t.limit = (cycles + cycles / 4 + 4).min(SELFPLAY_LIMIT); }
+    if let Some(t) = Arc::get_mut(&mut task) {
+        t.limit = (cycles + cycles / 4 + 4).min(SELFPLAY_LIMIT);
+        t.timing = rt.arms.iter().map(|a| (a.start as u32, a.tape.len() as u32)).collect();
+    }
     let mut env = Env::new(task.clone(), max_len.max(cycles + 1));
     let n = env.n_arms();
     let mut exec = Vec::with_capacity(cycles as usize * n + 1);
@@ -178,6 +185,11 @@ fn mol_key(m: &Molecule, at: (i32, i32)) -> String {
 }
 
 fn hindsight_once(base: &Puzzle, seed: u32, rng: &mut Rng, minimise_evals: usize) -> Option<(Puzzle, Solution, Score)> {
+    if seed % 4 == 0 {
+        if let Some(s) = crate::solvers::orbit11::invent::machine(base, rng) {
+            if let Some(x) = relabel(base, s, seed, rng, minimise_evals) { return Some(x); }
+        }
+    }
     let mut evo = Evo::new(base, seed, EvoOpts::v2());
     let sol = evo.random_solution()?;
     relabel(base, sol, seed, rng, minimise_evals)
@@ -577,7 +589,7 @@ const MAGIC: &[u8; 8] = b"OMSP0004";
 const MAGIC_V3: &[u8; 8] = b"OMSP0003";
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct SavedTask { key: String, puzzle: Puzzle, layout: Solution, limit: u32, design: u32, #[serde(default)] macro_seed: u32 }
+struct SavedTask { key: String, puzzle: Puzzle, layout: Solution, limit: u32, design: u32, #[serde(default)] macro_seed: u32, #[serde(default, skip_serializing_if = "Vec::is_empty")] timing: Vec<(u32, u32)> }
 
 impl Replay {
     /// The self-play episodes, oldest first: cheap to take under a lock, written out without it.
@@ -612,7 +624,7 @@ pub fn save_episodes(eps: &[Arc<Episode>], path: &std::path::Path) -> std::io::R
     w.write_all(MAGIC)?;
     u32le(&mut w, tasks.len() as u32)?;
     for t in &tasks {
-        let j = serde_json::to_vec(&SavedTask { key: t.key.clone(), puzzle: t.puzzle.clone(), layout: t.layout.clone(), limit: t.limit, design: t.design, macro_seed: t.macro_seed }).map_err(std::io::Error::other)?;
+        let j = serde_json::to_vec(&SavedTask { key: t.key.clone(), puzzle: t.puzzle.clone(), layout: t.layout.clone(), limit: t.limit, design: t.design, macro_seed: t.macro_seed, timing: t.timing.clone() }).map_err(std::io::Error::other)?;
         u32le(&mut w, j.len() as u32)?; w.write_all(&j)?;
     }
     u32le(&mut w, eps.len() as u32)?;
@@ -663,7 +675,7 @@ pub fn load_episodes(path: &std::path::Path) -> Result<Vec<Episode>, String> {
         let n = rd(take(4)?) as usize;
         let t: SavedTask = serde_json::from_slice(take(n)?).map_err(|e| e.to_string())?;
         let task = if t.macro_seed != 0 { Task::macro_task(&t.key, t.puzzle, t.macro_seed, t.limit) } else if t.design != 0 { Task::designed(&t.key, t.puzzle, t.design) } else { Task::new(&t.key, t.puzzle, t.layout) };
-        tasks.push(task.ok().map(|mut task| { if let Some(x) = Arc::get_mut(&mut task) { x.limit = t.limit; } task }));
+        tasks.push(task.ok().map(|mut task| { if let Some(x) = Arc::get_mut(&mut task) { x.limit = t.limit; x.timing = t.timing; } task }));
     }
     let ne = rd(take(4)?) as usize;
     let mut eps = Vec::with_capacity(ne);

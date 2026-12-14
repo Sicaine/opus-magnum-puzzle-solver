@@ -34,9 +34,11 @@ class Orbit9Test(unittest.TestCase):
             arms = json.loads(self.lib.task_json(name))["layout"]["arms"]
             self.assertTrue(all(not a["start"] and not a["tape"] for a in arms))
         self.assertEqual(r.pattern_examples([], 128), [])
-        # Delayed feeder has no exact END. Keep the decisions, skip its loop label.
+        # Delayed starts retain the true loop without teaching a false END.
         rows = r.pattern_examples(self.ids, 128)
-        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][-4:-2], [2, 40])
+        self.assertEqual(rows[1][-1], 163)
         self.assertEqual(rows[0][-3:], [61, 9.5, 148])
         self.assertTrue(np.isfinite(Patterns(rows).scores(self.lib, names)).all())
         sample = r.sample(512, 128, 42, bucket=32, intents=True)
