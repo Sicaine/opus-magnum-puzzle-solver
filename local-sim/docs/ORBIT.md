@@ -344,3 +344,26 @@ Open **Race → Technique discoveries → Active family lines**. Each row gives 
 Race and Training each have a separate 4,096-entry limit. Selection rotates through the collection and uses small tournaments for successful motions. Crossover scans overlapping windows of 32 entries. This bounds the work of choosing parents while race workers share the collection. Active family lines displays up to 100 rows, sorted by generation and wins.
 
 The trainer keeps its collection in Rust. It sends counts and the latest evolved win back to Python after polishing. Checkpoints retain the previous JSON format and the training split check. To compare the JSON and native interfaces, source `env.sh` in `local-sim` and run `python scripts/bench-techniques.py`. The benchmark uses a zero search budget to isolate call overhead. It does not measure GPU throughput or solve quality.
+
+### Techniques tab
+
+Select **Techniques** or open `/#techniques`. Switch the source between Race and the current Training run. The two collections, predictors and histories stay separate. Click a metric to plot its values over the current and preceding UTC intervals (24 hourly, 7 daily or 90 daily buckets). Hover a bar for its timestamp and exact value. History starts when this version first records activity. Older race machines are checked once for station recovery, without fabricating historical scores.
+
+The contribution table ranks up to 100 techniques per interval by sum saved, first solves and score improvements. It includes retired entries. A first solve adds no saved points. Race compares with the best score across workers under the publication lock. Training counts each step that improves a polishing candidate. Several gains may precede a single accepted demo. These are replayed improvements and do not establish an advantage over an equal-time control.
+
+The independent 160-event Race log remains available. The new history persists in race results and training checkpoints. Deleting race results clears the race history. Resuming a checkpoint restores its training history when the training IDs match. The trainer sends a snapshot on a new collection and about every 30 seconds. The tab polls every ten seconds while visible.
+
+#### Station extraction and reuse
+
+1. Trace the first loop and offsets of verified finite machines, recording resting atom contacts, grabs and releases. Group arms through common cells, input parts and processing glyphs. Isolate components with one product. A single-product component can cover the entire machine.
+2. Also try up to four cuts where an arm releases an unbonded atom onto a free hex and another arm picks up that same atom ID. Treat the handoff as a temporary output and replay the feeder on its own.
+3. Normalise position, orientation and initial delay relative to the output. Preserve tapes, tracks, input geometry and glyphs. Reject a component if it cannot produce its product independently in the simulator.
+4. Bind ports to target reagents, preferring matching elements then atom counts. For multiple products, combine up to four lines from other puzzle IDs. Try rotations and different spacing. Only a permitted, fully replayed machine can win. The primary station receives credit once per improvement. The station table shows up to 24 active entries with lifetime counters.
+
+The extractor skips production boards, polymers, wheels, more than eight arms, more than twelve inputs or glyphs, programs or delays above 128 ticks, and traces over 65,536 contacts. Shared components that cannot run independently are discarded. The current binding heuristic can miss compatible reagent permutations and does not synthesise arbitrary multi-atom interfaces.
+
+#### Technique predictor
+
+An online logistic model learns separately in Race and in the ML polishing worker. It uses 22 features including product size, bonding, number of inputs and outputs, cargo, motion family, previous performance and their interactions. It makes no GPU calls. A training example represents a proposal that replayed at least one candidate. A positive means the proposal beat the incumbent at trial start or solved an unsolved puzzle. A competing worker can still win the publication race. Interrupted failures and excluded puzzles do not train the model.
+
+The model and a smoothed historical hit rate predict the outcome before the update. The graph samples mean squared probability error every 16 examples, using a cumulative average up to 256 examples and exponential smoothing afterwards. Lower is better. Only after 32 examples, two successes and lower error than the baseline can the model rank a small tournament every fifth direct pick. Otherwise the tournament uses prior transfer performance. Rotation, mutation and independent simulator verification continue. The error curve measures predictions along the evolving search stream. Use the fixed exam in Training for generalisation.

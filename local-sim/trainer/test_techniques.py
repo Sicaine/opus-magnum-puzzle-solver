@@ -84,3 +84,21 @@ class MotionTest(unittest.TestCase):
         self.assertIsNone(result["techniques"])
         self.assertEqual(json.loads(book.status()), status)
         self.assertGreater(json.loads(book.snapshot())["replacements"], 0)
+
+    def test_training_insights_are_checkpointed_and_private(self):
+        lib = om.Library()
+        lib.add_generated(7, 24)
+        book = om.TechniqueBook()
+        for pid in ("g7-1", "g7-2"):
+            sol = json.loads(lib.solve(pid, "orbit@12", 150, 12345))["solution"]
+            if pid == "g7-2":
+                sol["arms"][0]["tape"] = sol["arms"][0]["tape"].replace("f", "fOO")
+            lib.polish(pid, json.dumps(sol), 150, native=book)
+        report = json.loads(book.insights())
+        self.assertGreater(report["week"]["saved"], 0)
+        self.assertGreater(report["predictor"]["samples"], 0)
+        self.assertEqual(len(report["hours"]["series"]), 24)
+        self.assertEqual(len(report["quarter"]["series"]), 90)
+        saved = om.TechniqueBook(book.snapshot())
+        self.assertEqual(json.loads(saved.insights())["week"]["rows"], report["week"]["rows"])
+        self.assertEqual(json.loads(om.TechniqueBook().insights())["predictor"]["samples"], 0)

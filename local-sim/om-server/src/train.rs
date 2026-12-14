@@ -147,6 +147,7 @@ pub struct TrainState {
     pub runs: Vec<Run>,
     pub active: Option<String>,
     #[serde(skip)] pub trainer_seen: f64,
+    #[serde(skip)] pub insights: Option<(String, Value)>,
     #[serde(skip)] pub trainer_info: Value,
     #[serde(skip)] pub trainer_gpus: Value,
     #[serde(skip)] pub trainer_system: Value,
@@ -336,6 +337,9 @@ impl Training {
         if !rep["system"].is_null() { st.trainer_system = rep["system"].clone(); }
         let active = st.active.clone();
         if let Some(rid) = rep["run"].as_str() {
+            if active.as_deref()==Some(rid) && rep["technique_insights"].is_object() {
+                st.insights=Some((rid.to_owned(),rep["technique_insights"].clone()));
+            }
             if let Some(r) = st.runs.iter_mut().find(|r| r.id == rid) {
                 let t = now_s();
                 if let Some(s) = rep["stage"].as_str() { r.trainer_stage = Some(s.into()); }

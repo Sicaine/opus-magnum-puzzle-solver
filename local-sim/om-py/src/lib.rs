@@ -124,6 +124,12 @@ impl TechniqueBook {
     fn snapshot(&self, py: Python<'_>) -> PyResult<String> {
         py.allow_threads(|| serde_json::to_string(&*self.inner.lock().unwrap())).map_err(err)
     }
+    fn insights(&self, py: Python<'_>) -> String {
+        py.allow_threads(|| {
+            let b=self.inner.lock().unwrap().clone();
+            b.insights().to_string()
+        })
+    }
     fn status(&self, py: Python<'_>) -> String {
         py.allow_threads(|| self.inner.lock().unwrap().training_status().to_string())
     }
@@ -414,7 +420,7 @@ impl Library {
                         if std::time::Instant::now() >= until { break; }
                         let Some((x,key)) = b.propose(&p,context,offset.wrapping_add(i),sol.arms.len()>1) else { continue };
                         let trial = transfer(&p, &x, Some((&sol, score.sum)), until);
-                        b.observe(&x,key,&trial,until);
+                        b.observe(&p,&x,key,&trial,until);
                         motion_trials += trial.checked;
                         if let Some((s, sc)) = trial.win {
                             b.credit(&x, &p, "trainer", Some(score.sum), sc.sum);
@@ -928,7 +934,7 @@ fn set_teacher(on: bool) { om_core::rl::TEACHER.store(on, std::sync::atomic::Ord
 /// Sizes the network needs: actions, slots and their vocabularies.
 #[pyfunction]
 fn constants() -> String {
-    json!({ "trainer_flow": 12, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
+    json!({ "trainer_flow": 13, "runners": om_core::solvers::RUNNERS.iter().map(|r| r.0).collect::<Vec<_>>(), "n_act": N_ACT, "n_ins": N_INS, "actions": String::from_utf8(ACTIONS.to_vec()).unwrap(), "end": END,
             "n_slots": N_SLOTS, "slot_vocab": SLOT_VOCAB, "slot_names": SLOT_NAMES, "sources": SOURCE_NAMES }).to_string()
 }
 

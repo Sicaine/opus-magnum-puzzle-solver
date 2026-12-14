@@ -1806,6 +1806,11 @@ class Trainer:
             "system": {"actors": self.a.n_envs or self.prof.get("n_envs", 256), "replayFill": round(st["decisions"] / max(1, st["capacity"]), 4), "cpuThreads": self.threads,
                        "model": self.size, "learner": str(self.dev_learn), "inference": str(self.dev_inf)},
         }
+        # Keep history out of the hot actor path and normal dashboard polls.
+        stamp = (self.run, self.techniques)
+        if getattr(self, "_insights_source", None) != stamp or now() - self._insights_at >= 30:
+            rep["technique_insights"] = json.loads(self.techniques.insights())
+            self._insights_source, self._insights_at = stamp, now()
         out = dict(self.outbox)
         rep.update(out)
         if self.messages:
