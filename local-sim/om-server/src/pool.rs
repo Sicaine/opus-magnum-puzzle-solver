@@ -3,6 +3,7 @@
 //! (solver version, puzzle), never get worse, are saved to disk and fed back into new jobs.
 
 use om_core::chem::Puzzle;
+use om_core::solvers::techniques::{Book, mine, transfer};
 use om_core::solvers::{make_solver, Best, HistPoint, Saved, Solver, RUNNERS};
 use rustc_hash::FxHasher;
 use serde::{Deserialize, Serialize};
@@ -83,7 +84,7 @@ impl RunnerResult {
     }
 }
 
-struct Job { solver: Box<dyn Solver>, last_evals: u64 }
+struct Job { key: JobKey, tick: usize, cursor: usize, context: (usize, Option<u32>), solver: Box<dyn Solver>, last_evals: u64 }
 type JobKey = (String, String, usize);
 
 pub struct Pool {
@@ -96,7 +97,9 @@ pub struct Pool {
     pub seeds: RwLock<HashMap<String, Vec<om_core::Solution>>>,
     jobs: Mutex<HashMap<JobKey, Arc<Mutex<Job>>>>,
     active: RwLock<Vec<Arc<Mutex<Job>>>>,
-    active_keys: RwLock<Vec<JobKey>>,
+    pub techniques: Mutex<Book>,
+    // Forget waits for in-flight slices so stale jobs cannot repopulate the book.
+    run_guard: RwLock<()>,
     cursor: AtomicUsize,
     pub results: Mutex<HashMap<(String, String), RunnerResult>>,
     pub evals_total: AtomicU64,
@@ -110,7 +113,11 @@ pub struct Pool {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedEntry { rid: String, pid: String, sig: String, best: Best, history: Vec<HistPoint>, elapsed: f64 }
+struct SavedEntry {
+    // One optional snapshot per file keeps the original array format readable.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    techniques: Option<Book>,
+    rid: String, pid: String, sig: String, best: Best, history: Vec<HistPoint>, elapsed: f64 }
 
 impl Pool {
     pub fn new(threads: usize, data_path: Option<std::path::PathBuf>, config_path: Option<std::path::PathBuf>) -> Arc<Pool> {
@@ -121,7 +128,7 @@ impl Pool {
             cores, max_threads,
             config: RwLock::new(Config { running: false, mode: Mode::Focus, focus: String::new(), threads, enabled, lineup: default_lineup(), compare: None, set: "lb".into(), slice_ms: 50.0 }),
             puzzles: RwLock::new(HashMap::new()), sets: RwLock::new(HashMap::new()), seeds: RwLock::new(HashMap::new()),
-            jobs: Mutex::new(HashMap::new()), active: RwLock::new(vec![]), active_keys: RwLock::new(vec![]), cursor: AtomicUsize::new(0),
+            jobs: Mutex::new(HashMap::new()), active: RwLock::new(vec![]), techniques: Mutex::new(Book::default()), run_guard: RwLock::new(()), cursor: AtomicUsize::new(0),
             results: Mutex::new(HashMap::new()), evals_total: AtomicU64::new(0), busy_ns: AtomicU64::new(0), dirty: AtomicBool::new(false),
             data_path, config_path, shutdown: AtomicBool::new(false), started: Instant::now(),
         })
@@ -165,7 +172,6 @@ impl Pool {
             act.push(j);
         }
         *self.active.write().unwrap() = act;
-        *self.active_keys.write().unwrap() = keys;
     }
     fn new_job(&self, (rid, pid, replica): &JobKey) -> Job {
         let p = self.puzzles.read().unwrap().get(pid).cloned().expect("puzzle");
@@ -180,7 +186,7 @@ impl Pool {
         }
         for m in self.seeds.read().unwrap().get(pid).into_iter().flatten() { solver.seed(m); }
         let last_evals = solver.base().evals;
-        Job { solver, last_evals }
+        Job { key: (rid.clone(), pid.clone(), *replica), tick: 0, cursor: 0, context: (0, None), solver, last_evals }
     }
 
     pub fn start_workers(self: &Arc<Self>) {
@@ -196,25 +202,76 @@ impl Pool {
             if self.shutdown.load(Ordering::Relaxed) { return; }
             let (running, slice) = { let c = self.config.read().unwrap(); (c.running, c.slice_ms) };
             if !running || i >= self.threads_in_use() { std::thread::sleep(Duration::from_millis(100)); continue; }
+            let _guard = self.run_guard.read().unwrap();
             let active = self.active.read().unwrap().clone();
-            let keys = self.active_keys.read().unwrap().clone();
             if active.is_empty() { std::thread::sleep(Duration::from_millis(50)); continue; }
             let mut ran = false;
             for _ in 0..active.len() {
                 let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % active.len();
                 let Ok(mut job) = active[idx].try_lock() else { continue };
                 let t0 = Instant::now();
-                job.solver.iterate(slice);
+                if job.key.2 == 0 && matches!(job.key.0.as_str(), "orbit@12" | "evolution@7") {
+                    if job.tick % 4 == 0 {
+                        self.try_motion(&mut job, slice);
+                        job.solver.base_mut().elapsed += t0.elapsed().as_secs_f64()*1000.;
+                    }
+                    job.tick += 1;
+                }
+                job.solver.iterate((slice - t0.elapsed().as_secs_f64()*1000.).max(0.1));
                 self.busy_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 let evals = job.solver.base().evals;
                 self.evals_total.fetch_add(evals.saturating_sub(job.last_evals), Ordering::Relaxed);
                 job.last_evals = evals;
-                self.publish(&keys[idx], job.solver.as_ref());
+                self.publish(&job.key, job.solver.as_ref());
                 ran = true;
                 break;
             }
             if !ran { std::thread::sleep(Duration::from_millis(2)); }
         }
+    }
+    fn try_motion(&self, job: &mut Job, slice: f64) {
+        let (rid, pid, _) = &job.key;
+        let p = &job.solver.base().p;
+        if pid.starts_with("seed:") || p.production { return; }
+        let count = self.techniques.lock().unwrap().len();
+        if count == 0 { return; }
+        let incumbent = |res: &HashMap<(String,String), RunnerResult>| {
+            res.iter().filter(|((_, id), _)| id == pid)
+                .filter_map(|(_, r)| r.best.as_ref()).min_by_key(|b| b.score.sum).cloned()
+        };
+        let base = incumbent(&self.results.lock().unwrap());
+        let context = (count, base.as_ref().map(|b| b.score.sum));
+        if context != job.context { job.context = context; job.cursor = 0; }
+        if job.cursor >= count + count / 4 { return; }
+        let pattern = self.techniques.lock().unwrap().select(p, job.cursor);
+        job.cursor += 1;
+        let Some(x) = pattern else { return };
+        let end = Instant::now() + Duration::from_secs_f64((slice * 0.0001).clamp(0., 0.003));
+        let trial = transfer(p, &x, base.as_ref().map(|b| (&b.sol, b.score.sum)), end);
+        job.solver.base_mut().evals += trial.checked;
+        if trial.checked > 0 {
+            self.techniques.lock().unwrap().tried(&x, trial.checked);
+            self.mark_dirty();
+        }
+        let Some((sol, score)) = trial.win else { return };
+        // Recheck the whole field under the publication lock. Another worker
+        // may have found a better machine while we were replaying this one.
+        let mut res = self.results.lock().unwrap();
+        let before = incumbent(&res).map(|b| b.score.sum);
+        if before.is_some_and(|s| s <= score.sum) { return; }
+        let p = &job.solver.base().p;
+        let how = format!("Learned {} ({}) from {}", x.title(), x.moves, x.name);
+        let r = res.entry((rid.clone(),pid.clone())).or_default();
+        let t = job.solver.base().elapsed;
+        r.best = Some(Best { sol: sol.clone(), score, at: t, how: how.clone() });
+        r.history.push(HistPoint { t, sum: score.sum });
+        self.techniques.lock().unwrap().credit(&x, p, rid, before, score.sum);
+        drop(res);
+        let patterns = mine(p, &sol, rid);
+        self.techniques.lock().unwrap().learn(patterns, false);
+        self.mark_dirty();
+        job.solver.base_mut().record(&sol, score, &how);
+        job.solver.seed(&sol);
     }
     fn publish(&self, (rid, pid, replica): &JobKey, s: &dyn Solver) {
         let b = s.base();
@@ -225,23 +282,31 @@ impl Pool {
             if r.best.as_ref().map_or(true, |x| best.score.sum < x.score.sum) {
                 r.best = Some(best.clone());
                 r.history.push(HistPoint { t: b.elapsed, sum: best.score.sum });
-                self.dirty.store(true, Ordering::Relaxed);
+                drop(res);
+                let patterns = mine(&b.p, &best.sol, rid);
+                self.techniques.lock().unwrap().learn(patterns, false);
+                self.mark_dirty();
             }
         }
     }
     /// A machine found outside the race, such as by `oml.budget`. It stays only if it beats this runner's best.
     pub fn add_result(&self, rid: &str, pid: &str, sol: om_core::Solution, ms: f64, how: &str) -> Result<bool, String> {
+        let _guard = self.run_guard.read().unwrap();
         if !RUNNERS.iter().any(|r| r.0 == rid) { return Err(format!("unknown runner {rid}")); }
         let p = self.puzzles.read().unwrap().get(pid).cloned().ok_or_else(|| format!("unknown puzzle {pid}"))?;
         let score = om_core::evaluate(&p, &sol, om_core::EvalOpts::stored()).score.ok_or("the machine does not work")?;
         let mut res = self.results.lock().unwrap();
         let r = res.entry((rid.to_string(), pid.to_string())).or_default();
         if r.best.as_ref().map_or(false, |x| x.score.sum <= score.sum) { return Ok(false); }
+        let machine = sol.clone();
         r.restored_elapsed += ms;
-        self.dirty.store(true, Ordering::Relaxed);
         let t = r.elapsed();
         r.best = Some(Best { sol, score, at: t, how: how.to_string() });
         r.history.push(HistPoint { t, sum: score.sum });
+        drop(res);
+        let patterns = mine(&p, &machine, rid);
+        self.techniques.lock().unwrap().learn(patterns, false);
+        self.mark_dirty();
         Ok(true)
     }
     pub fn stop(&self) { self.shutdown.store(true, Ordering::Relaxed); self.save(); }
@@ -254,7 +319,9 @@ impl Pool {
         let ps = self.puzzles.read().unwrap();
         let mut res = self.results.lock().unwrap();
         let mut n = 0;
+        let mut snapshot = None;
         for e in list {
+            if e.techniques.is_some() { snapshot = e.techniques; }
             let Some(p) = ps.get(&e.pid) else { continue };
             if puzzle_sig(p) != e.sig || !RUNNERS.iter().any(|r| r.0 == e.rid) { continue; }
             let r = res.entry((e.rid, e.pid)).or_default();
@@ -262,6 +329,19 @@ impl Pool {
             r.restored_elapsed = r.restored_elapsed.max(e.elapsed);
             n += 1;
         }
+        let mut book = snapshot.unwrap_or_default();
+        if book.is_empty() && n > 0 {
+            let mut rows: Vec<_> = res.iter().collect();
+            rows.sort_by_key(|(key,_)| *key);
+            for ((rid,pid), r) in rows {
+                let Some(b) = r.best.as_ref() else { continue };
+                if om_core::evaluate(&ps[pid], &b.sol, om_core::EvalOpts::stored()).score.is_some() {
+                    book.learn(mine(&ps[pid], &b.sol, rid), true);
+                }
+            }
+            self.mark_dirty();
+        }
+        *self.techniques.lock().unwrap() = book;
         n
     }
     pub fn save(&self) {
@@ -269,10 +349,13 @@ impl Pool {
         let Some(path) = &self.data_path else { return };
         let ps = self.puzzles.read().unwrap();
         let res = self.results.lock().unwrap();
-        let list: Vec<SavedEntry> = res.iter().filter_map(|((rid, pid), r)| {
+        let mut list: Vec<SavedEntry> = res.iter().filter_map(|((rid, pid), r)| {
             let best = r.best.clone()?; let p = ps.get(pid)?;
-            Some(SavedEntry { rid: rid.clone(), pid: pid.clone(), sig: puzzle_sig(p), best, history: r.history.iter().rev().take(60).rev().cloned().collect(), elapsed: r.elapsed() })
+            Some(SavedEntry { techniques: None, rid: rid.clone(), pid: pid.clone(), sig: puzzle_sig(p), best, history: r.history.iter().rev().take(60).rev().cloned().collect(), elapsed: r.elapsed() })
         }).collect();
+        if let Some(first) = list.first_mut() {
+            first.techniques = Some(self.techniques.lock().unwrap().clone());
+        }
         drop(res); drop(ps);
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, serde_json::to_vec(&list).unwrap()).is_ok() { let _ = std::fs::rename(&tmp, path); }
@@ -299,9 +382,43 @@ impl Pool {
     }
     pub fn mark_dirty(&self) { self.dirty.store(true, Ordering::Relaxed); }
     pub fn forget(&self) {
+        let _guard = self.run_guard.write().unwrap();
         self.results.lock().unwrap().clear();
+        *self.techniques.lock().unwrap() = Book::default();
         self.jobs.lock().unwrap().clear();
         self.mark_dirty();
         self.reschedule();
+    }
+}
+
+#[cfg(test)]
+mod technique_tests {
+    use super::*;
+    #[test]
+    fn share_replay_restore_and_forget() {
+        let path = std::env::temp_dir().join(format!("motion-test-{}.json", std::process::id()));
+        let start = || {
+            let pool = Pool::new(1, Some(path.clone()), None);
+            pool.add_puzzles("gen", om_core::gen::generate_puzzles(7, 24));
+            pool
+        };
+        let pool = start();
+        let mut source = pool.new_job(&("orbit@12".into(), "g7-1".into(), 0));
+        source.solver.iterate(150.);
+        pool.publish(&source.key, source.solver.as_ref());
+        assert!(!pool.techniques.lock().unwrap().is_empty());
+        let mut target = pool.new_job(&("evolution@7".into(), "g7-2".into(), 0));
+        pool.try_motion(&mut target, 100.);
+        let best = target.solver.base().best.as_ref().unwrap();
+        assert_eq!(om_core::evaluate(&target.solver.base().p, &best.sol, om_core::EvalOpts::stored()).score.unwrap().sum, best.score.sum);
+        pool.save();
+        let restarted = start();
+        assert_eq!(restarted.load(), 2);
+        let book = restarted.techniques.lock().unwrap().clone();
+        assert_eq!((book.firsts,book.transfers), (1,1));
+        assert_eq!(book.summary(),pool.techniques.lock().unwrap().summary());
+        restarted.forget();
+        assert!(restarted.techniques.lock().unwrap().is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 }

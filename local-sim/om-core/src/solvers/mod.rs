@@ -22,6 +22,7 @@ pub mod orbit9;
 pub mod orbit10;
 pub mod orbit11;
 pub mod orbit12;
+pub mod techniques;
 pub mod guide;
 pub mod assembly;
 

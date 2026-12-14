@@ -316,3 +316,14 @@ python scripts/large-orbit.py --ms 500 --timeout 8
 ```
 
 The benchmark uses Pattern Metal and eleven other large cases, alternating runner order. Every run starts in its own process with no imported machine. The soft budget excludes setup and can overrun. The hard timeout includes process startup. A missing score means no verified result. An explicit timeout flag distinguishes interrupted calls. The eleven cases test transfer of the search changes and are not an independent neural evaluation.
+
+## Learning arm motions across puzzles
+
+Open **Race → Technique discoveries** and try **Sweep** with Orbit 12 or Evolution 7 enabled. The green line counts distinct motions that carried atoms between a grab and a drop in a working machine. The gold line counts verified first solves and strict improvements over the best sum across the field on another puzzle ID. A transfer can tie a score an independent run achieves later. The graph measures reuse, not a speedup over a control run.
+
+Open History to see the motion, source, receiving puzzle and score change. Hover a motion for the instruction letters. The horizontal axis advances once per event. Restored motions are labelled separately. The last 160 events and up to 512 motions persist in the existing results file. Delete saved results also clears this history. Old files are replayed once to build the initial collection.
+
+- All unseeded race runners can contribute. Seeded leaderboard copies neither teach nor receive motions. Standalone benchmarks have no shared state.
+- The extractor inspects at most 2,048 ticks, 32 arms and 32 patterns per solution. It ignores waits, empty returns and reagent wheels, folds reflected swings and pivots together and keeps strokes with 1–16 motion instructions. Different puzzle IDs can have similar chemistry.
+- Replica zero tries a motion every fourth slice while candidates remain. It rotates through the collection and favours prior successes every fifth pick. It tries new single-arm layouts or replaces a loaded segment in an existing tape, preserving multi-arm timing with waits. Each trial has a soft deadline of 10% of a slice up to 3 ms, with at most 20 candidate replays. An individual simulation can exceed the deadline. The changed grab must actually carry the motion. Normal search continues from a win.
+- Training uses a separate checkpointed collection. The polishing worker can spend the first 10% of its budget trying up to eight motions from other training puzzles. Training shows improvements over the incoming candidate, which can still be rejected by the demonstration filter. Only the existing verified demo path feeds the policy. The collection starts empty on older checkpoints and resets if the training ID set changes. No change to network dimensions or optimizer state is required.
