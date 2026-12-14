@@ -280,3 +280,5 @@ python scripts/compare-orbit.py .cache/orbit/v11 200 orbit@11 orbit@10
 ```
 
 The first command alternates solver order on the trainer's leaderboard holdout IDs excluding P016, inspected during v10 development. It passes no seed machines, checks each returned Sum by replay, and exports v11 ties and wins against the bundled record for independent verification. Null means unsolved. The split is a development benchmark. Prior solver code includes record-inspired techniques, and the bundled targets can become stale. Repeat across seeds and longer time allowances before drawing conclusions about small differences.
+
+Calls run in isolated processes. The default hard timeout includes process startup and is the greater of 10 seconds or ten times the requested budget. Use `--timeout` to override it. A timeout is marked separately in the JSON and counts as unsolved. This guard applies to the benchmark only. In the first unguarded 200 ms run, Voltaic Coil overran the budget in both versions. Both solved the same 32 of 51 puzzles. v11 had two lower Sums, 28 ties and two higher Sums. Neither reached a bundled record on this split.
