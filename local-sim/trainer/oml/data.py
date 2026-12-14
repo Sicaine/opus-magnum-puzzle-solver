@@ -71,7 +71,9 @@ def packed_tensors(sample, width, n_slots, n_act, device):
         raise ValueError("native batch and network bucket sizes disagree")
     b = dict(b=n, chunks=chunks, order=order)
     if targets:
-        pol, val, src = targets
+        pol, val, src, *extra = targets
+        if extra:
+            b["intent"] = tensor(np.frombuffer(extra[0], np.uint8)[order]).long()
         b.update(policy=tensor(np.frombuffer(pol, np.float32).reshape(n, n_act)[order]),
                  value=tensor(np.frombuffer(val, np.float32)[order]),
                  source=np.frombuffer(src, np.uint8)[order])

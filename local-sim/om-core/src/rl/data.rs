@@ -283,10 +283,11 @@ pub struct Batch {
     pub policy: Vec<f32>,
     pub value: Vec<f32>,
     pub source: Vec<u8>,
+    pub intent: Vec<u8>,
 }
 impl Batch {
     pub fn new(b: usize, max_tok: usize) -> Batch {
-        Batch { b, max_tok, toks: vec![0; b * max_tok * N_SLOTS], pos: vec![0; b * max_tok * 2], ntok: vec![0; b], mask: vec![false; b * N_ACT], policy: vec![0.0; b * N_ACT], value: vec![0.0; b], source: vec![0; b] }
+        Batch { b, max_tok, toks: vec![0; b * max_tok * N_SLOTS], pos: vec![0; b * max_tok * 2], ntok: vec![0; b], mask: vec![false; b * N_ACT], policy: vec![0.0; b * N_ACT], value: vec![0.0; b], source: vec![0; b], intent: vec![] }
     }
     /// Fill row `i` from an env (observation + mask).
     pub fn fill(&mut self, i: usize, env: &Env, rot: i32) -> [bool; N_ACT] {
@@ -444,6 +445,10 @@ impl Replay {
 
 /// Observations, masks and targets for picked decisions (replays every episode, in parallel).
 pub fn build_batch(picks: &[(Arc<Episode>, usize, i32)], max_tok: usize, threads: usize) -> Batch {
+    build_labelled_batch(picks, max_tok, threads, false)
+}
+
+pub fn build_labelled_batch(picks: &[(Arc<Episode>, usize, i32)], max_tok: usize, threads: usize, labels: bool) -> Batch {
     let b = picks.len();
     let mut batch = Batch::new(b, max_tok);
     if b == 0 { return batch; }
@@ -462,6 +467,8 @@ pub fn build_batch(picks: &[(Arc<Episode>, usize, i32)], max_tok: usize, threads
     let mut mask = batch.mask.as_mut_slice();
     let mut policy = batch.policy.as_mut_slice();
     let mut value = batch.value.as_mut_slice();
+    if labels { batch.intent.resize(b, 0); }
+    let mut intent = batch.intent.as_mut_slice();
     let mut source = batch.source.as_mut_slice();
     std::thread::scope(|sc| {
         for ps in picks.chunks(chunk) {
@@ -473,6 +480,7 @@ pub fn build_batch(picks: &[(Arc<Episode>, usize, i32)], max_tok: usize, threads
             let mask = rows(&mut mask, n * N_ACT);
             let policy = rows(&mut policy, n * N_ACT);
             let value = rows(&mut value, n);
+            let intent = rows(&mut intent, if labels { n } else { 0 });
             let source = rows(&mut source, n);
             sc.spawn(move || {
                 for (i, (ep, j, rot)) in ps.iter().enumerate() {
@@ -488,6 +496,7 @@ pub fn build_batch(picks: &[(Arc<Episode>, usize, i32)], max_tok: usize, threads
                     mask[i * N_ACT..(i + 1) * N_ACT].copy_from_slice(&legal);
                     value[i] = ep.value;
                     source[i] = ep.source;
+                    if labels { intent[i] = super::patterns::intent(env, ep, *j); }
                 }
             });
         }

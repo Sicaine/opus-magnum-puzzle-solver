@@ -364,6 +364,9 @@ impl Orbit6 {
             refine: Refinement::routed(),
         }
     }
+    pub(super) fn constructed(&mut self, sol: Solution, score: Score) {
+        self.inner.accept_refinement(sol, score, "Orbit phased construction");
+    }
     fn improve(&mut self, end: Instant) {
         while Instant::now() < end {
             let b = self.inner.base();

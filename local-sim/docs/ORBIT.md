@@ -197,3 +197,33 @@ python scripts/compare-orbit.py .cache/orbit/v8 200 orbit@8 orbit@7
 python scripts/bench-polish.py .cache/orbit/v5-seeds.json --ms 50
 python scripts/bench-replay.py "$REPLAY" --runs 30 --copies 1
 ```
+
+## Orbit v9
+
+Select `orbit@9` in Race. This version keeps v8 and adds two construction families inspired by the community machines for Refined Gold and Airship Fuel. The code uses reagent and product chemistry. It does not read solution files, puzzle names or record scores.
+
+* Projection tries a shared intake, one or two alternating feeders, and carriers with one, two, three or six grippers. The metal difference sets the beat. The carrier can advance the first exchange and move fresh material in as the finished product leaves.
+* Bonding tries two or three matching inputs, a shared bonder, optional calcification, a folding stroke and a second grip on the intermediate. A partial simulation locates an unoccupied output matching all atoms and bonds. The finite run can prime the rotor once or change its final discharge.
+* Hardware queues at 50, 60, 70, 80 and 90 gold take turns independently of the winner. Some price points have no candidates for a given recipe. Progress reports attempts and best Sum in each queue. Paired phase and gripper edits also work on other incumbents with up to eight arms and 512 instructions per arm. Machines above 90 gold get their initial 500 ms for the existing search.
+
+These are bounded geometry and schedule searches. They do not cover every way to route a product. Constructors currently require one product and output scale at most eight. Every accepted machine must pass the parts check and finish all deliveries. The final discharge optimises finite Sum, with no promise of perpetual throughput.
+
+### Training
+
+Run `./start.sh --detach` from the repository root to restart and rebuild. Old checkpoints load with a fresh handling head. The existing policy and value inference interface and replay file format stay the same.
+
+* Training puzzles get blank production boards and, when they fit the length limit, solver demonstrations. The standalone sampler includes these boards with `--orbit`. The native polisher runs v8 refinement first, then v9 construction and paired edits, then local descent.
+* On startup up to 4,096 community and 4,096 solver demonstrations with an exact loop are replayed. At 32 verified examples two CPU ridge regressions predict arm counts by kind from chemistry and estimate period, productive grabs per arm and Sum from chemistry plus layout. A bounded preference for these predictions supplements the normal scorer during training layout refreshes. The fixed exam and random exploration slots are unchanged. Check the trainer log for `verified pattern examples` and `prior active`.
+* A four-class auxiliary loss teaches the shared network to distinguish carrying, pivoting, releasing and handing off held matter. A handoff requires another arm to hold an atom of the released component within the release cycle or two following cycles. Only training demonstrations supply labels. Other rows contribute zero. This adds no inference pass.
+
+### Reproduce
+
+From local-sim with a release build and matching Python extension, run
+
+```bash
+cargo test --release -p om-core -p om-server
+python -m unittest discover -s trainer
+python scripts/compare-orbit.py .cache/orbit/v9 200 orbit@9 orbit@8
+```
+
+The two focal puzzles are development cases. Independent omsim replay of the unseeded v9 outputs gave 70 gold, 61 cycles, 17 area for Airship Fuel and 90 gold, 62 cycles, 11 area for Refined Gold, both with zero overlap. Use the fixed held-out exam to judge any training benefit.

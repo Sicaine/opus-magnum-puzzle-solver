@@ -97,6 +97,9 @@ class Net(nn.Module):
         if len(self.emb) > S_POINTER:
             nn.init.zeros_(self.emb[S_POINTER].weight)
 
+        # Auxiliary training head. Inference still returns exactly policy and value.
+        self.handling = nn.Linear(2 * d, 4)
+
     def load_state_dict(self, state_dict, *a, **k):
         # parts newer than the checkpoint (layout scorer, pointer) keep their fresh weights
         own = {n: v for n, v in self.state_dict().items() if n not in state_dict}
@@ -130,7 +133,7 @@ class Net(nn.Module):
             f = torch.cat([x[:, 0], (x * w).sum(1) / w.sum(1)], dim=-1).float()
         return self.lay_solved(f).squeeze(-1), self.lay_sum(f).squeeze(-1)
 
-    def forward(self, toks, pos, ntok, mask):
+    def forward(self, toks, pos, ntok, mask, handling=False):
         """toks long [B,T,S]; pos float [B,T,2]; ntok long [B]; mask bool [B,A] -> (logits [B,A], value [B])."""
         B, T = toks.shape[:2]
         x, valid = self.encode(toks, pos, ntok)
@@ -150,6 +153,8 @@ class Net(nn.Module):
             logits = torch.cat([logits, ptr[:, :-1]], dim=-1)
         logits = logits.masked_fill(~mask, -1e9)
         value = torch.tanh(self.val(hc).squeeze(-1).float())
+        if handling:
+            return logits, value, self.handling(h).float()
         return logits, value
 
 

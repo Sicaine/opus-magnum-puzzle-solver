@@ -62,7 +62,7 @@ def main():
     parser.add_argument("--limit", type=int, default=24)
     parser.add_argument("--samples", type=int, default=32)
     parser.add_argument("--layouts", type=int, default=16)
-    parser.add_argument("--refine-ms", type=int, default=0, help="give orbit@8 each sampled winner as a seed for this many ms")
+    parser.add_argument("--refine-ms", type=int, default=0, help="give orbit@9 each sampled winner as a seed for this many ms")
     parser.add_argument("--orbit", action="store_true", help="use v5 routing, ranked factory macros, assembly and retiming")
     parser.add_argument("--assembly", action="store_true", help="prefer blank multi-arm assembly proposals, then fill remaining slots normally")
     parser.add_argument("--pickup", action="store_true", help="prefer short fixed arms starting at an input")
@@ -105,6 +105,12 @@ def main():
         slots = args.layouts - len(factories)
         if not slots:
             continue
+        if args.orbit:
+            boards = lib.production_layouts([p["id"]])
+            tasks.extend(boards)
+            slots -= len(boards)
+            if not slots:
+                continue
         proposals = lib.assembly_layouts(p["id"], slots, args.seed + i) if args.assembly else []
         tasks.extend(proposals)
         remaining = slots - len(proposals)
@@ -145,7 +151,7 @@ def main():
                 row.update(candidate)
                 raw = json.dumps(row["solution"])
             if args.refine_ms:
-                result = lib.solve(pid, "orbit@8", args.refine_ms, args.seed, [raw])
+                result = lib.solve(pid, "orbit@9", args.refine_ms, args.seed, [raw])
                 if result and (refined := json.loads(result))["sum"] < row["sum"]:
                     row.update(sum=refined["sum"], solution=refined["solution"], refined_by=refined["how"])
                     raw = json.dumps(row["solution"])
